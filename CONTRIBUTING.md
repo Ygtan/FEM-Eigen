@@ -24,8 +24,9 @@
 1. 构建通过：
 
    ```bash
-   cmake -S . -B build
-   cmake --build build -j8
+   运行仓库根的构建配置脚本（Ninja + mingw64 g++，当前唯一维护方式）
+   cmake --build build
+   # 等价手动配置：cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=C:/msys64/mingw64/bin/g++.exe
    ```
 
 2. 测试全绿（解析解断言 + .dat 逐字节回归）：

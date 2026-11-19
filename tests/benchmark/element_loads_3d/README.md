@@ -225,3 +225,7 @@ FEM-Eigen 侧：
 - `run_tests.ps1` 增加两段；`build/CTestTestfile.cmake` 手动同步
   （本机 `CMakeCache.txt` 的 `CMAKE_MAKE_PROGRAM` 仍损坏，无法直接重新 configure，
   用临时目录 + `MSYS Makefiles` 验证语法后同步；该文件被 git 忽略）。
+
+> **构建方式更新**：上文所述 `CMAKE_MAKE_PROGRAM` 损坏、手工同步 CTest 条目为
+> 2026-11-15 前后历史状态。当前 `build/` 已由仓库根构建配置脚本以 Ninja +
+> mingw64 g++ 重建，CTest 条目由 CMake 自动生成（现 44 条），无需手工同步。

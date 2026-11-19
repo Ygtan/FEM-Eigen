@@ -80,3 +80,6 @@ python tests/benchmark/prestress_loss_anti_2d/build_reference.py --bin _d_build
   接触摩擦对拍；不把 B4 能力矩阵涂成 `Y`。
 - 3D 探针只验证同一份参数在 2D/3D 共用内核算出同一组分项值，不代表 3D 用户报告层
   已新增独立的 `[PRESTRESSLOSS3D]` 段。
+
+> **当前状态更新（HEAD=ff4e51c）**：B4 的 **2D 格**已于第二十七次由 `P` 推 `Y`，
+> 3D 口径不同；上文保留作当时事实锚点（见 `CHANGELOG.md` 第 165 行）。

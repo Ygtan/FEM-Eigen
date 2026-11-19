@@ -250,19 +250,12 @@
 - 新增示例程序 `example_stage`。
 - 校验文件：`verify_stage.dat`、`verify_stage_advanced.dat`
 
-## 当前可用编译目录
+## 当前可用编译目录（2026-11-19 更新）
 
-由于原 `build` 目录部分目标文件被系统占用，当前使用：
-
-```text
-build_cable
-```
-
-锁释放后仍可执行：
-
-```powershell
-cmake --build "D:\AI-work\FEM-Eigen\build"
-```
+当前统一使用仓库根的构建配置脚本重建 `build/`（Ninja + mingw64 g++），
+`cmake --build "D:\AI-work\FEM-Eigen\build"` 可直接增量编译。
+历史 `build_cable` / `build_debug` / `_d_build` / `_clean_build` / `_c_build` 均已废弃并清理，
+不再作为可用目录；原文「当前使用 build_cable」为当时（2026-10-30）事实，保留作历史记录。
 
 ## 文档
 

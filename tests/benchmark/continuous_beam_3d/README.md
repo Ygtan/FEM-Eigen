@@ -188,3 +188,7 @@ FEM-Eigen 3D exe 需要 `C:\msys64\mingw64\bin` 在 PATH。
 - 补齐 3D 内核的 `*ELEMENT_LOAD` / `*GRAVITY`，让 3D 算例也能用真实分布荷载与自重。
 - 若需要与 BEAM188 严格数值对齐，可在 ANSYS 侧用 `KEYOPT(3)=3` + 截面级
   剪切控制做受控对照，并单独建一套 Timoshenko 参考值。
+
+> **构建方式更新**：上文所述 `CMAKE_MAKE_PROGRAM` 损坏、手工同步 CTest 条目为
+> 2026-11-15 前后历史状态。当前 `build/` 已由仓库根构建配置脚本以 Ninja +
+> mingw64 g++ 重建，CTest 条目由 CMake 自动生成（现 44 条），无需手工同步。

@@ -67,3 +67,7 @@ CTest：`ctest -R initial_imperfection_3d_benchmark --test-dir <build> -V`。
 - 只在 `snap_probe` 独立探针层，**未接 `cable_solver` 成桥态主链路**；
 - 不跑 ANSYS；本项不把能力矩阵 B3 行 `P→Y`；
 - 缺陷建模为无应力几何偏差（L0 同步），残余应力型未纳入本项验收。
+
+> **当前状态更新（HEAD=ff4e51c）**：B3「非线性稳定全过程」3D 格已于第二十二次
+> （2026-11-16）由 `P` 推 `Y`，五项力学在 opt-in 探针层均已闭环；上文保留作当时
+> 事实锚点。边界见 `CHANGELOG.md` 第 350-371 行与 `能力边界矩阵.md`，本说明不改任何能力格口径。

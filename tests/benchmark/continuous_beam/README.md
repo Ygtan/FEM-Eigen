@@ -191,3 +191,7 @@ C:\Users\user\anaconda3\python.exe D:\AI-work\BridgeStudio\cases\run_cases.py --
 - 比对脚本复用了 `../ansys/compare_ansys.py` 的 `parse_result` / `extract`，
   保证两个 benchmark 不会各自维护一套 `.result` 列映射；`spring_force` 是本目录扩展的
   唯一特殊 kind。
+
+> **构建方式更新**：上文所述 `CMAKE_MAKE_PROGRAM` 损坏、手工同步 CTest 条目为
+> 2026-11-15 前后历史状态。当前 `build/` 已由仓库根构建配置脚本以 Ninja +
+> mingw64 g++ 重建，CTest 条目由 CMake 自动生成（现 44 条），无需手工同步。

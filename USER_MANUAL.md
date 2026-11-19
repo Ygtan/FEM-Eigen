@@ -104,7 +104,9 @@ snap-through）五项 opt-in benchmark，以及 B4 的 σl2 附录 G 反摩擦
 结构时变徐变链（第 35 项 `creep_shrinkage_time_2d_benchmark`，75 checks）、
 2D 阶段分项损失 + 阶段有效预加力（第 36 项 `stage_loss_2d_benchmark`，269 checks）与
 B5 成桥态无应力曲率（第 37 项 `unstressed_curvature_3d_benchmark`，111 checks）。
-合计 **37 个 CTest**，全部离线，由 `run_tests.ps1` 与 `ctest` 双入口覆盖。
+合计 **37 个 CTest**（截至第二十四次的历史口径），全部离线，由 `run_tests.ps1` 与 `ctest` 双入口覆盖。
+
+**当前状态（HEAD=`ff4e51c`）**：CTest 已注册 **44 项**，第 40~44 项依次为组合体系内核 opt-in、分级顶推 stage CE 注入、组合体系 benchmark、组合体系建造器与梁拱组合 benchmark；`ctest --test-dir build -N` 实测 `Total Tests: 44`。
 其中第 35 项用只读探针 `creep_probe_2d.exe` 暴露 `code_loads.hpp` 连续拟合
 的 `φ0/βH/εcs0` 与逐龄期 `φ/εcs/βs/E_eff`，由独立 Python 闭式 oracle
 逐键核对，并以硬断言锁死与 σl6 表值链的口径隔离（βH 803.25 vs 961.76、
@@ -681,8 +683,9 @@ Newton    (I + G_full)·δ = -(ΔX + u)，G_full = du/dX
 - **B3 仍 `P` 不 `Y`**：位移控制 / Riks、分支屈曲与分支切换、初始
   缺陷、材料非线性、动力 snap-through、施工阶段中间态全过程稳定
   均未闭环；③a 只收口「起点同源」「施工阶段段共存」「真实桥梁
-  越过极值点」三处。详见 BridgeStudio
-  `B类后续项接入规格.md` §2.5 / §2.6。
+  越过极值点」三处（以上为第二十次当时状态）。**更新**：第二十二次（2026-11-16）已把
+  「非线性稳定全过程」3D 格由 `P` 推 `Y`，五项力学在 opt-in 探针层均已闭环；详见
+  `CHANGELOG.md` 第 350-371 行与 `input_format_3d.md` 第 961-970 行，边界以能力边界矩阵为准。
 
 ### 9.11 施工阶段中间态全过程稳定 opt-in（`STABASIS=STAGE`，③b）
 
@@ -724,8 +727,8 @@ ANSYS 18.0 用 `step1 TIME=1` 求同一阶段平衡态、`step2` 以
 **能力与边界（如实登记）**：`STAGE` 是独立 opt-in，默认路径输出
 逐位不变；CB3D23 是研究构型而非真实桥梁施工阶段，也不覆盖 CR 梁 /
 索的真实施工工序。位移控制 / Riks、分支屈曲与分支切换、初始缺陷、
-材料非线性、动力 snap-through 仍未闭环，因此 **B3 仍 `P` 不 `Y`**。
-详见 BridgeStudio `B类后续项接入规格.md` §2.5 / §2.6。
+材料非线性、动力 snap-through 仍未闭环，因此 **B3 仍 `P` 不 `Y`**（第二十次当时状态）。
+**更新**：第二十二次已推 `Y`（见 `CHANGELOG.md` 第 350-371 行），本段保留作历史锚点。
 
 ## 10. 输出与可视化
 

@@ -1931,3 +1931,17 @@ f.M2 = fphys(5);    // 右端弯矩
 - `CholmodSolver` 分阶段求解：`analyzePattern` / `factorize` / 单右端项 / 多右端项。
 - 单元：一维/二维/三维桁架、二维平面应力三角形（CST）、三维四面体（T4）。
 - 内置 Eigen 3.3.9 与 AMGCL 1.5.0 头文件。
+
+## 当前状态补充（HEAD=ff4e51c，2026-11-19）
+
+> 本节只追加现状，不改写上面的历史条目。自 2026-11-18 第 40 项后又有四项落地：
+>
+> - 第 40 项协作体系内核 opt-in（`3c08ed4`，CTest `combo_system_3d_benchmark`）；
+> - 第 41/42/43 项分级顶推 stage CE 注入与组合体系 benchmark / 建造器（`d58db5e`）；
+> - 第 44 项梁拱组合 benchmark（`ff4e51c`，CTest `beam_arch_benchmark`）。
+>
+> 因此上面「未做」栏中的「分级顶推 stage 均未开工」已完成；
+> `ctest --test-dir build -N` 实测 `Total Tests: 44`（注意 CTest 列表显示序号与
+> 本变更日志的「第 N 项」标签是两套编号体系，二者不一一对应）。
+> `tests/regression/baselines` 实测 37 个文件；构建目录当前为 Ninja + mingw64 g++ 的 `build/`，
+> 历史 `build_debug` / `build_cable` / `_d_build` / `_clean_build` / `_c_build` 已清理。

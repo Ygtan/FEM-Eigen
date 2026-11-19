@@ -207,7 +207,7 @@ powershell -ExecutionPolicy Bypass -File D:\AI-work\FEM-Eigen\run_tests.ps1
 - FEM 共转列式索用 Lagrangian 工程应变，ANSYS NLGEOM 用 Almansi，
   一阶一致、差异 `O(eps²)`；本算例 eps 控制在 1e-3 量级。
 - ANSYS 18.0 的 `LINK180 KEYOPT(3)=1` undocumented 警告是版本行为，
-  升级后需重跑 `probes/link180_nl_probe.py` 并复核 `ansys_log_expect`。
+  升级后需重跑 `../nonlinear_ansys_3d/probes/link180_nl_probe.py` 并复核 `ansys_log_expect`。
 - `build/CTestTestfile.cmake` 由 CMake 生成、被 `.gitignore` 排除，不入库。
   本机旧 `build/` 缓存的生成器是 `MinGW Makefiles` 却配了 MSYS 的
   `C:/msys64/usr/bin/make.exe`（两者不兼容，试编译阶段路径被反斜杠截断），

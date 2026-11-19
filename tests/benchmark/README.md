@@ -49,23 +49,27 @@
 | `material_nonlinear_3d/` | `material_nonlinear_3d_benchmark` | **第二十一次力学③**：材料非线性接入 3D CR 梁（`MATKIND=STEEL/CONCRETE`，Gauss 纤维截面）/ 单轴应力-应变平台 + 矩形塑性铰逐阶段屈服 + 混凝土受拉开裂退出 / 弹性段纤维 vs Kl12 逐位对齐 / 独立 Python（numpy Gauss）纤维积分锚点 / 二进制逐字节重放；默认 ELASTIC 零污染 | 矩形截面纤维梁 | **491** |
 | `bifurcation_switch_3d/` | `bifurcation_switch_3d_benchmark` | **第二十一次力学④**：分岔点检测与分支切换（`BIFURC=1`）/ `pivotRatio` + 一致切线最小特征值双确认 / 高拱 von Mises 反对称分岔 `L³=L0·h²` 闭式锚点（先于对称极值点）/ 模态扰动切换后承载力降与对称破缺 / 对称模态 / 零幅值 / 越界模态负例 / 二进制逐字节重放；FEM 自洽，不跑 ANSYS，默认零污染 | 高拱 von Mises 桁架（B=1,H=3） | **42** |
 | `dynamic_snapthrough_3d/` | `dynamic_snapthrough_3d_benchmark` | **第二十一次力学⑤**：Newmark-β 隐式动力时程 + 一致/集中质量 + Rayleigh 阻尼（`dyn_probe`，独立新模块）/ 独立 SDOF RK4 逐采样点位移/速度锚点 / `P=0.85·P_cr` 低于静力极限仍动力跃越 / 爬升 / 半正弦 / 低荷载 / 阻尼 / 质量 / dt 加密 / 能量外功 / 零质量 / 零步长 / 非法 β / `DYN=0` 负例 + 二进制逐字节重放；FEM 自洽，不跑 ANSYS | 浅拱 von Mises 桁架（B=2,H=0.5） | **88** |
+| `prestress_loss_anti_2d/` | `prestress_loss_anti_2d_benchmark` | B4 σl2 附录 G 反摩擦 / 分项损失明细 | **117** |
+| `prestress_loss_creep_2d/` | `prestress_loss_creep_2d_benchmark` | B4 σl6 附录 C 显式表值 / 分项损失 | **142** |
+| `creep_shrinkage_time_2d/` | `creep_shrinkage_time_2d_benchmark` | 结构时变徐变链 | **75** |
+| `stage_loss_2d/` | `stage_loss_2d_benchmark` | 2D 阶段分项损失 + 阶段有效预加力 | **269** |
+| `unstressed_curvature_3d/` | `unstressed_curvature_3d_benchmark` | B5 成桥态无应力曲率 | **111** |
+| `dual_plane_suspension_3d/` | `dual_plane_suspension_3d_benchmark` | 双主缆 1000 m 地锚式 / 多平面镜像 | 见目录说明 |
+| `combo_system_3d/` | `combo_system_3d_benchmark` | 协作体系内核 opt-in（`SYSTEM=COOP`） | 见 CHANGELOG |
+| `stage_ce_jack_3d/` | `stage_ce_jack_3d_benchmark` | 分级顶推 stage CE 注入 | 见目录 `.dat` |
+| `combo_3d_builder/` | `combo_3d_builder_benchmark` | 斜拉-悬索协作建造器（第 5 求解键） | 见 CHANGELOG |
+| `beam_arch/` | `beam_arch_benchmark` | 梁拱/拱梁线性共同受力建造器 | 见 CHANGELOG |
 
 另有 4 个解析/内核单测（`analytical_exact_solutions_2d/3d`、
 `nonlinear_co_rotational_3d`、`shape_sensitivity_3d`）与 1 个
-`dat_byte_regression`：② 阶段为 23 个 CTest，③a 新增第 24 / 25 项后
-**合计 25 个 CTest**，③b 新增第 26 项 `stage_stability_3d_benchmark` 后
-**合计 26 个 CTest**，第二十次 Riks 闭环新增第 27 项
-`riks_stage_stability_3d_benchmark` 后**合计 27 个 CTest**，第二十一次力学①
-新增第 28 项 `displacement_control_3d_benchmark` 后**合计 28 个 CTest**，
-力学②新增第 29 项 `initial_imperfection_3d_benchmark` 后**合计 29 个 CTest**，
-力学③新增第 30 项 `material_nonlinear_3d_benchmark` 后**合计 30 个 CTest**，
-力学④新增第 31 项 `bifurcation_switch_3d_benchmark` 后**合计 31 个 CTest**，
-力学⑤新增第 32 项 `dynamic_snapthrough_3d_benchmark` 后**合计 32 个 CTest**。
-③a 实测全量 `ctest` 25/25；③b 干净构建 `ctest` 26/26；Riks 闭环后
-`ctest` 27/27；位移控制闭环后干净构建 `ctest` 28/28；初始缺陷闭环后
-`ctest` 29/29；材料非线性闭环后 `ctest` 30/30；分支切换闭环后
-`ctest` 31/31；动力 snap-through 闭环后 `ctest` 32/32、
-`run_tests.ps1 -BuildDir _d_build` `ALL TESTS PASSED`。
+`dat_byte_regression`。**当前口径（HEAD=`ff4e51c`）为 44 个 CTest**：
+② 阶段 23 项 → ③a 25 项 → ③b 26 项 → Riks 闭环 27 项 → 五项力学 32 项 →
+B4/B5 与徐变链 37 项 → 双索面 38 项 → 3D CE 39 项 → 协作体系 40 项 →
+分级顶推 CE / 组合体系 benchmark / 建造器 / 梁拱组合至 44 项。
+历史累加记录（保留作锚点）：③a 实测 `ctest` 25/25；③b 26/26；Riks 闭环后
+27/27；位移控制 28/28；初始缺陷 29/29；材料非线性 30/30；分支切换 31/31；
+动力 snap-through 32/32。**当前实测** `ctest --test-dir build -N` 为
+`Total Tests: 44`，`build/` 下有 49 个 exe；`ctest -L benchmark` 为 39 项。
 
 > **构建工具链必须与冻结证据一致**：历史冻结输出全部由
 > `C:/msys64/mingw64/bin/g++.exe`（`-O3 -DNDEBUG`）产出。若改用
@@ -89,7 +93,7 @@
 ## 从零复现（换机 / 重建）
 
 `build/` 及其 `CTestTestfile.cmake` 由 CMake 生成、被 `.gitignore` 排除，
-**不入库**。干净的 configure 会自动生成全部 30 条注册，不需要手工同步。
+**不入库**。干净的 configure 会自动生成全部 44 条注册，不需要手工同步。
 
 ```bash
 # MSYS2 / MinGW-w64 环境。**必须显式锁定 mingw64 编译器**（见上方工具链说明），
@@ -123,6 +127,8 @@ configure 在 ③a 阶段自动生成 **25 条 `add_test`**、③b 后为
 `cable_solver.exe` / 头文件 / 冻结证据、不新增 exe）。③a 全新目录
 `ctest` **25/25 Passed**，③b 注册第 26 项后 `ctest` **26/26 Passed**，
 Riks 闭环注册第 27 项后 `ctest` **27/27 Passed**。
+
+**当前（HEAD=`ff4e51c`）**：CTest 注册 44 条、`build/` 下 49 个 exe，`ctest --test-dir build -N` 实测 `Total Tests: 44`；构建统一走仓库根的构建配置脚本（Ninja + mingw64 g++），历史 `_d_build` 目录已清理。
 即换机后无需手工同步
 `CTestTestfile.cmake`，也无需 ANSYS 许可即可全量回归；M 阶段主链路
 口径与数字见 `stable_path_3d/README.md`，N 阶段 CR 梁刚接框架

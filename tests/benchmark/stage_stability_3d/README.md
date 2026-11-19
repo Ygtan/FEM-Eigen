@@ -139,3 +139,7 @@ python build_reference_stage_state.py [--cases <dir>] [--out <reference dir>]
 材料非线性、动力 snap-through 均未闭环。因此 **B3 仍 `P` 不 `Y`**，
 依据见 `BridgeStudio/B类后续项接入规格.md` §2.5 / §2.6；本项不代替
 该结论，也不得靠改文档提前打勾。
+
+> **当前状态更新（HEAD=ff4e51c）**：B3「非线性稳定全过程」3D 格已于第二十二次
+> （2026-11-16）由 `P` 推 `Y`，五项力学在 opt-in 探针层均已闭环；上文保留作当时
+> 事实锚点。边界见 `CHANGELOG.md` 第 350-371 行与 `能力边界矩阵.md`，本说明不改任何能力格口径。

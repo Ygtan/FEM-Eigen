@@ -153,3 +153,7 @@ CTest 里 `cable_arch_3d_benchmark` / `cable_solver_smoke` /
 | CB3D09 回归兼容性 | CB3D03 / CB3D04 / CB3D09 的 APDL 逐字节不变（方向节点与 `*CLOAD` 合并只在需要时生效） |
 | 既有链路 | 2D 84/84、3D 纯梁 113/113 均照常通过，`.dat/.inp` 未改动 |
 | G 阶段对标 | 见 `nonlinear_ansys_3d/README.md`：325/325 离线、616 个 CSV 值实时复核零差异 |
+
+> **构建方式更新**：上文所述 `CMAKE_MAKE_PROGRAM` 损坏、手工同步 CTest 条目为
+> 2026-11-15 前后历史状态。当前 `build/` 已由仓库根构建配置脚本以 Ninja +
+> mingw64 g++ 重建，CTest 条目由 CMake 自动生成（现 44 条），无需手工同步。

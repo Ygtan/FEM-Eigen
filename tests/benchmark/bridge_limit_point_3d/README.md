@@ -16,7 +16,7 @@ ANSYS，也不重新建模，只用当前 `cable_solver.exe` 重放两个 `.dat`
 ② 阶段打通了「稳定路径从成桥态起步」的两段 ANSYS 求解，但路径始终停在
 **上升段**，`λ` 单调增加；球面弧长法真正的能力是越过 `dλ/ds = 0` 的
 极限点继续跟踪下降段（`λ` 减小而位移继续增大）。此前只有
-`snap_through_ansys_3d` / `frame_postbuckling_ansys_3d` 这类抽象构件
+`snap_through_ansys_3d` / `frame_postbuckling_3d` 这类抽象构件
 探针，**没有真实桥梁算例**证明主链路 `cable_solver` 能做到。
 
 ## 构型（如实边界）
@@ -130,3 +130,7 @@ python build_reference_limit_point.py <cases_dir> [reference_dir]
 初始缺陷、材料非线性，也不改变 `[STABILITY]` 起点仍是**成桥态**这一
 事实（不是施工阶段中间态）。B3 是否推 `Y` 见
 `BridgeStudio/B类后续项接入规格.md` §2.5 / §2.6，本项不代替该结论。
+
+> **当前状态更新（HEAD=ff4e51c）**：B3「非线性稳定全过程」3D 格已于第二十二次
+> （2026-11-16）由 `P` 推 `Y`，五项力学在 opt-in 探针层均已闭环；上文保留作当时
+> 事实锚点。边界见 `CHANGELOG.md` 第 350-371 行与 `能力边界矩阵.md`，本说明不改任何能力格口径。

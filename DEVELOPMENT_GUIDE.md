@@ -116,10 +116,10 @@ Newton-Raphson：`assembleState` 每步组装 `Fint/Fext` 与一致切线（轴�
 - `ansys/`：100m 简支梁，参考值为 ANSYS BEAM4 的欧拉-伯努利闭式解。
 - `bridge/`：80m 系杆拱，参考值来自用户提供的 ANSYS 结果（`bridge_tied_arch_80m_apdl_disp.txt`、`..._elemforce.txt`），`compare_bridge.py` 比对节点位移与单元内力。
 
-以上早期条目均接入 CTest 与 `run_tests.ps1`。**当前全量口径以
-`tests/benchmark/README.md` 为准：③a 之后合计 25 个 CTest，
-③b 新增第 26 项后合计 26 个 CTest，Riks 闭环新增第 27 项后
-合计 27 个 CTest**，
+以上早期条目均接入 CTest 与 `run_tests.ps1`。**当前全量口径（HEAD=`ff4e51c`）为
+合计 44 个 CTest**（③a 后 25、③b 后 27、五项力学与 B4/B5 后 37，
+第 40~44 项新增组合体系内核/分级顶推 CE/组合体系 benchmark/建造器/梁拱组合）；
+`ctest --test-dir build -N` 实测 `Total Tests: 44`，
 `ctest` 与 `run_tests.ps1` 双入口覆盖，`run_tests.ps1 -BuildDir <dir>`
 可指向干净构建目录。③a 新增两项纯离线回归：
 
@@ -217,7 +217,8 @@ Newton-Raphson：`assembleState` 每步组装 `Fint/Fext` 与一致切线（轴�
 - **③a：能力矩阵不得靠改文档提前打勾**。③a 只收口起点同源、
   施工阶段段共存、真实桥梁越过极值点三处；分支屈曲 / 分支切换、
   初始缺陷、材料非线性、动力 snap-through、施工阶段中间态全过程
-  稳定仍未闭环，B3 在 `能力边界矩阵.md` 中**仍 `P` 不 `Y`**。
+  稳定仍未闭环，B3 在 `能力边界矩阵.md` 中**仍 `P` 不 `Y`**（③a 当时事实，保留不删；
+  第二十二次已由 `P` 推 `Y`，见 `CHANGELOG.md` 第 350-371 行）。
 - **③b：施工阶段链路也必须回传"同源模型"**。③a 已让
   `solveCompletionState3D()` 等按值迭代函数回传 `basisModel`，
   但 `solveModel3DStagesNonlinear()` 的 `NLStageResult3D` 仍只回传
@@ -236,5 +237,5 @@ Newton-Raphson：`assembleState` 每步组装 `Fint/Fext` 与一致切线（轴�
   运动机构、轴向应变取约 `2e-4` 避开 `LINK180` Almansi 应变差异；
   它证明的是「起点可放到施工阶段中间态」，不是真实桥梁施工阶段
   全过程稳定。§2.5 的位移控制 / Riks、分支屈曲与分支切换、
-  初始缺陷、材料非线性、动力 snap-through 仍未闭环，
-  **B3 仍 `P` 不 `Y`**。
+  初始缺陷、材料非线性、动力 snap-through 仍未闭环，**B3 仍 `P` 不 `Y`**
+  （③b 当时事实；第二十二次五项力学已收口并推 `Y`，见 `CHANGELOG.md` 第 350-371 行）。

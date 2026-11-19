@@ -206,3 +206,7 @@ powershell -ExecutionPolicy Bypass -File D:\AI-work\FEM-Eigen\run_tests.ps1
 | `BridgeStudio/ansys_bridge_tower.py` | F 阶段 CB3D09 真实竖直塔柱斜拉桥构造器 |
 | `FEM-Eigen/tests/benchmark/cable_arch_3d/` | CB3D03/04/09 线性混合单元 + CB3D05 非线性 smoke |
 | `probes/README.md` 及目录下 16 个 `*_probe.py` / `trial.py` / `diag_reaction.py` | A~G 全部 ANSYS 语义探测脚本与实测结论归档 |
+
+> **构建方式更新**：上文所述 `CMAKE_MAKE_PROGRAM` 损坏、手工同步 CTest 条目为
+> 2026-11-15 前后历史状态。当前 `build/` 已由仓库根构建配置脚本以 Ninja +
+> mingw64 g++ 重建，CTest 条目由 CMake 自动生成（现 44 条），无需手工同步。

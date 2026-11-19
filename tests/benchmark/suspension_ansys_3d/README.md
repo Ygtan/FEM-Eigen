@@ -202,5 +202,9 @@ cache 的 make 路径损坏而手工同步，另一台机器重新 configure 会
 - 主缆线形找形本身（`[CABLESHAPE]` 的索多边形解）是 FEM 内核能力，
   ANSYS 侧没有独立复算；本批验证的是**给定找形结果与下料长度后，
   两套软件对同一平衡态的力学响应一致**。
-- ANSYS 版本升级后需重跑 `probes/link180_nl_probe.py` 复核
+- ANSYS 版本升级后需重跑 `../nonlinear_ansys_3d/probes/link180_nl_probe.py` 复核
   `KEYOPT(3)=1` 行为，并同步 `ansys_log_expect` 的 warning 计数。
+
+> **构建方式更新**：上文所述 `CMAKE_MAKE_PROGRAM` 损坏、手工同步 CTest 条目为
+> 2026-11-15 前后历史状态。当前 `build/` 已由仓库根构建配置脚本以 Ninja +
+> mingw64 g++ 重建，CTest 条目由 CMake 自动生成（现 44 条），无需手工同步。

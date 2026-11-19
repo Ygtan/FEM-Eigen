@@ -10,8 +10,9 @@ D:\AI-work\FEM-Eigen
 
 ```powershell
 $env:PATH = "C:\msys64\mingw64\bin;C:\msys64\usr\bin;$env:PATH"
-cmake -S "D:\AI-work\FEM-Eigen" -B "D:\AI-work\FEM-Eigen\build_debug" -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build "D:\AI-work\FEM-Eigen\build_debug"
+cmake -S "D:\AI-work\FEM-Eigen" -B "D:\AI-work\FEM-Eigen\build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=C:/msys64/mingw64/bin/g++.exe
+cmake --build "D:\AI-work\FEM-Eigen\build"
+:: 或运行仓库根的构建配置脚本一键重建（当前唯一维护的构建方式）
 ```
 
 ## 自动测试

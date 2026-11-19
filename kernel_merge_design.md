@@ -8,7 +8,7 @@
 
 原则：**先验后改**。每一步都要保证
 - `test_2d` / `test_3d`（解析解断言）全过；
-- `dat_byte_regression`（31 个黄金基线逐字节回归）全过；
+- `dat_byte_regression`（37 个黄金基线逐字节回归）全过；
 - `ansys_benchmark`（ANSYS BEAM4 对标）全过。
 
 ## 约定

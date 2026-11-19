@@ -123,3 +123,7 @@ ctest --test-dir <build_dir> -R riks_stage_stability_3d --output-on-failure
 - 与 ANSYS 的关系：本项**不跑 ANSYS**。ANSYS `ARCLEN` 是球面型，
   与本项目 RIKS 正交型不同源；如要做 ANSYS 对拍，应对
   `PATHMETHOD=SPHERE`，证据在第 17 / 26 项。
+
+> **当前状态更新（HEAD=ff4e51c）**：B3「非线性稳定全过程」3D 格已于第二十二次
+> （2026-11-16）由 `P` 推 `Y`，五项力学在 opt-in 探针层均已闭环；上文保留作当时
+> 事实锚点。边界见 `CHANGELOG.md` 第 350-371 行与 `能力边界矩阵.md`，本说明不改任何能力格口径。

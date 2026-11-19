@@ -22,9 +22,9 @@ L 阶段补的是**独立 opt-in 探针**，不是把主链路悄悄改成已支
 |---|---|
 | `stability_path_3d.hpp` | 新文件：Crisfield 球面弧长法，λ 为未知量 |
 | `fem_3d_nl.hpp` / `NonlinearOptions3D` | **未改动**，主求解器仍是荷载控制 Newton |
-| `cable_solver.cpp` / `[STABILITY]` | **未接入**，不新增 `STABILITY=1` 或 `[STABILITY]` |
+| `cable_solver.cpp` / `[STABILITY]` | M 阶段（CB3D18）已 opt-in 接入 `STABILITY=1`，由第 39 项 CTest 覆盖；本表为当时快照 |
 | `input_format_3d.md` 主格式 | **未改**，只在附录登记探针参数文件 |
-| `verify_b_class_spec.py` 守卫断言 | **仍全部通过**（主链路确实未接入 B3） |
+| `verify_b_class_spec.py` 守卫断言 | **仍全部通过**（当时主链路未接入 B3；现已 opt-in 接入） |
 
 ## 2. 内核算法
 
