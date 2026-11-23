@@ -511,6 +511,9 @@ struct CRElemData {
     double L0 = 0.0;              // 无应力长度
     double w = 0.0;               // 缆索单位长度重量 N/m（>0 启用垂度效应）
     double istrnEff = 0.0;        // 初应变（含收缩）
+    // B5 共转链无应力曲率 1/m（默认 0 = 现行为）。与线性链
+    // fem_3d.hpp::Element3D::k0y/k0z 同源；只接受 BEAM，Eeff 已含 χφ。
+    double k0y = 0.0, k0z = 0.0;
     Eigen::Matrix<double, 12, 12> Kl12 = Eigen::Matrix<double, 12, 12>::Zero();
     Eigen::Matrix<double, 14, 14> Kl14 = Eigen::Matrix<double, 14, 14>::Zero();
 
@@ -546,6 +549,10 @@ inline CRElemData crMakeElemData(const Model3D& m, const Element3D& e, const Dof
     const double Lg = std::max((d.p2 - d.p1).norm(), 1e-12);
     d.L0 = (e.L0 > 0.0) ? e.L0 : Lg;
     d.w = e.w;
+    d.k0y = e.k0y;
+    d.k0z = e.k0z;
+    if ((d.k0y != 0.0 || d.k0z != 0.0) && e.type != "BEAM")
+        throw std::runtime_error("共转列式无应力曲率 K0Y/K0Z 只支持 BEAM 单元");
     // 正的收缩应变与正的初应变相反：初应变伸长，收缩缩短。
     // 阶段循环把模型收缩写进 e.ecs，且 mc.shrinkageEcs 保持 0，避免两个字段各算一遍。
     d.istrnEff = e.istrn - m.shrinkageEcs - e.ecs;
@@ -603,6 +610,8 @@ inline CRElemData crMakeElemData(const Model3D& m, const Element3D& e, const Dof
         fn.props = computeSectionProperties(fn.sec.fibers);
         fn.Ay = fn.Az = d.A;
     }
+    if ((d.k0y != 0.0 || d.k0z != 0.0) && d.fibnl.enabled)
+        throw std::runtime_error("共转列式暂不支持无应力曲率 K0 与材料非线性纤维梁组合");
     return d;
 }
 
@@ -800,6 +809,20 @@ inline void crElementInternal(const CRElemData& ed,
                         tangentOk = true;
                     }
                 }
+            }
+            // B5 共转链无应力曲率：与线性链 elementEquivalentLoad3D() 严格同式。
+            // 线性：端内力 = Kl·u − f_eq，f_eq(θy1)=−EIy·κ0y、
+            // f_eq(θy2)=+EIy·κ0y（θz 同式）。故在局部端力 q 上减去 f_eq：
+            //   q[4]  += EIy·κ0y,  q[10] -= EIy·κ0y
+            //   q[5]  += EIz·κ0z,  q[11] -= EIz·κ0z
+            // 这样共转与线性都有 M=EI(κ−κ0)，零外荷载悬臂自平衡成常曲率圆弧。
+            // Eeff 已含 χφ（crMakeElemData: E/(1+χφ)），故与线性链 χφ 同源。
+            // q 同时喂给 crBeamTangent12 的几何项，初弯矩的随动刚度自动一致。
+            if (ed.k0y != 0.0 || ed.k0z != 0.0) {
+                const double m0y = ed.Eeff * ed.Iy * ed.k0y;
+                const double m0z = ed.Eeff * ed.Iz * ed.k0z;
+                q[4]  += m0y;  q[10] -= m0y;
+                q[5]  += m0z;  q[11] -= m0z;
             }
             f.head<12>() = st.B.transpose() * q;
             if (ql) { (*ql).setZero(); ql->head<12>() = q; }

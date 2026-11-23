@@ -2,6 +2,27 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-11-23
+
+### B5 共转列式无应力曲率 κ0——第 45 项 CTest
+
+按用户 `①A` 放行内核：
+
+- `fem_3d_nl.hpp::CRElemData` 增 `k0y/k0z`（默认 0），`crMakeElemData()` 从
+  `Element3D` 拷贝；非 BEAM、K0 与纤维材料非线性组合均显式拒绝。
+- `crElementInternal()` 梁分支在局部端力 `q` 上追加与线性链
+  `elementEquivalentLoad3D()` 同式的固端矩（`q[4]/q[10]`=κ0y，
+  `q[5]/q[11]`=κ0z），含 κ0 的 `q` 同时送进 `crBeamTangent12()` 几何项，
+  随动初弯矩自洽。χφ 第一版按「总 χφ 同源」：`Eeff=E/(1+χφ)` 同时进
+  刚度与固端矩；龄期增量 `dphi` 与 κ0 耦合未研究。
+- `curvature_cr_probe.cpp`：文件驱动输出含转角的全 6 DOF + 梁端内力，
+  力学完全复用 `solveModel3DStagesNonlinear()`。
+- 第 45 项 CTest `curvature_cr_3d_benchmark` 52/52：10 单元离散在
+  `κ0L=0.5 rad` 对齐圆弧闭式解（平动 rtol 5e-3、转角 1e-9），χφ 自由弯曲
+  消去/端弯矩生效，`κ0=0` 零污染，非 BEAM 硬负例；既有 44 项全绿。
+- 未做：真实制造参数、全桥 `My` 的 ANSYS 非线性对拍、龄期增量耦合。
+  BridgeStudio 能力矩阵 `3D=P` 不升格。
+
 ## 2026-11-18
 
 ### 新增：协作体系（斜拉-悬索）阶段一内核 opt-in——第 40 项 CTest

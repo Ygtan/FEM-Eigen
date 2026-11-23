@@ -622,6 +622,21 @@ if(Python3_Interpreter_FOUND)
         TIMEOUT 900
         LABELS "benchmark")
 
+    # 第 45 项：共转列式无应力曲率 benchmark（B5 ①A）。
+    # 与第 37 项线性链正交：CRElemData::k0y/k0z 在 crElementInternal 局部力
+    # 中加同式固端矩，q 同时进解析几何刚度；Eeff=E/(1+χφ) 与线性链同源。
+    # 大转动 κ0L=0.5 rad 圆弧闭式锚点 + χφ 自由弯曲消去/端弯矩生效 +
+    # κ0=0 零污染 + 非 BEAM 硬负例。离线，不跑 ANSYS。
+    add_test(NAME curvature_cr_3d_benchmark
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/curvature_cr_3d/compare_curvature_cr_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR}
+                     --cases ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/curvature_cr_3d/cases
+                     --reference ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/curvature_cr_3d/reference)
+    set_tests_properties(curvature_cr_3d_benchmark PROPERTIES
+        TIMEOUT 900
+        LABELS "benchmark")
+
     # 第 38 项：双主缆悬索桥 benchmark（双索面 3D opt-in）。
     # 冻结双/单索面两份 .dat；当前 cable_solver.exe 重放断言两平面独立
     # 找形、H 相等、全部索登记（2×(主缆段+吊索)）；单索面输出不得出现
@@ -757,6 +772,10 @@ fem_add_executable(cable_sag_probe cable_sag_probe.cpp)
 # 暴露成文件驱动 CSV，供 tests/benchmark/beam_nl_ansys_3d 与 ANSYS
 # BEAM188 + NLGEOM 端到端对标。力学完全复用内核，不新增单元公式。
 fem_add_executable(beam_nl_probe beam_nl_probe.cpp)
+# B5 阶段：共转列式无应力曲率 κ0 探针（CRElemData::k0y/k0z），文件驱动
+# 输出含转角的全 6 DOF + 梁端内力，供 tests/benchmark/curvature_cr_3d
+# 做大转动圆弧闭式锚点与 χφ 同源校验。力学完全复用内核，不新增公式。
+fem_add_executable(curvature_cr_probe curvature_cr_probe.cpp)
 # L 阶段：球面弧长法平衡路径跟踪探针（stability_path_3d.hpp），越过荷载
 # 极限点走完整 snap-through 下降段；与 ANSYS LINK180 + ARCLEN 对标。
 # 独立新文件，不改 fem_3d_nl.hpp 主求解器与 NonlinearOptions3D 默认值。
