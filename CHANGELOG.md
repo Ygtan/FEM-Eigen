@@ -23,6 +23,21 @@
 - 未做：真实制造参数、全桥 `My` 的 ANSYS 非线性对拍、龄期增量耦合。
   BridgeStudio 能力矩阵 `3D=P` 不升格。
 
+### 2A：3D `stage prestress loss` 追加 σl2 反摩擦中间量
+
+按用户 `2A` 放行，只补 3D 结果输出，不改 `computePrestressLosses()`、
+不改 `solveModel3DStages()`、不改任何求解数值：
+
+- `example_3d_grillage.cpp` 的 `stage prestress loss` 行在
+  `L2ANTI=1` 且存在摩擦（`BRANCH>=1`）时，与 2D `[PRESTRESSLOSS2D]`
+  同源追加 `LF=` / `DSL2D=` / `DSL2PEAK=` / `BRANCH=`，保持 12 位有效数字；
+  `L2ANTI=0`、无摩擦退化（`BRANCH=0`）和所有既有默认行逐位不变。
+- 段内仍不写束长 L；BridgeStudio 只从 `*PRESTRESS_LOSS` 表取 L，
+  按附录 G 两支展开 σl2(x) 设计辅助表，不反算 lf、不重算峰值、
+  不把沿程表接回 `σpe` 或 `Pe`。
+- `input_format_3d.md` 同步登记字段与边界，`σl2` 默认直线筋 /
+  opt-in `L2ANTI=1` 张拉端 `x=0` 代表值的历史口径不变。
+
 ## 2026-11-18
 
 ### 新增：协作体系（斜拉-悬索）阶段一内核 opt-in——第 40 项 CTest

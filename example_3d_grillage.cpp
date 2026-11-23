@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
             // 恢复，既有段（含 stage prestress force）逐位不变。
             const std::streamsize oldPrec = out.precision();
             out << std::setprecision(12);
-            for (const auto& sr : stages)
-                for (const auto& [id, d, sc] : sr.prestressLossDetails)
+            for (const auto& sr : stages) {
+                for (const auto& [id, d, sc] : sr.prestressLossDetails) {
                     out << "STAGE" << sr.stage << " P" << id
                         << " SIGMA_CON=" << sc
                         << " SL1=" << d.sigmaL1
@@ -118,8 +118,21 @@ int main(int argc, char** argv) {
                         << " SL5=" << d.sigmaL5
                         << " SL6=" << d.sigmaL6
                         << " SPE=" << d.sigmaPe
-                        << " RATIO=" << (sc > 0.0 ? d.sigmaPe / sc : 0.0)
-                        << "\n";
+                        << " RATIO=" << (sc > 0.0 ? d.sigmaPe / sc : 0.0);
+                    // 附录 G 反摩擦 opt-in：与 2D [PRESTRESSLOSS2D] 同源，
+                    // 只在 L2ANTI=1 且存在摩擦的两支追加中间量。默认路径、
+                    // 无摩擦退化（BRANCH=0）的既有行字段与顺序逐位不变。
+                    // 这四个量供 BridgeStudio 只展开 σl2(x) 设计辅助表，
+                    // 不重算 lf / Δσd / 峰值，也不改 σpe 与 Pe 的求解口径。
+                    if (d.l2Branch >= 1) {
+                        out << " LF=" << d.lf
+                            << " DSL2D=" << d.deltaSigmaD
+                            << " DSL2PEAK=" << d.deltaSigmaPeak
+                            << " BRANCH=" << d.l2Branch;
+                    }
+                    out << "\n";
+                }
+            }
             out.precision(oldPrec);
         }
     }

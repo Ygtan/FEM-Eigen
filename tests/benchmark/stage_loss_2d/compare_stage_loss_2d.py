@@ -66,14 +66,16 @@ def main() -> int:
     rdir = Path(a.reference).resolve()
     exe2, exe3 = bdir / "example_stage.exe", bdir / "loss_probe_3d.exe"
     exe_mixed = bdir / "example_mixed.exe"
+    exe_grill = bdir / "example_3d_grillage.exe"
     ref = json.loads((rdir / "stage_loss_2d.json").read_text(encoding="utf-8"))
     th = ref["thresholds"]
     print("=" * 78)
     print("第 36 项 CTest：2D 阶段分项预应力损失（B4 第二十五次）")
     print("=" * 78)
-    check("example_stage.exe / loss_probe_3d.exe / example_mixed.exe 在档",
-          all(p.is_file() for p in (exe2, exe3, exe_mixed)),
-          f"stage={exe2.is_file()} 3d={exe3.is_file()} mixed={exe_mixed.is_file()}")
+    check("example_stage.exe / loss_probe_3d.exe / example_mixed.exe / example_3d_grillage.exe 在档",
+          all(p.is_file() for p in (exe2, exe3, exe_mixed, exe_grill)),
+          f"stage={exe2.is_file()} 3d={exe3.is_file()} "
+          f"mixed={exe_mixed.is_file()} grill={exe_grill.is_file()}")
 
     fresh: dict[str, Path] = {}
     work = Path(tempfile.mkdtemp(prefix="stagelosscmp_"))
@@ -186,6 +188,53 @@ def main() -> int:
         glob = LEGACY_CASES / "creep_3d.csv"
         check("3D 冻结 CSV 逐字节不变", glob.is_file()
               and glob.read_bytes() == (wd3 / "fresh.csv").read_bytes())
+
+        # 6a) 2A：完整 3D 求解器的 stage prestress loss 段确实写四中间量。
+        # 用 anti_3d.dat 的同一张 L2ANTI 表；完整求解要求 ACTIVE 逐号列出，
+        # 探针算例的 ACTIVE=1-4 简写在这里不生效，故只改工作副本。
+        anti_cases = LEGACY_CASES.parent.parent / "prestress_loss_anti_2d" / "cases"
+        anti_dat = anti_cases / "anti_3d.dat"
+        wd_grill = work / "l2_3d_grillage"
+        wd_grill.mkdir()
+        if anti_dat.is_file():
+            (wd_grill / "anti_3d_full.dat").write_text(
+                anti_dat.read_text(encoding="utf-8").replace(
+                    "ACTIVE=1-4", "ACTIVE=1,2,3,4"), encoding="utf-8")
+        pg3 = run(exe_grill, ["anti_3d_full.dat"], wd_grill) \
+            if (wd_grill / "anti_3d_full.dat").is_file() else None
+        summary = wd_grill / "anti_3d_full_summary.txt"
+        check("3D 完整求解器重跑 L2ANTI 算例成功",
+              pg3 is not None and pg3.returncode == 0 and summary.is_file(),
+              f"rc={pg3.returncode if pg3 else 'no-dat'}")
+        line3 = ""
+        if summary.is_file():
+            lines3 = summary.read_text(encoding="utf-8", errors="replace").splitlines()
+            sec3 = next((i for i, s in enumerate(lines3)
+                         if s.strip() == "stage prestress loss"), -1)
+            line3 = (next((s for s in lines3[sec3 + 1:]
+                           if s.startswith("STAGE1 P1 ")), "")
+                     if sec3 >= 0 else "")
+        kv3loss = dict(tok.split("=", 1) for tok in line3.split() if "=" in tok)
+        check("3D stage prestress loss 行含四中间量且顺序正确",
+              all(k in kv3loss for k in L2_KEYS)
+              and line3.find(" RATIO=") < line3.find(" LF=")
+              and line3.find(" LF=") < line3.find(" DSL2D=")
+              and line3.find(" DSL2D=") < line3.find(" DSL2PEAK=")
+              and line3.find(" DSL2PEAK=") < line3.find(" BRANCH="),
+              line3[:160])
+        anti_le = anti_cases / "anti_le.loss.txt"
+        if anti_le.is_file() and kv3loss:
+            row_le = next((s for s in anti_le.read_text(
+                encoding="utf-8", errors="replace").splitlines()
+                if s.startswith("P1 ")), "")
+            kv_le = dict(tok.split("=", 1) for tok in row_le.split() if "=" in tok)
+            for key in L2_KEYS:
+                check(f"2A 3D 中间量与 2D 同参同值：{key}",
+                      key in kv_le and close(float(kv3loss[key]),
+                                             float(kv_le[key]), th["rel"], th["abs"]),
+                      f"{kv3loss.get(key)} / {kv_le.get(key)}")
+        else:
+            check("2A 3D 中间量与 2D 同参同值：样本可读", False)
 
         # 7) 默认零污染
         wd_off = work / "flag_off"
@@ -322,6 +371,12 @@ def main() -> int:
         check("3D stage prestress loss 字段顺序同源",
               all(k in src_3d for k in ("STAGE", "SIGMA_CON=", "SL1=", "SL6=",
                                         "SPE=", "RATIO=")))
+        check("3D stage prestress loss σl2 中间量与 2D 同源且 opt-in 追加",
+              all(k in src_3d for k in (
+                  '" LF="', '" DSL2D="', '" DSL2PEAK="', '" BRANCH="',
+                  "if (d.l2Branch >= 1)"))
+              and src_3d.find('" LF="') > src_3d.find('" RATIO="')
+              and src_3d.find('" BRANCH="') > src_3d.find('" LF="'))
         # 第二十七次：阶段有效预加力段的实现契约
         src_stage = (bdir.parent / "example_stage.cpp").read_text(
             encoding="utf-8", errors="replace")
