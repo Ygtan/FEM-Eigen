@@ -1278,3 +1278,24 @@ EB 口径，`IY=IZ` 消除局部轴约定差；判据区间限定 `0 ≤ v ≤ V
 `tests/benchmark/beam_nl_ansys_3d/README.md`、
 `tests/benchmark/snap_through_ansys_3d/README.md` 与
 `tests/benchmark/frame_postbuckling_3d/README.md`。
+
+## B2c：dφ-κ0 龄期松弛耦合（opt-in，默认关）
+
+`*CREEP` 增加两个键：
+
+```text
+*CREEP PHI0=1.0 T0=7.0 BETAH=7.0 POWER=0.3 CHI=0.8 K0COUPLE=1 K0T=7.0
+```
+
+`K0COUPLE=1`（或 `K0_CREEP=1`）开启耦合；`K0T` 给模型级 κ0 加载龄期
+`tκ`（天，0=用 `T0`）。`*EN` 行可写 `K0T=` 覆盖单个单元的 `tκ`：
+
+```text
+*EN,1,1,2 K0Z=0.01 K0T=7
+```
+
+耦合律：`φκ(t)=φ0·((t−tκ)/(βH+t−tκ))^power`，`Eeff(t)=E/(1+χ·φκ(t))`。
+该 `Eeff` 同时用于装配刚度、κ0 等效固端矩与共转链；自由弯曲仍满足
+`χφ` 消去自平衡。开启耦合后旧 `*STAGE DPHI=` 等效荷载关闭，避免同一
+应力被 `χφ` 与 `Δφ` 各松弛一次；未写 `K0COUPLE` 时完全保持旧口径。
+阶段 `TIME=` 必须单调不减；开耦合但无 `K0Y/K0Z` 单元显式报错。

@@ -697,6 +697,19 @@ if(Python3_Interpreter_FOUND)
         TIMEOUT 900
         LABELS "benchmark")
 
+    # 第 48 项：B2c dφ-κ0 龄期松弛耦合。opt-in K0COUPLE=1，κ0 时钟 tκ 驱动
+    # Eeff(t)；旧 DPHI 荷载在耦合下关闭以免双计。两步解析解 + 仅 κ0 自平衡 +
+    # 默认口径冻结证据 + 三个负例；离线，不改 FE 冻结算例。
+    add_test(NAME creep_kappa_3d_benchmark
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/creep_kappa_3d/compare_creep_kappa_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR}
+                     --cases ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/creep_kappa_3d/cases
+                     --reference ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/creep_kappa_3d/reference)
+    set_tests_properties(creep_kappa_3d_benchmark PROPERTIES
+        TIMEOUT 900
+        LABELS "benchmark")
+
     # 第 42 项：分级顶推 CE 施工阶段 benchmark（.dat 解析 → 非线性内核端到端）。
     # 冻结 .dat 重放：三阶段全收敛，*STAGE CE= 的增量 δ 累加为累计 Δ，
     # UX(C)-UX(T) 逐阶段命中；';' 尾随分隔符兼容、不存在 CE id 显式拒绝；
@@ -804,6 +817,9 @@ fem_add_executable(beam_nl_probe beam_nl_probe.cpp)
 # 输出含转角的全 6 DOF + 梁端内力，供 tests/benchmark/curvature_cr_3d
 # 做大转动圆弧闭式锚点与 χφ 同源校验。力学完全复用内核，不新增公式。
 fem_add_executable(curvature_cr_probe curvature_cr_probe.cpp)
+# B2c 阶段：dφ-κ0 龄期耦合探针，输出逐阶段 φκ / Δφκ / Eeff 与全 DOF 位移，
+# 供 tests/benchmark/creep_kappa_3d 做两步解析解核验。力学完全复用内核。
+fem_add_executable(creep_kappa_probe creep_kappa_probe.cpp)
 # L 阶段：球面弧长法平衡路径跟踪探针（stability_path_3d.hpp），越过荷载
 # 极限点走完整 snap-through 下降段；与 ANSYS LINK180 + ARCLEN 对标。
 # 独立新文件，不改 fem_3d_nl.hpp 主求解器与 NonlinearOptions3D 默认值。

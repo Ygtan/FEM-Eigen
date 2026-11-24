@@ -291,6 +291,9 @@ struct Element3D {
     // 语义是「该单元在无应力状态下固有的曲率」，属制造/设计给定参数，不由程序反算。
     // 只经 *EN 单元行的 K0Y=/K0Z= 录入；κ0=0 时以下游全部早退，逐位不变。
     double k0y = 0.0, k0z = 0.0;
+    // 第四十八次 B2c opt-in：κ0 的施加龄期 tκ（天），0 = 跟随模型 K0T/creepT0。
+    // 默认 0 且模型未开 K0COUPLE 时不参与计算，逐位不变。
+    double k0Age = 0.0;
     // 第四十七次 B3 opt-in：3D Timoshenko 剪切变形梁。默认全 0 = 现有
     // Euler-Bernoulli 链逐位不变。ASY/ASZ 是抵抗 Vy/Vz 的有效剪切面积 m²；
     // KY/KZ 是剪切修正系数（值 × A 得到有效剪切面积），K 是二者同值简写。
@@ -433,6 +436,12 @@ struct Model3D {
     std::map<int, PrestressLossInput> prestressLosses;
     double creepPhi = 0.0;
     double creepChi = 0.8;
+    // 第四十八次 B2c opt-in：κ0 与龄期徐变耦合。默认 false：阶段仍用 m.creepPhi
+    // 常量、dphi 仍按老口径，既有冻结结果逐位不变。
+    bool k0CreepCouple = false;
+    double k0CreepT = 0.0;      // κ0 加载龄期 tκ（天），0 = creepT0
+    double stageTime = 0.0;     // 当前阶段末龄期（仅阶段模型内传递）
+    double creepPrevTime = 0.0; // 上一阶段龄期（仅阶段模型内传递）
     // 徐变曲线 φ = φ0·[(t−t0)/(βH+t−t0)]^power。φ0=0 表示不按龄期。
     double creepPhi0 = 0.0;
     double creepT0 = 7.0;
@@ -595,23 +604,55 @@ inline Eigen::Matrix<double, 12, 12> beam3DTimoshenkoMassMatrix3D(
 // 与二维 creepCoefficientAt 的简化曲线相同。t≤t0 时 φ=0。
 // 多龄期取相邻阶段的差值，不把从加载日起的整段 φ 一次乘到后来才加上的应力上。
 // hMm 是构件自己的理论厚度。模型写了 creepH 时全桥用那一个数。
-inline double creepCoefficientAt3D(const Model3D& m, double timeDays, double hMm = 0.0) {
+inline double creepCoefficientAt3D(const Model3D& m, double timeDays,
+                                    double hMm = 0.0, double t0Override = 0.0) {
     const double h = m.creepH > 0.0 ? m.creepH : hMm;
+    const double t0 = t0Override > 0.0 ? t0Override : m.creepT0;
     double phi0 = m.creepPhi0;
     double betaH = m.creepBetaH;
     double power = m.creepPower;
     if (m.creepRh > 0.0 && h > 0.0 && m.creepFcm > 0.0) {
         const Jtg3362Creep c = jtg3362NominalCreep(
-            m.creepRh, h, m.creepFcm, m.creepT0);
+            m.creepRh, h, m.creepFcm, t0);
         phi0 = c.phi0;
         betaH = c.betaH;
         power = 0.3;
     }
     if (phi0 <= 0.0) return 0.0;
-    const double dt = std::max(0.0, timeDays - m.creepT0);
+    const double dt = std::max(0.0, timeDays - t0);
     const double den = betaH + dt;
     if (den <= 0.0) return 0.0;
     return phi0 * std::pow(dt / den, power);
+}
+
+// B2c：κ0 单元在阶段 t 的徐变系数 φ(t,tκ)。未开耦合 / 非 κ0 单元 / 非阶段解
+// 一律回退到 m.creepPhi，保证既有算例与静态 χφ 锚点逐位不变。
+inline double creepPhiForElement3D(const Model3D& m, const Element3D& e) {
+    if (!m.k0CreepCouple) return m.creepPhi;
+    if (e.k0y == 0.0 && e.k0z == 0.0) return m.creepPhi;
+    if (!(m.stageTime > 0.0)) return m.creepPhi;
+    const double t0 = e.k0Age > 0.0 ? e.k0Age
+                    : (m.k0CreepT > 0.0 ? m.k0CreepT : m.creepT0);
+    return creepCoefficientAt3D(m, m.stageTime, e.hTheory, t0);
+}
+
+// 与 κ0 等效固端矩、装配刚度共用的唯一 Eeff 入口。
+inline double effectiveModulus3D(const Model3D& m, const Element3D& e) {
+    const double phi = creepPhiForElement3D(m, e);
+    return e.E / (1.0 + m.creepChi * phi);
+}
+
+// B2c：耦合阶段的 Δφκ = φ(t,tκ) − φ(t_prev,tκ)。tκ 取单元 K0T → 模型 K0T → creepT0。
+// 未开耦合返回 0，让调用方继续用原 DPHI 口径，旧算例逐位不变。
+inline double creepDphiForElement3D(const Model3D& m, const Element3D& e,
+                                    double timeNow, double timePrev) {
+    if (!m.k0CreepCouple || !(timeNow > 0.0)) return 0.0;
+    const double t0 = e.k0Age > 0.0 ? e.k0Age
+                    : (m.k0CreepT > 0.0 ? m.k0CreepT : m.creepT0);
+    const double phiNow = creepCoefficientAt3D(m, timeNow, e.hTheory, t0);
+    const double phiPrev = timePrev > 0.0
+                         ? creepCoefficientAt3D(m, timePrev, e.hTheory, t0) : 0.0;
+    return std::max(0.0, phiNow - phiPrev);
 }
 
 // ==================== 自由度映射 ====================
@@ -963,7 +1004,7 @@ inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D
             throw std::runtime_error(
                 "无应力曲率 K0Y/K0Z 只支持 BEAM 单元；单元 "
                 + std::to_string(e.id) + " 的类型是 " + e.type);
-        const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+        const double Eeff = effectiveModulus3D(m, e);
         Eigen::VectorXd fl = Eigen::VectorXd::Zero(12);
         fl(5)  = -Eeff * e.Iz * e.k0z;   // θz1
         fl(11) = +Eeff * e.Iz * e.k0z;   // θz2
@@ -996,7 +1037,7 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
     for (const auto& e : m.elements) {
         if (!m.nodes.count(e.n1) || !m.nodes.count(e.n2))
             throw std::runtime_error("单元 " + std::to_string(e.id) + " 引用了不存在的节点");
-        const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+        const double Eeff = effectiveModulus3D(m, e);
         const std::vector<int> g = elementGdofs3D(a.dm, e);
 
         if (e.type == "BEAM") {
@@ -1060,7 +1101,7 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
         const Vec3 d = m.nodes.at(e.n2) - m.nodes.at(e.n1);
         const double L = std::max(d.norm(), 1e-12);
         const Vec3 c = d / L;
-        const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+        const double Eeff = effectiveModulus3D(m, e);
         // 正的收缩应变与正的初应变一样，把两端拉向对方（缩短）。
         const double P = Eeff * e.A * (e.istrn + ecs);
         for (int k = 0; k < 3; ++k) {
@@ -1193,7 +1234,7 @@ inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm) {
     const int nd = dm.nDofs;
     std::vector<Eigen::Triplet<double>> trips;
     for (const auto& e : m.elements) {
-        const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+        const double Eeff = effectiveModulus3D(m, e);
         const std::vector<int> g = elementGdofs3D(dm, e);
         if (e.type == "BEAM") {
             BeamElement b;
@@ -1623,8 +1664,12 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
     std::map<int, std::array<double, 12>> creepForce;
     // 收缩等效荷载只在单元第一次激活时进增量方程，后面的阶段不再加 ε·L。
     std::set<int> shrinkageDone;
+    double prevStageTime = 0.0;
 
     for (const auto& st : m.stages) {
+        if (m.k0CreepCouple && st.time > 0.0 && st.time < prevStageTime)
+            throw std::runtime_error("三维 *STAGE " + std::to_string(st.id)
+                + " 的 TIME= 小于上一阶段，κ0 徐变耦合要求龄期单调不减");
         for (int id : st.activate) {
             bool found = false;
             for (std::size_t i = 0; i < m.elements.size(); ++i)
@@ -1642,6 +1687,12 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         mc.constraints = m.constraints;
         mc.loads = st.loads;
         mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi; mc.shrinkageEcs = 0.0;
+        mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
+        mc.creepBetaH = m.creepBetaH; mc.creepPower = m.creepPower;
+        mc.creepRh = m.creepRh; mc.creepH = m.creepH; mc.creepFcm = m.creepFcm;
+        mc.shrinkageTs = m.shrinkageTs;
+        mc.k0CreepCouple = m.k0CreepCouple; mc.k0CreepT = m.k0CreepT;
+        mc.stageTime = st.time; mc.creepPrevTime = prevStageTime;
         // ---- 分级顶推 opt-in ----
         // 线性 stage 解的是本阶段增量（mc.loads = st.loads），故 CE constant
         // 直接写本阶段新增量 δ_i。m.ces 为空时覆盖循环不执行，逐位不变。
@@ -1917,14 +1968,18 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 for (const auto& [nd, f] : q.distFz)
                     mcs.loads.push_back({nd, 3, f});
             }
-            if (st.creepDphi != 0.0) {
+            // K0COUPLE 开启后徐变 relaxation 只由 Eeff(φκ) 承担；旧 DPHI 等效荷载
+            // 必须关闭，否则同一份应力会被 χφ 与 Δφ 各松弛一次（双计）。
+            if (!m.k0CreepCouple && st.creepDphi != 0.0) {
                 for (const auto& e : mc.elements) {
                     if (e.type != "BEAM") continue;
                     const auto itc = creepForce.find(e.id);
                     if (itc == creepForce.end()) continue;
+                    const double dphiUse = st.creepDphi;
+                    if (dphiUse == 0.0) continue;
                     Eigen::Matrix<double, 12, 1> fl;
                     for (int i = 0; i < 12; ++i)
-                        fl(i) = st.creepDphi * itc->second[static_cast<std::size_t>(i)];
+                        fl(i) = dphiUse * itc->second[static_cast<std::size_t>(i)];
                     const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
                     const auto Tg = beam3DTransformation(p1, p2);
                     // fl = Kl·(T·u) 时，T^T·fl = Ke·u，再求解得到 Δu = Δφ·u。
@@ -1943,7 +1998,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 if (std::abs(dP) <= 1e-9) continue;
                 // 组装时用的是徐变折减后的模量：写成 istrn = ΔP/(Eeff·A) 才能
                 // 保证等效节点力正好等于 ΔP，不受 creepPhi 影响。
-                const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+                const double Eeff = effectiveModulus3D(m, e);
                 e.istrn += dP / (Eeff * e.A);
             }
             U = solveModel3D(mcs);
@@ -2034,21 +2089,24 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             const auto itc = creepForce.find(e.id);
             if (itc != creepForce.end()) prev = itc->second;
             // 收缩是初应变。自由缩短时 K·Δu 与等效荷载抵消，应力里不留这份力。
-            const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+            const double Eeff = effectiveModulus3D(m, e);
             const double Psh = (e.ecs == 0.0) ? 0.0 : Eeff * e.A * e.ecs;
             std::array<double, 12> stress = prev;
             std::array<double, 12> applied{};
             for (int i = 0; i < 12 && i < static_cast<int>(fel.size()); ++i) {
                 const std::size_t k = static_cast<std::size_t>(i);
-                applied[k] = st.creepDphi * prev[k];
+                const double dphiUse = m.k0CreepCouple ? 0.0 : st.creepDphi;
+                applied[k] = dphiUse * prev[k];
                 if (i == 0) applied[k] += Psh;
                 if (i == 6) applied[k] -= Psh;
                 // 应力合力增量 = K·Δu − 徐变等效荷载 − 收缩等效荷载。
                 stress[k] = prev[k] + fel(i) - applied[k];
             }
             creepForce[e.id] = stress;
-            if (st.creepDphi != 0.0 || Psh != 0.0) sr.creepRelax[e.id] = applied;
+            const double dphiUse = m.k0CreepCouple ? 0.0 : st.creepDphi;
+            if (dphiUse != 0.0 || Psh != 0.0) sr.creepRelax[e.id] = applied;
         }
+        if (st.time > 0.0) prevStageTime = st.time;
         out.push_back(sr);
     }
     return out;
@@ -3238,6 +3296,13 @@ inline Model3D readModel3D(const std::string& path) {
                     throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
                         + " 的 K0Z 不是有限数");
             }
+            // B2c opt-in：该单元 κ0 的施加龄期（天）。默认 0 = 模型 K0T/creepT0。
+            else if (kv.rfind("K0T=", 0) == 0) {
+                e.k0Age = std::stod(kv.substr(4));
+                if (!std::isfinite(e.k0Age) || e.k0Age < 0.0)
+                    throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
+                        + " 的 K0T 必须是非负有限数");
+            }
             // B3 opt-in：单元级剪切面积/修正系数覆盖实常数（0 = 未给）。
             else if (kv.rfind("ASY=", 0) == 0 || kv.rfind("ASZ=", 0) == 0 ||
                      kv.rfind("KY=", 0) == 0 || kv.rfind("KZ=", 0) == 0 ||
@@ -3262,7 +3327,6 @@ inline Model3D readModel3D(const std::string& path) {
                 + " 的类型是 " + e.type + "，无应力曲率 K0Y/K0Z 只支持 BEAM 单元");
         m.elements.push_back(e);
     };
-
     // *SHEAR3D 支持三种等价写法：*SHEAR3D / ENABLE=1、*SHEAR3D ENABLE=1、
     // *SHEAR3D=1。不写或 ENABLE=0 一律 false，旧 .dat 逐位不变。
     auto applyShear3DToken = [&](const std::string& tok) {
@@ -3384,6 +3448,11 @@ inline Model3D readModel3D(const std::string& path) {
                         if (kv.rfind("PHI0=",0)==0) m.creepPhi0=std::stod(kv.substr(5));
                         else if (kv.rfind("PHI=",0)==0) m.creepPhi=std::stod(kv.substr(4));
                         else if (kv.rfind("CHI=",0)==0) m.creepChi=std::stod(kv.substr(4));
+                        else if (kv.rfind("K0COUPLE=",0)==0)
+                            m.k0CreepCouple=std::stod(kv.substr(9)) != 0.0;
+                        else if (kv.rfind("K0_CREEP=",0)==0)
+                            m.k0CreepCouple=std::stod(kv.substr(9)) != 0.0;
+                        else if (kv.rfind("K0T=",0)==0) m.k0CreepT=std::stod(kv.substr(4));
                         else if (kv.rfind("T0=",0)==0) m.creepT0=std::stod(kv.substr(3));
                         else if (kv.rfind("BETAH=",0)==0) m.creepBetaH=std::stod(kv.substr(6));
                         else if (kv.rfind("POWER=",0)==0) m.creepPower=std::stod(kv.substr(6));
@@ -3776,6 +3845,15 @@ inline Model3D readModel3D(const std::string& path) {
             "请在 *STAGE_LOAD 中按增量显式表达，或改用无阶段的线性模型");
     resolvePrestressLosses3D(m);
     applyJtgD60LaneLoads(m);
+    if (m.k0CreepCouple) {
+        bool hasK0 = false;
+        for (const auto& e : m.elements)
+            if (e.k0y != 0.0 || e.k0z != 0.0) { hasK0 = true; break; }
+        if (!hasK0)
+            throw std::runtime_error(
+                "K0COUPLE=1 要求至少有一个 BEAM 单元给了 K0Y/K0Z，否则没有可耦合的 κ0");
+    }
+
     return m;
 }
 

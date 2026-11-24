@@ -239,3 +239,18 @@ Newton-Raphson：`assembleState` 每步组装 `Fint/Fext` 与一致切线（轴�
   全过程稳定。§2.5 的位移控制 / Riks、分支屈曲与分支切换、
   初始缺陷、材料非线性、动力 snap-through 仍未闭环，**B3 仍 `P` 不 `Y`**
   （③b 当时事实；第二十二次五项力学已收口并推 `Y`，见 `CHANGELOG.md` 第 350-371 行）。
+
+### B2c：修改龄期耦合时必须守住的三条不变量
+
+1. **Eeff 单一入口**：`effectiveModulus3D()` 同时服务线性装配、κ0 等效
+   固端矩与共转 `crMakeElemData()`；任何一处改用 `E/(1+χ·m.creepPhi)`
+   都会破坏 χφ 消去自平衡。
+2. **不双计**：`K0COUPLE=1` 后旧 `DPHI` 等效荷载必须保持 0；若保留，
+   同一应力会被 `χφ` 与 `Δφ` 各松弛一次，静定悬臂端转角会多出
+   `Δφ·ML/EI` 项（第 48 项 CTest 专门锚定这一点）。
+3. **阶段模型必须携带完整徐变曲线**：`creepPhi0/T0/BETAH/POWER/RH/H/FCM`
+   与 `stageTime/creepPrevTime/k0CreepCouple/k0CreepT` 都要复制进 `mc`；
+   只复制 `creepPhi` 会让 `φκ` 恒为 0，反省为「开关未生效」。
+
+新增算例/守卫时必须同步第 48 项 CTest 与 BridgeStudio CB3D31；不要把
+opt-in 单元能力写成能力矩阵 `Y`。

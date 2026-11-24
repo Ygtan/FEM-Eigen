@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
                 for (const auto& e : m.elements) {
                     if (e.type != "BEAM") continue;
                     const double L = (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
-                    const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+                    const double Eeff = effectiveModulus3D(m, e);
                     const auto spm = beam3DShearParams(m, e, Eeff, L);
                     body << e.id
                          << " ASY=" << spm.asY << " ASZ=" << spm.asZ

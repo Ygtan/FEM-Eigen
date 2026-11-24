@@ -544,7 +544,7 @@ inline CRElemData crMakeElemData(const Model3D& m, const Element3D& e, const Dof
     d.p1 = m.nodes.at(e.n1);
     d.p2 = m.nodes.at(e.n2);
     d.E0 = beamRefTriad(d.p1, d.p2);
-    d.Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+    d.Eeff = effectiveModulus3D(m, e);
     d.A = e.A; d.Iy = e.Iy; d.Iz = e.Iz; d.J = e.J; d.G = e.G; d.Iw = e.Iw;
     const double Lg = std::max((d.p2 - d.p1).norm(), 1e-12);
     d.L0 = (e.L0 > 0.0) ? e.L0 : Lg;
@@ -2829,6 +2829,9 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
     std::vector<NLStageResult3D> out;
 
     for (const auto& st : m.stages) {
+        if (m.k0CreepCouple && st.time > 0.0 && st.time < prevCreepTime)
+            throw std::runtime_error("非线性三维 *STAGE " + std::to_string(st.id)
+                + " 的 TIME= 小于上一阶段，κ0 徐变耦合要求龄期单调不减");
         for (int id : st.activate) {
             bool found = false;
             for (std::size_t i = 0; i < m.elements.size(); ++i)
@@ -2873,6 +2876,12 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         // 一次徐变：刚度用 E/(1+χφ)。等效预加力不随 E 变，静定梁位移按 1+χφ 放大。
         mc.creepPhi = m.creepPhi;
         mc.creepChi = m.creepChi;
+        mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
+        mc.creepBetaH = m.creepBetaH; mc.creepPower = m.creepPower;
+        mc.creepRh = m.creepRh; mc.creepH = m.creepH; mc.creepFcm = m.creepFcm;
+        mc.shrinkageTs = m.shrinkageTs;
+        mc.k0CreepCouple = m.k0CreepCouple; mc.k0CreepT = m.k0CreepT;
+        mc.stageTime = st.time; mc.creepPrevTime = prevCreepTime;
         for (const auto& [key, val] : loadSum)
             mc.loads.emplace_back(key.first, key.second, val);
         for (std::size_t i = 0; i < m.elements.size(); ++i) {
@@ -2950,9 +2959,16 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                                        ? creepCoefficientAt3D(m, prevCreepTime, hElem) : 0.0;
             return prevCreepTime > 0.0 ? (phiNow - phiPrev) : 0.0;
         };
+        // B2c：开耦合后 Δφ 改按 κ0 时钟 tκ 算，且与 Eeff(φκ)、κ0 等效固端矩同源。
+        auto dphiKappaAt = [&](const Element3D& e) {
+            return creepDphiForElement3D(m, e, st.time, prevCreepTime);
+        };
         for (const auto& e : mc.elements) {
             if (e.type != "BEAM") continue;
-            const double dphiE = codeCreep ? dphiAt(e.hTheory) : dphi;
+            // 与线性链同一口径：耦合开启后只由 Eeff(φκ) 松弛，旧 DPHI 荷载关闭。
+            (void)dphiKappaAt;
+            const double dphiE = m.k0CreepCouple ? 0.0
+                               : (codeCreep ? dphiAt(e.hTheory) : dphi);
             if (dphiE == 0.0) continue;
             const auto itG = creepForceG.find(e.id);
             const auto itL = creepStress.find(e.id);
