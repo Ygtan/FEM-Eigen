@@ -309,6 +309,18 @@ NODES=1,2,3 DOF=2 CODE=JTG_D60
 - 二维：`section.hpp` 的 `VariableSection`（控制点 + 线性插值），配合纤维截面/组合梁使用，采用“单元中点截面”近似。
 - 三维：`beamElementFromSection` 从 `VariableSection` 取中点截面生成 `BeamElement`；等价做法是给每根梁单元直接赋插值后的 `A/IY/IZ/J`，网格加密即收敛。
 
+### 9.3a 3D Timoshenko 剪切变形梁（B3，opt-in）
+
+默认仍为 Euler-Bernoulli；`.dat` 写 `*SHEAR3D ENABLE=1`（或
+`*SHEAR3D=1`）并在 `*R`/`*EN` 给出 `ASY/ASZ` 或 `KY/KZ`（`K` 为双向
+简写）才启用。有效剪切面积单位 m²，修正系数无量纲；同一方向 AS 与 K
+同时出现、缺项、非正值、非 BEAM 挂剪切字段均显式拒绝。
+
+该开关同时作用于线性装配、杆端力恢复、共转链与 ρA/ρI 质量矩阵；
+`example_3d_report --shear3d-detail` 写独立 `.shear3d.txt`。独立闭式
+锚点见第 47 项 CTest：悬臂端挠度 `PL³/(3EI)+PL/(κGA)`。
+**能力矩阵仍为 P**：本项只证明 opt-in 内核能力，不把全部 3D 高级能力升 Y。
+
 ### 9.4 纤维截面与材料非线性
 
 `section.hpp`：把截面离散为纤维（y、z、面积、材料），统一计算面积/惯性矩/形心/上下缘，支持组合截面（各纤维不同 `E`）、温度按纤维积分、材料非线性（`STEEL` 理想弹塑性屈服、`CONCRETE` 受拉开裂）。

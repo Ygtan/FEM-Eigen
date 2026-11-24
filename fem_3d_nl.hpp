@@ -557,7 +557,8 @@ inline CRElemData crMakeElemData(const Model3D& m, const Element3D& e, const Dof
     // 阶段循环把模型收缩写进 e.ecs，且 mc.shrinkageEcs 保持 0，避免两个字段各算一遍。
     d.istrnEff = e.istrn - m.shrinkageEcs - e.ecs;
     if (d.n == 12 || d.n == 14) {
-        d.Kl12 = beam3DLocalStiffness(d.Eeff, e.A, e.Iy, e.Iz, e.J, e.G, Lg);
+        // B3 opt-in：SHEAR3D=1 时同一份 Kl12 换成 Timoshenko，共转链无需另写本构。
+        d.Kl12 = beam3DStiffnessForElement(m, e, d.Eeff, Lg);
     }
     if (d.n == 14) {
         d.Kl14 = beam7LocalStiffness(d.Eeff, e.A, e.Iy, e.Iz, e.J, e.G, e.Iw, Lg);
@@ -979,6 +980,7 @@ struct NLTangent3D {
 inline NonlinearResult3D solveModel3DNonlinear(const Model3D& m,
                                                const NonlinearOptions3D& opt = {},
                                                NLTangent3D* tangent = nullptr) {
+    validateShear3DModel(m);
     NonlinearResult3D out;
     const DofMap3D dm = buildDofMap3D(m);
     const int nd = dm.nDofs;
@@ -2802,6 +2804,7 @@ inline void fillTangentGirderLive(const Model3D& mc, const NLTangent3D& tangent,
 
 inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         const Model3D& m, NonlinearOptions3D nl = {}) {
+    validateShear3DModel(m);
     std::vector<char> active(m.elements.size(), 0);
     std::map<int, double> L0state;
     std::map<std::pair<int, int>, double> loadSum;

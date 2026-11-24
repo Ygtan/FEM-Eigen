@@ -1,0 +1,25 @@
+{
+  "basis": "clamped_free_prismatic_beam_tip_load",
+  "units": {
+    "length": "m",
+    "force": "N",
+    "modulus": "Pa"
+  },
+  "E": 3e10,
+  "G": 1.25e10,
+  "A": 0.18,
+  "Iy": 0.00135,
+  "Iz": 0.0054,
+  "L": 2.0,
+  "P": 1000.0,
+  "kappa": 0.8333333333333333,
+  "AsY": 0.15,
+  "AsZ": 0.15,
+  "phiY": 0.0648,
+  "phiZ": 0.2592,
+  "tip_deflection_eb": 1.6460905349794243e-05,
+  "tip_deflection_shear": 1.0666666666666667e-06,
+  "tip_deflection_timoshenko": 1.752757201646091e-05,
+  "rtol": 1e-6,
+  "note": "Timoshenko one-element nodal solution is exact for a prismatic cantilever with tip load: d = PL^3/(3EIz) + PL/(kappa*G*AsY)."
+}

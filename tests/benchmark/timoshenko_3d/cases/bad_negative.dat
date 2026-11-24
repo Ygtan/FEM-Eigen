@@ -1,0 +1,20 @@
+# B3 hard negative: effective shear area must be positive
+*NODE
+1 0 0 0
+2 2 0 0
+*ET
+1 BEAM
+*MP
+1 E=3e10 DENS=0
+*R
+1 A=0.18 IY=0.00135 IZ=0.0054 J=1e-5 G=1.25e10 ASY=-0.15 ASZ=0.15
+*TYPE,1
+*MAT,1
+*REAL,1
+*EN,1,1,2
+*BOUNDARY
+1 1-6 0
+*CLOAD
+2 2 -1000
+*SHEAR3D
+ENABLE=1

@@ -683,6 +683,20 @@ if(Python3_Interpreter_FOUND)
         TIMEOUT 900
         LABELS "benchmark")
 
+    # 第 47 项：B3 3D Timoshenko 剪切变形梁（SHEAR3D opt-in，默认全关）。
+    # 等截面悬臂端部荷载闭式锚点 d = PL^3/(3EI) + PL/(κGA)，ASY/ASZ 与
+    # KY/KZ 两种输入等价；默认不带开关仍为 EB 解且明细写 ERROR。
+    # 负例覆盖缺剪切面积、非 BEAM 单元、负值；线性/共转链同源校验；离线。
+    add_test(NAME timoshenko_3d_benchmark
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/timoshenko_3d/compare_timoshenko_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR}
+                     --cases ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/timoshenko_3d/cases
+                     --reference ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/timoshenko_3d/reference)
+    set_tests_properties(timoshenko_3d_benchmark PROPERTIES
+        TIMEOUT 900
+        LABELS "benchmark")
+
     # 第 42 项：分级顶推 CE 施工阶段 benchmark（.dat 解析 → 非线性内核端到端）。
     # 冻结 .dat 重放：三阶段全收敛，*STAGE CE= 的增量 δ 累加为累计 Δ，
     # UX(C)-UX(T) 逐阶段命中；';' 尾随分隔符兼容、不存在 CE id 显式拒绝；

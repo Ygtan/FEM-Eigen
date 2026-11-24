@@ -63,7 +63,7 @@ Newton-Raphson：`assembleState` 每步组装 `Fint/Fext` 与一致切线（轴�
 ### 3.3 三维线性（`assembleModel3D` → `solveModel3D`）
 
 1. `buildDofMap3D` 建立自由度映射；`elementGdofs3D` 给出单元全局自由度（BEAM 12、BEAM7 14、轴向 6）。
-2. 组装 `K`：`BEAM` 用 `beam3DLocalStiffness` + `beam3DTransformation`；`BEAM7` 用 `beam7LocalStiffness` + `beam7Transformation`；轴向单元用 `truss3DStiffness`。
+2. 组装 `K`：`BEAM` 用 `beam3DStiffnessForElement` + `beam3DTransformation`（`SHEAR3D=0` 时该函数直接回 `beam3DLocalStiffness`，`=1` 时走 `beam3DTimoshenkoLocalStiffness`）；`BEAM7` 用 `beam7LocalStiffness` + `beam7Transformation`；轴向单元用 `truss3DStiffness`。共转链 `crMakeElemData` 复用同一入口，避免线性/非线性两套剪切本构漂移。
 3. 组装 `F`（节点力、初应变/收缩等效荷载、弹性支承）。
 4. 硬约束进 `cdofs/cvals`，零刚度诊断，`applyDirichlet`；`solveSparse3D`（LDLT 失败回退 SparseLU）。
 

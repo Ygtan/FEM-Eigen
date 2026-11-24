@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 using namespace fem;
@@ -12,10 +13,13 @@ int main(int argc, char** argv) {
     try {
         std::string path = "verify_3d_beam.dat";
         bool curvatureDetail = false;
+        bool shear3dDetail = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             // 第二十六次 opt-in：无应力曲率明细段，默认不写。
             if (a == "--curvature-detail") curvatureDetail = true;
+            // 第四十七次 B3 opt-in：Timoshenko 剪切参数明细段，默认不写。
+            else if (a == "--shear3d-detail") shear3dDetail = true;
             else path = a;
         }
         Model3D m = readModel3D(path);
@@ -92,6 +96,34 @@ int main(int argc, char** argv) {
                 }
             }
             std::cout << "curvature written: " << cp << "\n";
+        }
+
+        // 第四十七次 B3：Timoshenko 剪切参数明细（FEM 自洽口径，默认不写）。
+        if (shear3dDetail) {
+            const std::string sp = path.substr(0, path.rfind(".dat")) + ".shear3d.txt";
+            std::ostringstream body;
+            body << std::setprecision(12);
+            if (!m.shear3d) {
+                body << "ERROR=shear3d_disabled\n";
+            } else {
+                std::size_t nbeam = 0;
+                for (const auto& e : m.elements)
+                    if (e.type == "BEAM") ++nbeam;
+                body << "NELEM=" << nbeam << "\n";
+                for (const auto& e : m.elements) {
+                    if (e.type != "BEAM") continue;
+                    const double L = (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
+                    const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+                    const auto spm = beam3DShearParams(m, e, Eeff, L);
+                    body << e.id
+                         << " ASY=" << spm.asY << " ASZ=" << spm.asZ
+                         << " PHIY=" << spm.phiY << " PHIZ=" << spm.phiZ << "\n";
+                }
+            }
+            std::ofstream so(sp);
+            if (!so) throw std::runtime_error("无法写入剪切参数文件: " + sp);
+            so << "[SHEAR3D]\nBASIS=timoshenko_fem_only\n" << body.str();
+            std::cout << "shear3d written: " << sp << "\n";
         }
         return 0;
     } catch (const std::exception& e) {

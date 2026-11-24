@@ -138,6 +138,37 @@ NELEM=1
 没有单元设置 κ0 时写 `ERROR=no_curvature_elements`，不摆零值冒充「曲率为 0」。
 该文件与 `.report.txt` 相互独立，不影响既有段与解析器。
 
+### 3D Timoshenko 剪切变形梁（`SHEAR3D`，opt-in）
+
+模型级开关默认关闭；旧 `.dat` 不写本段时仍为 Euler-Bernoulli 梁，结果逐位不变：
+
+```text
+*SHEAR3D
+ENABLE=1
+```
+
+也接受等价简写 `*SHEAR3D 1` / `*SHEAR3D=1` / `ENABLE=0`（关闭）。
+
+有效剪切面积在 `*R` 给出（单位 m²），或用剪切修正系数 × 面积：
+
+```text
+*R
+1 A=0.18 IY=0.00135 IZ=0.0054 J=1e-5 G=1.25e10 ASY=0.15 ASZ=0.15
+2 A=0.18 IY=0.00135 IZ=0.0054 J=1e-5 G=1.25e10 K=0.8333333333
+```
+
+- `ASY` / `ASZ`：分别抵抗局部 `Vy` / `Vz` 的有效剪切面积。
+- `KY` / `KZ`：剪切修正系数，内部折算为 `KY·A` / `KZ·A`；
+  `K` 为二者同值简写。
+- 四者也可写在 `*EN` 行尾覆盖实常数。同一方向同时给 AS 与 K、
+  缺项、非正值、非有限值、非 BEAM 单元挂这些字段 → 显式 `throw`。
+- 剪切参数 `Φ=12EI/(G·As·L²)`：`ΦZ` 用于 v-θz（AsY），
+  `ΦY` 用于 w-θy（AsZ）。`E` 取含徐变的 `Eeff`。
+- 线性装配、杆端力恢复与共转链共用同一张 `Kl12`；opt-in 下质量矩阵
+  改用 ρA/ρI 线性一致质量（平动 ρA、转动 ρIy/ρIz/ρIx）。
+- 明细输出：`example_3d_report.exe model.dat --shear3d-detail` 写
+  `model.shear3d.txt`，默认不写；未开启时写 `ERROR=shear3d_disabled`。
+
 ## 约束与荷载
 
 ```text

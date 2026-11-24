@@ -62,6 +62,22 @@ inline Eigen::Matrix<double, 12, 12> beam3DLocalStiffness(
     return K;
 }
 
+// 第四十七次 B3：3D Timoshenko 局部刚度。Phi=0 时直接回退到上面既有
+// Euler-Bernoulli 函数，保证默认路径逐位不变；Phi>0 时复用 BeamElement
+// 已经与 2D EulerBeam2D(Phi) 对齐的公式，不另写一份会漂移的矩阵。
+inline Eigen::Matrix<double, 12, 12> beam3DTimoshenkoLocalStiffness(
+    double E, double A, double Iy, double Iz, double J, double G, double L,
+    double phiY, double phiZ) {
+    if (phiY == 0.0 && phiZ == 0.0)
+        return beam3DLocalStiffness(E, A, Iy, Iz, J, G, L);
+    BeamElement b;
+    b.E = E; b.A = A; b.Iy = Iy; b.Iz = Iz; b.J = J; b.G = G;
+    b.PhiY = phiY; b.PhiZ = phiZ;
+    b.x0 = Vec3::Zero(); b.x1 = Vec3(L, 0.0, 0.0);
+    Eigen::Matrix<double, 12, 12> K = b.localStiffness();
+    return K;
+}
+
 inline Eigen::Matrix<double, 12, 12> beam3DTransformation(const Vec3& p1, const Vec3& p2) {
     Vec3 ex = p2 - p1;
     const double L = std::max(ex.norm(), 1e-12);
@@ -275,6 +291,12 @@ struct Element3D {
     // 语义是「该单元在无应力状态下固有的曲率」，属制造/设计给定参数，不由程序反算。
     // 只经 *EN 单元行的 K0Y=/K0Z= 录入；κ0=0 时以下游全部早退，逐位不变。
     double k0y = 0.0, k0z = 0.0;
+    // 第四十七次 B3 opt-in：3D Timoshenko 剪切变形梁。默认全 0 = 现有
+    // Euler-Bernoulli 链逐位不变。ASY/ASZ 是抵抗 Vy/Vz 的有效剪切面积 m²；
+    // KY/KZ 是剪切修正系数（值 × A 得到有效剪切面积），K 是二者同值简写。
+    // 只有模型级 SHEAR3D=1 时这些字段才参与计算；缺项/负值显式拒绝。
+    double asY = 0.0, asZ = 0.0;
+    double kY = 0.0, kZ = 0.0;
 };
 
 // 三维约束：节点 + 自由度(1~6) + 指定位移值。
@@ -331,6 +353,11 @@ struct Model3D {
     std::vector<SelfWeight3D> selfWeights;
 
     Vec3 g = Vec3(0.0, 0.0, 0.0);    // 重力加速度向量 m/s^2（默认 0 = 关闭）
+
+    // 第四十七次 B3 opt-in：3D Timoshenko 剪切变形梁总开关。
+    // 默认 false：所有梁仍走 Euler-Bernoulli，冻结结果逐位不变。
+    // 开启后每个 BEAM 必须给出 ASY/ASZ 或 KY/KZ，否则显式拒绝（不静默兜底）。
+    bool shear3d = false;
 
     // ---- 一条预应力筋（等效荷载法，直线 + 二次抛物线曲线）----
     //
@@ -464,6 +491,106 @@ struct Model3D {
     };
     LaneSurface3D laneSurface;
 };
+
+// ---- 第四十七次 B3：3D Timoshenko 剪切参数（opt-in，默认全关）----
+struct Beam3DShearParams {
+    double asY = 0.0, asZ = 0.0;   // 有效剪切面积 m²（Vy / Vz）
+    double phiY = 0.0, phiZ = 0.0; // Φ=12EI/(G·As·L²)，绕 y / z 弯曲
+};
+
+// 把 ASY/ASZ 与 KY/KZ（或两者同值简写 K）解析成唯一一份有效剪切面积。
+// 同一方向同时给 AS 与 K 视为歧义，显式拒绝；SHEAR3D=1 却缺项也拒绝。
+inline Beam3DShearParams beam3DShearParams(const Model3D& m, const Element3D& e,
+                                           double Eeff, double L) {
+    Beam3DShearParams p;
+    if (!m.shear3d) return p;                 // 默认早退，零污染
+    if (e.type != "BEAM")
+        throw std::runtime_error("SHEAR3D 只支持 BEAM 单元，收到 " + e.type
+            + "（单元 " + std::to_string(e.id) + "）");
+    if (!(L > 0.0) || !std::isfinite(L))
+        throw std::runtime_error("SHEAR3D 单元 " + std::to_string(e.id) + " 长度非法");
+    if (!(Eeff > 0.0) || !std::isfinite(Eeff) || !(e.G > 0.0) || !std::isfinite(e.G))
+        throw std::runtime_error("SHEAR3D 单元 " + std::to_string(e.id)
+            + " 需要正的有限 E 与 G");
+
+    auto resolve = [&](double as, double k, const char* dir) -> double {
+        const bool hasAs = as != 0.0, hasK = k != 0.0;
+        if (hasAs && hasK)
+            throw std::runtime_error(std::string("SHEAR3D 单元 ")
+                + std::to_string(e.id) + " 的 " + dir
+                + " 方向同时给了 AS 与 K，口径歧义");
+        double out = hasAs ? as : (hasK ? k * e.A : 0.0);
+        if (!std::isfinite(out))
+            throw std::runtime_error(std::string("SHEAR3D 单元 ")
+                + std::to_string(e.id) + " 的 " + dir + " 剪切面积非有限数");
+        if (out <= 0.0)
+            throw std::runtime_error(std::string("SHEAR3D 单元 ")
+                + std::to_string(e.id) + " 缺少 " + dir
+                + " 有效剪切面积（给 ASY/ASZ 或 KY/KZ）");
+        return out;
+    };
+    p.asY = resolve(e.asY, e.kY, "Y");
+    p.asZ = resolve(e.asZ, e.kZ, "Z");
+    // 绕 y 弯曲用 w-θy（剪切沿 z，故 AsZ）；绕 z 弯曲用 v-θz（剪切沿 y，故 AsY）。
+    p.phiY = 12.0 * Eeff * e.Iy / (e.G * p.asZ * L * L);
+    p.phiZ = 12.0 * Eeff * e.Iz / (e.G * p.asY * L * L);
+    return p;
+}
+
+// 模型级一致性检查：SHEAR3D=1 时至少要有一根带剪切数据的 BEAM；
+// 非 BEAM 单元可以共存（索/桁架），但不得挂 ASY/ASZ/KY/KZ，否则口径歧义。
+inline void validateShear3DModel(const Model3D& m) {
+    if (!m.shear3d) return;
+    bool anyBeam = false;
+    for (const auto& e : m.elements) {
+        const bool hasShearField = e.asY != 0.0 || e.asZ != 0.0 ||
+                                   e.kY != 0.0 || e.kZ != 0.0;
+        if (e.type != "BEAM") {
+            if (hasShearField)
+                throw std::runtime_error("SHEAR3D 只支持 BEAM 单元，单元 "
+                    + std::to_string(e.id) + " 的类型是 " + e.type);
+            continue;
+        }
+        anyBeam = true;
+        if (!m.nodes.count(e.n1) || !m.nodes.count(e.n2)) continue;
+        const double L = (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
+        const double Eeff = e.E / (1.0 + m.creepChi * m.creepPhi);
+        (void)beam3DShearParams(m, e, Eeff, L);
+    }
+    if (!anyBeam)
+        throw std::runtime_error("SHEAR3D=1 但模型中没有 BEAM 单元");
+}
+
+// 与 beam3DLocalEndForces / assembleModel3D / crMakeElemData 共用的唯一入口。
+inline Eigen::Matrix<double, 12, 12> beam3DStiffnessForElement(
+    const Model3D& m, const Element3D& e, double Eeff, double L) {
+    if (!m.shear3d)
+        return beam3DLocalStiffness(Eeff, e.A, e.Iy, e.Iz, e.J, e.G, L);
+    const auto sp = beam3DShearParams(m, e, Eeff, L);
+    return beam3DTimoshenkoLocalStiffness(Eeff, e.A, e.Iy, e.Iz, e.J, e.G, L,
+                                          sp.phiY, sp.phiZ);
+}
+
+// 与线性 Timoshenko 配套的线性一致质量（平动 ρA、转动 ρI）。
+// 不使用 EB Hermitian 的位移-转角耦合项，避免把三次位移形函数混进
+// θ 独立插值的 Timoshenko 梁；默认关闭时 assembleMassMatrix3D 仍走原路径。
+inline Eigen::Matrix<double, 12, 12> beam3DTimoshenkoMassMatrix3D(
+    const Model3D& m, const Element3D& e, double L) {
+    const double rhoA = e.dens * e.A + e.addmass;
+    const double rhoIx = e.dens * (e.Iy + e.Iz);
+    const double rhoIy = e.dens * e.Iy;
+    const double rhoIz = e.dens * e.Iz;
+    Eigen::Matrix<double, 12, 12> M = Eigen::Matrix<double, 12, 12>::Zero();
+    const double ct = L / 6.0;
+    const auto addPair = [&](int i, int j, double rho) {
+        M(i, i) += 2.0 * ct * rho; M(i, j) += ct * rho;
+        M(j, i) += ct * rho;       M(j, j) += 2.0 * ct * rho;
+    };
+    addPair(0, 6, rhoA); addPair(1, 7, rhoA); addPair(2, 8, rhoA);
+    addPair(3, 9, rhoIx); addPair(4, 10, rhoIy); addPair(5, 11, rhoIz);
+    (void)m;
+    return M;
+}
 
 // 与二维 creepCoefficientAt 的简化曲线相同。t≤t0 时 φ=0。
 // 多龄期取相邻阶段的差值，不把从加载日起的整段 φ 一次乘到后来才加上的应力上。
@@ -860,6 +987,7 @@ inline double effectiveCePenalty3D(const SparseMat3D& K, double userPenalty) {
 }
 
 inline Assembled3D assembleModel3D(const Model3D& m) {
+    validateShear3DModel(m);
     Assembled3D a;
     a.dm = buildDofMap3D(m);
     const int nd = a.dm.nDofs;
@@ -874,7 +1002,7 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
         if (e.type == "BEAM") {
             const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
             const double L = (p2 - p1).norm();
-            const auto Kl = beam3DLocalStiffness(Eeff, e.A, e.Iy, e.Iz, e.J, e.G, L);
+            const auto Kl = beam3DStiffnessForElement(m, e, Eeff, L);
             const auto T = beam3DTransformation(p1, p2);
             const auto Ke = T.transpose() * Kl * T;
             // 坐标变换会引入 1e-17 量级的数值噪声，按相对阈值过滤以控制 nnz。
@@ -1107,14 +1235,25 @@ inline SparseMat3D assembleMassMatrix3D(const Model3D& m, const DofMap3D& dm) {
         if (rhoA <= 0.0) continue;
         const std::vector<int> g = elementGdofs3D(dm, e);
         if (e.type == "BEAM") {
-            BeamElement b;
-            b.E = e.E; b.A = e.A; b.Iy = e.Iy; b.Iz = e.Iz; b.J = e.J; b.G = e.G;
-            b.x0 = m.nodes.at(e.n1); b.x1 = m.nodes.at(e.n2);
-            const DenseMat T = b.transformation();
-            const DenseMat Me = T.transpose() * b.consistentMassMatrix(rhoA) * T;
-            for (int r = 0; r < 12; ++r)
-                for (int c = 0; c < 12; ++c)
-                    if (Me(r, c) != 0.0) trips.emplace_back(g[r], g[c], Me(r, c));
+            if (m.shear3d) {
+                // B3 opt-in：θ 独立插值的线性一致质量（ρA + ρIy/ρIz/ρIx）。
+                const double L = (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
+                const auto Mel = beam3DTimoshenkoMassMatrix3D(m, e, L);
+                const auto T = beam3DTransformation(m.nodes.at(e.n1), m.nodes.at(e.n2));
+                const Eigen::Matrix<double, 12, 12> Me = T.transpose() * Mel * T;
+                for (int r = 0; r < 12; ++r)
+                    for (int c = 0; c < 12; ++c)
+                        if (Me(r, c) != 0.0) trips.emplace_back(g[r], g[c], Me(r, c));
+            } else {
+                BeamElement b;
+                b.E = e.E; b.A = e.A; b.Iy = e.Iy; b.Iz = e.Iz; b.J = e.J; b.G = e.G;
+                b.x0 = m.nodes.at(e.n1); b.x1 = m.nodes.at(e.n2);
+                const DenseMat T = b.transformation();
+                const DenseMat Me = T.transpose() * b.consistentMassMatrix(rhoA) * T;
+                for (int r = 0; r < 12; ++r)
+                    for (int c = 0; c < 12; ++c)
+                        if (Me(r, c) != 0.0) trips.emplace_back(g[r], g[c], Me(r, c));
+            }
         } else {
             const double L = (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
             const DenseMat Me = truss3DConsistentMassMatrix(rhoA, L);
@@ -1977,7 +2116,7 @@ inline Eigen::VectorXd beam3DLocalEndForces(const Model3D& m, const DofMap3D& dm
     const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
     const double L = (p2 - p1).norm();
     const auto T = beam3DTransformation(p1, p2);
-    const auto Kl = beam3DLocalStiffness(e.E, e.A, e.Iy, e.Iz, e.J, e.G, L);
+    const auto Kl = beam3DStiffnessForElement(m, e, e.E, L);
     const Eigen::VectorXd fl = Kl * (T * ug);
     const Eigen::VectorXd fe = elementEquivalentLoad3D(m, e);  // 全局一致节点荷载
     // 零荷载时直接返回 fl，连"减零"都不做，保证旧基线逐位不变。
@@ -3014,6 +3153,8 @@ inline Model3D readModel3D(const std::string& path) {
     std::map<int, double> realIstrn;
     std::map<int, double> mpDens, realAddmass;
     std::map<int,double> realWtop, realWbot, realWy, realWt, realIw;
+    // 第四十七次 B3：有效剪切面积（ASY/ASZ）与剪切修正系数（KY/KZ）。
+    std::map<int,double> realAsY, realAsZ, realKY, realKZ;
     // 第二十一次力学③：材料非线性 opt-in 键（*R 段；默认全部缺席 → ELASTIC）
     std::map<int,std::string> realMatKind;
     std::map<int,double> realMatFy, realMatFt;
@@ -3060,6 +3201,8 @@ inline Model3D readModel3D(const std::string& path) {
         e.Wtop = realWtop[activeReal]; e.Wbot = realWbot[activeReal];
         e.Wy = realWy[activeReal];     e.Wt = realWt[activeReal];
         e.Iw = realIw[activeReal];
+        e.asY = realAsY[activeReal]; e.asZ = realAsZ[activeReal];
+        e.kY = realKY[activeReal];   e.kZ = realKZ[activeReal];
         e.w = realCableW[activeReal];  e.L0 = realCableL0[activeReal];
         e.hTheory = realHth[activeReal];
         // 第二十一次力学③：opt-in 材料非线性（默认字段缺席 → ELASTIC/0/0）
@@ -3095,6 +3238,22 @@ inline Model3D readModel3D(const std::string& path) {
                     throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
                         + " 的 K0Z 不是有限数");
             }
+            // B3 opt-in：单元级剪切面积/修正系数覆盖实常数（0 = 未给）。
+            else if (kv.rfind("ASY=", 0) == 0 || kv.rfind("ASZ=", 0) == 0 ||
+                     kv.rfind("KY=", 0) == 0 || kv.rfind("KZ=", 0) == 0 ||
+                     kv.rfind("K=", 0) == 0) {
+                const std::size_t eq = kv.find('=');
+                const std::string key = kv.substr(0, eq);
+                const double v = std::stod(kv.substr(eq + 1));
+                if (!std::isfinite(v) || v <= 0.0)
+                    throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
+                        + " 的 " + key + " 必须是正的有限数");
+                if (key == "ASY") e.asY = v;
+                else if (key == "ASZ") e.asZ = v;
+                else if (key == "KY") e.kY = v;
+                else if (key == "KZ") e.kZ = v;
+                else { e.kY = v; e.kZ = v; }
+            }
             else std::cerr << "[警告] *EN 未知关键字: " << kv << "\n";
         }
         // 无应力曲率是梁的弯曲属性：非 BEAM 单元给了就显式拒绝，不静默丢弃。
@@ -3103,6 +3262,18 @@ inline Model3D readModel3D(const std::string& path) {
                 + " 的类型是 " + e.type + "，无应力曲率 K0Y/K0Z 只支持 BEAM 单元");
         m.elements.push_back(e);
     };
+
+    // *SHEAR3D 支持三种等价写法：*SHEAR3D / ENABLE=1、*SHEAR3D ENABLE=1、
+    // *SHEAR3D=1。不写或 ENABLE=0 一律 false，旧 .dat 逐位不变。
+    auto applyShear3DToken = [&](const std::string& tok) {
+        if (tok == "ENABLE=1" || tok == "1" || tok == "ON" || tok == "YES")
+            m.shear3d = true;
+        else if (tok == "ENABLE=0" || tok == "0" || tok == "OFF" || tok == "NO")
+            m.shear3d = false;
+        else
+            std::cerr << "[警告] *SHEAR3D 未知关键字: " << tok << "\n";
+    };
+
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#' || line[0] == '!') continue;
         if (line[0] == '*') {
@@ -3183,6 +3354,17 @@ inline Model3D readModel3D(const std::string& path) {
                 parseElementLine(sep == std::string::npos ? "" : line.substr(sep + 1));
                 continue;
             }
+            if (kw.rfind("*SHEAR3D", 0) == 0) {
+                section = "*SHEAR3D";
+                std::string args = (sep == std::string::npos) ? "" : line.substr(sep + 1);
+                if (sep == std::string::npos && kw.size() > 8) args = kw.substr(8);
+                std::replace(args.begin(), args.end(), ',', ' ');
+                if (!args.empty() && args[0] == '=') args.erase(args.begin());
+                std::istringstream as(args);
+                std::string tok;
+                while (as >> tok) applyShear3DToken(tok);
+                continue;
+            }
             if (kw == "*TYPE" || kw == "*MAT" || kw == "*REAL") {
                 std::string args = (sep == std::string::npos) ? "" : line.substr(sep + 1);
                 std::replace(args.begin(), args.end(), ',', ' ');
@@ -3245,6 +3427,11 @@ inline Model3D readModel3D(const std::string& path) {
             continue;
         }
         std::istringstream ss(line);
+        if (section == "*SHEAR3D") {
+            std::string tok;
+            while (ss >> tok) applyShear3DToken(tok);
+            continue;
+        }
         if (section == "*NODE") {
             int id; double x,y,z;
             if (ss >> id >> x >> y >> z) m.nodes[id] = Vec3(x,y,z);
@@ -3279,6 +3466,22 @@ inline Model3D readModel3D(const std::string& path) {
                 else if (kv.rfind("WY=",0)==0) realWy[id]=std::stod(kv.substr(3));
                 else if (kv.rfind("WTORS=",0)==0) realWt[id]=std::stod(kv.substr(7));
                 else if (kv.rfind("IW=",0)==0) realIw[id]=std::stod(kv.substr(3));
+                // B3 opt-in：ASY/ASZ 有效剪切面积 m²；KY/KZ 剪切修正系数；K 双向同值。
+                else if (kv.rfind("ASY=",0)==0 || kv.rfind("ASZ=",0)==0 ||
+                         kv.rfind("KY=",0)==0 || kv.rfind("KZ=",0)==0 ||
+                         kv.rfind("K=",0)==0) {
+                    const std::size_t eq = kv.find('=');
+                    const std::string key = kv.substr(0, eq);
+                    const double v = std::stod(kv.substr(eq + 1));
+                    if (!std::isfinite(v) || v <= 0.0)
+                        throw std::runtime_error("*R " + std::to_string(id)
+                            + " 的 " + key + " 必须是正的有限数");
+                    if (key == "ASY") realAsY[id]=v;
+                    else if (key == "ASZ") realAsZ[id]=v;
+                    else if (key == "KY") realKY[id]=v;
+                    else if (key == "KZ") realKZ[id]=v;
+                    else { realKY[id]=v; realKZ[id]=v; }
+                }
                 // 索参数：W 单位线重 N/m（垂度/Ernst 用），L0 无应力索长 m。
                 // 注意 "W=" 与 "WT=/WB=/WY=/WTORS=" 前缀不同，靠精确前两位区分。
                 else if (kv.rfind("W=",0)==0) realCableW[id]=std::stod(kv.substr(2));

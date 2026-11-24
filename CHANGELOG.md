@@ -4,6 +4,25 @@
 
 ## 2026-11-24
 
+### B3 3D Timoshenko 剪切变形梁——第 47 项 CTest
+
+按用户放行内核，在 `fem_3d.hpp` 新增 opt-in `SHEAR3D`（默认关闭）：
+
+- `*SHEAR3D ENABLE=1` / `*SHEAR3D=1` 开启；`*R`/`*EN` 支持
+  `ASY/ASZ`（有效剪切面积 m²）与 `KY/KZ`/`K`（剪切修正系数）。
+  同一方向 AS 与 K 同时出现、非 BEAM 挂剪切字段、缺项、非正值均显式拒绝。
+- `beam3DStiffnessForElement()` 是线性装配、杆端力与共转链共用的唯一
+  刚度入口：`SHEAR3D=0` 直接回原 `beam3DLocalStiffness()`，`=1` 走
+  `beam3DTimoshenkoLocalStiffness()`（复用已与 2D 对齐的 `BeamElement`）。
+- `assembleMassMatrix3D()` 在 opt-in 下改用 ρA/ρI 线性一致质量；
+  `example_3d_report --shear3d-detail` 写独立 `.shear3d.txt`（默认不写）。
+- 第 47 项 CTest `timoshenko_3d_benchmark` 28/28：等截面悬臂闭式
+  `d=PL³/(3EI)+PL/(κGA)`、AS/K 两种写法、inline 开关、三硬负例、
+  默认零污染与线性/共转源码契约；既有 46 项 CTest 全绿。
+
+能力矩阵仍按 **P** 管理：本项证明内核具备 opt-in 剪切变形能力，
+不等于全部 3D 高级能力升 Y；ANSYS BEAM188 真对拍另在 BridgeStudio 登记。
+
 ### B1-B 内核级协作体系成桥态目标力自洽找形——第 46 项 CTest
 
 按用户「放行内核」在 `cable_solver.cpp` 新增 opt-in `COOP_FIND=1`（默认 0，
