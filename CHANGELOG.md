@@ -2,6 +2,25 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-11-24
+
+### B1-B 内核级协作体系成桥态目标力自洽找形——第 46 项 CTest
+
+按用户「放行内核」在 `cable_solver.cpp` 新增 opt-in `COOP_FIND=1`（默认 0，
+既有算例逐字节不变）：在悬索无应力索长内层循环外再包一层定点迭代，每轮
+内层完整收敛后把斜拉索成桥实际索力写回目标力（悬索部分不写回），到
+`COOP_FIND_MAX`（默认 16）轮或目标力自洽为止。`[COOPERATIVE]` 段内联两行
+派生量 `coop_find_cycles` / `coop_find_drift`（仅 opt-in 时写，不开新段，
+不改既有行序）。
+
+- 双索面冻结算例（与 CB3D27 同源）真跑：内核自身产出 `coop_ok=1`、
+  16 轮写回，四类残差 `r_main≈0 / r_stay=0 / r_girder=6.3e-5 /
+  r_tower=4.760094e-2` 同时命中；成桥索力与 Python 3B 的 CB3D28 归档
+  82 根逐值一致（最大相对差 6.2e-10）。
+- 第 46 项 CTest `combo_find_3d_benchmark` 12/12：源码契约 + opt-in 生效 +
+  逐值对拍 + 默认零污染（去开关后 `coop_ok=0` 且无 `coop_find_cycles` 行）。
+- 既有 45 项 CTest 全绿、默认 `.dat` 与结果逐位不变。
+
 ## 2026-11-23
 
 ### B5 共转列式无应力曲率 κ0——第 45 项 CTest

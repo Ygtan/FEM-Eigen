@@ -302,6 +302,12 @@ struct Cfg {
     // 找形只覆盖主缆/吊索，斜拉索保留 *CABLE 给定目标力。默认 false 时
     // 所有既有桥型路径逐字节不变；不得用 system 空/非空推断协作。
     bool cooperative = false;
+    // B1-B：内核级协作体系成桥态目标力自洽迭代（opt-in，默认 false）。
+    // 为真时在悬索分支的无应力索长循环里，每轮把斜拉索目标力写回为成桥
+    // 实际索力（与 Python coop_completion_3d 的定点迭代同式），直到四类
+    // 残差命中或到 coopFindMax 轮。默认关时既有算例逐字节不变。
+    bool coopFind = false;
+    int coopFindMax = 16;
     // ---- 悬索桥（*SUSP_BRIDGE / *MAINCABLE / *HANGER）----
     std::string system;             // "" = 非悬索桥；"EARTH" 地锚式；"SELF" 自锚式
     double sag = 0.0;               // 主跨矢高 m（>0 时优先于矢跨比）
@@ -387,6 +393,10 @@ Cfg readCfg(const std::string& path) {
                 // 悬索锚固类型（EARTH/SELF）仍由 *SUSP_BRIDGE 的 SYSTEM 给，
                 // 两者分属不同段、互不覆盖（规格 §3.1）。
                 else if (key == "SYSTEM") c.cooperative = (upper(val) == "COOP");
+                // B1-B：仅 SYSTEM=COOP 且 COOP_FIND=1 时启用内核级写回迭代。
+                else if (key == "COOP_FIND") c.coopFind = (std::stod(val) != 0.0);
+                else if (key == "COOP_FIND_MAX")
+                    c.coopFindMax = std::max(1, std::stoi(val));
                 // ---- B3 [STABILITY] opt-in：全部带独立前缀 / 独立字段 ----
                 else if (key == "STABILITY") c.stability.enabled = (std::stod(val) != 0.0);
                 else if (key == "PATHMETHOD") c.stability.pathMethod = upper(val);
@@ -1628,6 +1638,9 @@ int main(int argc, char** argv) {
         bool converged = false;
         int iterations = 0;
         double closureErr = 0.0, tensionErr = 0.0, elapsed = 0.0;
+        // B1-B：内核级协作找形写回轮数/末轮漂移（仅在 COOP_FIND=1 时填）。
+        int coopFindCycles = 0;
+        double coopFindDrift = 0.0;
         std::vector<double> T(nc, 0.0), L0(nc, 0.0), chord(nc, 0.0), Ltar(nc, 0.0);
         std::vector<double> u;
         // 第十九次 ③：成桥态稳定路径的**同源基准模型**。MODE=TENSION /
@@ -1677,31 +1690,70 @@ int main(int argc, char** argv) {
                 chordNow[k] = (m.nodes.at(e->n2) - m.nodes.at(e->n1)).norm();
             }
             NonlinearResult3D r;
-            for (int cyc = 0; cyc < 8; ++cyc) {
+            // 从第 k 根索的结果里取成桥实际索力（与下游 T[k] 同源）。
+            auto axialAt = [&](const NonlinearResult3D& rr, std::size_t k) -> double {
+                std::size_t idx = 0;
+                while (idx < rr.elemIds.size()
+                       && rr.elemIds[idx] != cfg.cables[k].elem) ++idx;
+                return idx < rr.elemIds.size() ? rr.axial[idx] : 0.0;
+            };
+            // B1-B：协作自洽 = 「内层 8 轮 L0 循环完整收敛 → 写回斜拉索目标
+            // 力 → 重跑内层」的外层定点迭代，与 Python 3B
+            // iterate_completion_targets 的「每轮完整重解再写回」严格同式。
+            // 非协作 / 未开 COOP_FIND 时外层只有 1 轮，走原 8 轮逻辑逐字节不变。
+            const int outerCap = (cfg.cooperative && cfg.coopFind)
+                                 ? std::max(1, cfg.coopFindMax) : 1;
+            for (int outer = 0; outer < outerCap; ++outer) {
+                // 每轮外层重置弦长为设计几何（与 Python 每轮新建模型
+                // deepcopy 同源）；复用上轮变形弦长会累积漂移。
                 for (std::size_t k = 0; k < nc; ++k) {
-                    Element3D* e = findElemMut(m, cfg.cables[k].elem);
-                    if (!e) throw std::runtime_error("找不到索单元 "
-                                                     + std::to_string(cfg.cables[k].elem));
-                    const Vec3 d3 = m.nodes.at(e->n2) - m.nodes.at(e->n1);
-                    const double Lh = std::sqrt(d3.x() * d3.x() + d3.y() * d3.y());
-                    e->L0 = cableUnstrainedLengthForTension(chordNow[k],
-                                                            cfg.cables[k].tension,
-                                                            e->E * e->A, e->w, Lh);
+                    const Element3D* e = findElem(m, cfg.cables[k].elem);
+                    chordNow[k] = (m.nodes.at(e->n2) - m.nodes.at(e->n1)).norm();
                 }
-                r = solveModel3DNonlinear(m, nl);
-                finalNewton = r.trace;
-                if (!r.converged) break;
-                double dev = 0.0;
-                for (std::size_t k = 0; k < nc; ++k) {
-                    std::size_t idx = 0;
-                    while (idx < r.elemIds.size() && r.elemIds[idx] != cfg.cables[k].elem)
-                        ++idx;
-                    if (idx >= r.elemIds.size()) break;
-                    const double tt = cfg.cables[k].tension;
-                    if (tt > 0.0) dev = std::max(dev, std::abs(r.axial[idx] - tt) / tt);
-                    chordNow[k] = r.Ln[idx];
+                for (int cyc = 0; cyc < 8; ++cyc) {
+                    for (std::size_t k = 0; k < nc; ++k) {
+                        Element3D* e = findElemMut(m, cfg.cables[k].elem);
+                        if (!e) throw std::runtime_error("找不到索单元 "
+                                                         + std::to_string(cfg.cables[k].elem));
+                        const Vec3 d3 = m.nodes.at(e->n2) - m.nodes.at(e->n1);
+                        const double Lh = std::sqrt(d3.x() * d3.x() + d3.y() * d3.y());
+                        e->L0 = cableUnstrainedLengthForTension(chordNow[k],
+                                                                cfg.cables[k].tension,
+                                                                e->E * e->A, e->w, Lh);
+                    }
+                    r = solveModel3DNonlinear(m, nl);
+                    finalNewton = r.trace;
+                    if (!r.converged) break;
+                    double dev = 0.0;
+                    for (std::size_t k = 0; k < nc; ++k) {
+                        std::size_t idx = 0;
+                        while (idx < r.elemIds.size() && r.elemIds[idx] != cfg.cables[k].elem)
+                            ++idx;
+                        if (idx >= r.elemIds.size()) break;
+                        const double tt = cfg.cables[k].tension;
+                        if (tt > 0.0) dev = std::max(dev, std::abs(r.axial[idx] - tt) / tt);
+                        chordNow[k] = r.Ln[idx];
+                    }
+                    if (dev < 1e-3) break;     // 内层索力达标，不必再轮
                 }
-                if (dev < 1e-3) break;         // 索力已达标，不必再轮
+                // 外层写回：内层完整收敛后，把成桥实际索力写回斜拉索目标力。
+                // 悬索部分目标由找形给定，不写回；仅非悬索的斜拉索写回。
+                if (cfg.cooperative && cfg.coopFind) {
+                    double drift = 0.0;
+                    for (std::size_t k = 0; k < nc; ++k) {
+                        if (suspElems.count(cfg.cables[k].elem)) continue;
+                        const double tt = cfg.cables[k].tension;
+                        if (tt > 0.0)
+                            drift = std::max(drift, std::abs(axialAt(r, k) - tt) / tt);
+                    }
+                    coopFindDrift = drift;
+                    if (drift < 1e-10) break;  // 目标力已自洽
+                    for (std::size_t k = 0; k < nc; ++k) {
+                        if (suspElems.count(cfg.cables[k].elem)) continue;
+                        cfg.cables[k].tension = axialAt(r, k);
+                    }
+                    ++coopFindCycles;
+                }
             }
             converged = r.converged;
             iterations = r.totalIterations;
@@ -2574,6 +2626,11 @@ int main(int argc, char** argv) {
             std::fprintf(f, "r_main=%.6e r_stay=%.6e r_girder=%.6e r_tower=%.6e "
                             "coop_ok=%d\n",
                          rMain, rStay, rGirder, rTower, coopOk ? 1 : 0);
+            // B1-B：内联在 [COOPERATIVE] 段的两行派生量，仅 COOP_FIND=1 时写；
+            // 不开新段，避免污染 [COOPERATIVE] 既有行序与解析口径。
+            if (cfg.coopFind)
+                std::fprintf(f, "coop_find_cycles=%d coop_find_drift=%.6e\n",
+                             coopFindCycles, coopFindDrift);
         }
         std::fprintf(f, "[END]\n");
         std::fclose(f);

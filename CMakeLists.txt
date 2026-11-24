@@ -669,6 +669,20 @@ if(Python3_Interpreter_FOUND)
         TIMEOUT 900
         LABELS "benchmark")
 
+    # 第 46 项：B1-B 内核级协作体系成桥态目标力自洽找形（COOP_FIND opt-in）。
+    # 冻结双索面 dat 重跑 cable_solver.exe：内核自身产出 coop_ok=1 + 16 轮
+    # 写回，成桥索力与 Python 3B 的 CB3D28 归档逐值一致（rtol<1e-8）；
+    # 去开关后 coop_ok=0 且无 coop_find_cycles 行（默认零污染）。
+    add_test(NAME combo_find_3d_benchmark
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/combo_find_3d/compare_combo_find_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR}
+                     --cases ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/combo_find_3d/cases
+                     --reference ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/combo_find_3d/reference)
+    set_tests_properties(combo_find_3d_benchmark PROPERTIES
+        TIMEOUT 900
+        LABELS "benchmark")
+
     # 第 42 项：分级顶推 CE 施工阶段 benchmark（.dat 解析 → 非线性内核端到端）。
     # 冻结 .dat 重放：三阶段全收敛，*STAGE CE= 的增量 δ 累加为累计 Δ，
     # UX(C)-UX(T) 逐阶段命中；';' 尾随分隔符兼容、不存在 CE id 显式拒绝；

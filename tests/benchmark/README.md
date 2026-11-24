@@ -62,11 +62,12 @@
 
 另有 4 个解析/内核单测（`analytical_exact_solutions_2d/3d`、
 `nonlinear_co_rotational_3d`、`shape_sensitivity_3d`）与 1 个
-`dat_byte_regression`。**当前口径（HEAD=`0e5b941`）为 45 个 CTest**：
+`dat_byte_regression`。**当前口径为 46 个 CTest**：
 ② 阶段 23 项 → ③a 25 项 → ③b 26 项 → Riks 闭环 27 项 → 五项力学 32 项 →
 B4/B5 与徐变链 37 项 → 双索面 38 项 → 3D CE 39 项 → 协作体系 40 项 →
 分级顶推 CE / 组合体系 benchmark / 建造器 / 梁拱组合至 44 项 →
-阶段 2A σl2 3D 中间量 benchmark 至 45 项。
+阶段 2A σl2 3D 中间量 benchmark 至 45 项 →
+B1-B 内核级协作找形（COOP_FIND opt-in）至 46 项。
 历史累加记录（保留作锚点）：③a 实测 `ctest` 25/25；③b 26/26；Riks 闭环后
 27/27；位移控制 28/28；初始缺陷 29/29；材料非线性 30/30；分支切换 31/31；
 动力 snap-through 32/32。**当前实测** `ctest --test-dir build -N` 为
