@@ -7,6 +7,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -329,6 +330,60 @@ int testLumpedReject() {
     return 0;
 }
 
+// S2 CE 对照锚点：主质量 M + 弹簧 K1，次节点弹簧 K2，两节点间惯容 b。
+// 与 ANSYS 用 MASS21 + CE 约束 u3=u1−u2 实现的惯容逐项对照。
+int testInerterCEReference() {
+    const double M = 1.0, K1 = 1000.0, K2 = 100.0, b = 10.0;
+    Model3D m;
+    m.nodes[0] = xyz(0, 0, 0);
+    m.nodes[1] = xyz(1, 0, 0);
+    m.nodes[2] = xyz(2, 0, 0);
+    m.elements.push_back(massElem(1, 1, M, 1));
+    m.elements.push_back(springElem(2, 0, 1, K1, 1));
+    m.elements.push_back(springElem(3, 0, 2, K2, 1));
+    m.elements.push_back(inerterElem(4, 1, 2, b, 1));
+    fixDofs(m, 0, 1, 6);
+    fixDofs(m, 1, 2, 6);
+    fixDofs(m, 2, 2, 6);
+
+    // 2x2 闭式：M·b·ω⁴ − (K1·b + K2·M + K2·b)·ω² + K1·K2 = 0
+    const double aa = M * b;
+    const double bb = -(K1 * b + K2 * M + K2 * b);
+    const double cc = K1 * K2;
+    const double disc = bb * bb - 4.0 * aa * cc;
+    if (!(disc > 0.0)) return fail("CE reference: no real eigenpair");
+    const double w2lo = (-bb - std::sqrt(disc)) / (2.0 * aa);
+    const double w2hi = (-bb + std::sqrt(disc)) / (2.0 * aa);
+    // K2·u2 = b·(a1−a2) = −bω²(u1−u2)  ⇒  u2/u1 = −bω²/(K2−bω²)
+    auto ratio = [&](double w2) { return -b * w2 / (K2 - b * w2); };
+    const double rlo = ratio(w2lo), rhi = ratio(w2hi);
+    constexpr double pi = 3.14159265358979323846;
+    const double flo = std::sqrt(w2lo) / (2.0 * pi);
+    const double fhi = std::sqrt(w2hi) / (2.0 * pi);
+
+    const auto r = computeNaturalFrequencies3D(m, 2);
+    if (r.frequencies.size() < 2 || r.modes.size() < 2)
+        return fail("CE reference: modal solver returned < 2 modes");
+    if (!closeEnough(r.frequencies[0], flo, 1e-8)
+        || !closeEnough(r.frequencies[1], fhi, 1e-8))
+        return fail("CE reference: frequencies disagree with closed form");
+    const DofMap3D dm = buildDofMap3D(m);
+    const int d1 = dm.dof(1, 0), d2 = dm.dof(2, 0);
+    const double rr0 = r.modes[0][d2] / r.modes[0][d1];
+    const double rr1 = r.modes[1][d2] / r.modes[1][d1];
+    if (!closeEnough(rr0, rlo, 1e-7) || !closeEnough(rr1, rhi, 1e-7))
+        return fail("CE reference: mode-shape ratio disagrees with closed form");
+    if (!(std::abs(rr0) > 5.0))
+        return fail("CE reference: no relative displacement amplification");
+
+    // ANSYS CE 对照脚本读取这一行（Hz / 无量纲）。
+    std::cout << "CE_REF f1=" << std::setprecision(12) << flo
+              << " f2=" << fhi << " r1=" << rlo << " r2=" << rhi << "\n";
+    std::cout << "PASS inerter_ce_reference f1=" << flo << " f2=" << fhi
+              << " amp=" << rr0 << "\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -343,6 +398,7 @@ int main() {
         if (testStaticInerterZero()) return 1;
         if (testNewmarkInerter()) return 1;
         if (testLumpedReject()) return 1;
+        if (testInerterCEReference()) return 1;
     } catch (const std::exception& e) {
         return fail(std::string("exception: ") + e.what());
     }
