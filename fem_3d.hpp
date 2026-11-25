@@ -308,11 +308,16 @@ struct Element3D {
     double springK = 0.0;      // SPRING 刚度 N/m（转动自由度 N·m/rad）
     double pointMass = 0.0;    // MASS 点质量 kg（edof=0 时作用于 1~3 平动）
     double dampC = 0.0;        // DAMP 阻尼 N·s/m（转动自由度 N·m·s/rad）
+    // 第五十次 S2 opt-in：INERTER 惯容单元（inerter，两节点相对加速度元件）。
+    // 本构 F = b·(a1−a2)，b 为惯容 kg；装进一致质量矩阵 b·[[1,−1],[−1,1]]。
+    // 与 MASS 的差别：不依赖惯性参考系、自重为零、可作为悬浮质量使用。
+    double inerterB = 0.0;     // INERTER 惯容 kg（转动自由度 kg·m²）
 };
 
 // 离散单元判定：这些单元没有 E/A/I，不能走梁/桁架装配链。
 inline bool isDiscrete3D(const Element3D& e) {
-    return e.type == "SPRING" || e.type == "MASS" || e.type == "DAMP";
+    return e.type == "SPRING" || e.type == "MASS" || e.type == "DAMP"
+        || e.type == "INERTER";
 }
 
 // 三维约束：节点 + 自由度(1~6) + 指定位移值。
@@ -722,7 +727,7 @@ inline std::vector<int> elementGdofs3D(const DofMap3D& dm, const Element3D& e) {
             g[k]      = dm.dof(e.n1, k);
             g[7 + k]  = dm.dof(e.n2, k);
         }
-    } else if (e.type == "SPRING" || e.type == "DAMP") {
+    } else if (e.type == "SPRING" || e.type == "DAMP" || e.type == "INERTER") {
         g.resize(2);
         g[0] = dm.dof(e.n1, e.edof - 1);
         g[1] = dm.dof(e.n2, e.edof - 1);
@@ -1323,6 +1328,17 @@ inline SparseMat3D assembleMassMatrix3D(const Model3D& m, const DofMap3D& dm) {
         if (e.type == "MASS") {
             const std::vector<int> g = elementGdofs3D(dm, e);
             for (int d : g) trips.emplace_back(d, d, e.pointMass);
+            continue;
+        }
+        if (e.type == "INERTER") {
+            // S2：F_i = b·(a_i−a_j)，故质量阵为 b·[[1,−1],[−1,1]]，
+            // 半正定且无自重；静力 K 与阻尼 C 均不参与。
+            const std::vector<int> g = elementGdofs3D(dm, e);
+            const double b = e.inerterB;
+            trips.emplace_back(g[0], g[0], b);
+            trips.emplace_back(g[1], g[1], b);
+            trips.emplace_back(g[0], g[1], -b);
+            trips.emplace_back(g[1], g[0], -b);
             continue;
         }
         if (isDiscrete3D(e)) continue;   // SPRING / DAMP 不进 M
@@ -3393,11 +3409,12 @@ inline Model3D readModel3D(const std::string& path) {
                 else if (key == "KZ") e.kZ = v;
                 else { e.kY = v; e.kZ = v; }
             }
-            // S1 离散单元：SK=弹簧刚度，SM=点质量，SC=阻尼，SD=作用自由度。
-            // 用 SK/SM/SC/SD 而非 K/MASS，避免与 B3 剪切修正 K= 及 *R MASS 规则冲突。
+            // S1/S2 离散单元：SK=弹簧刚度，SM=点质量，SC=阻尼，BI=惯容，SD=作用自由度。
+            // 用 SK/SM/SC/BI/SD 而非 K/MASS，避免与 B3 剪切修正 K= 及 *R MASS 规则冲突。
             else if (kv.rfind("SK=", 0) == 0) e.springK = std::stod(kv.substr(3));
             else if (kv.rfind("SM=", 0) == 0) e.pointMass = std::stod(kv.substr(3));
             else if (kv.rfind("SC=", 0) == 0) e.dampC = std::stod(kv.substr(3));
+            else if (kv.rfind("BI=", 0) == 0) e.inerterB = std::stod(kv.substr(3));
             else if (kv.rfind("SD=", 0) == 0) {
                 e.edof = static_cast<int>(std::stoi(kv.substr(3)));
             }
@@ -3410,10 +3427,11 @@ inline Model3D readModel3D(const std::string& path) {
                     + " 的 SD 必须是 0~6（0=默认）");
             if (e.type != "MASS" && e.edof == 0) e.edof = 2;   // 默认竖向 UY
             const double val = (e.type == "SPRING") ? e.springK
-                             : (e.type == "MASS") ? e.pointMass : e.dampC;
+                             : (e.type == "MASS") ? e.pointMass
+                             : (e.type == "DAMP") ? e.dampC : e.inerterB;
             if (!std::isfinite(val) || val <= 0.0)
                 throw std::runtime_error("*EN 离散单元 " + std::to_string(e.id)
-                    + " 缺少正的有限参数（SK=/SM=/SC=）");
+                    + " 缺少正的有限参数（SK=/SM=/SC=/BI=）");
             if (e.type != "MASS" && e.n1 == e.n2)
                 throw std::runtime_error("*EN 离散单元 " + std::to_string(e.id)
                     + " 的两端节点不能相同（接地请连至一个全约束的接地节点）");

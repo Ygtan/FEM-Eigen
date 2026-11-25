@@ -1,7 +1,7 @@
-// discrete_elements_probe.cpp —— S1：3D 离散弹簧/质量/阻尼单元自检探针
+// discrete_elements_probe.cpp —— S1/S2：3D 离散弹簧/质量/阻尼/惯容单元自检探针
 //
-// 零污染：模型里没有 SPRING/MASS/DAMP 时所有既有链不变；本探针只覆盖
-// 三种新单元的解析锚点 + 文件解析（含负例），不依赖外部参考文件。
+// 零污染：模型里没有 SPRING/MASS/DAMP/INERTER 时所有既有链不变；本探针只覆盖
+// 四种新单元的解析锚点 + 文件解析（含负例），不依赖外部参考文件。
 #include "dynamic_newmark_3d.hpp"
 
 #include <cmath>
@@ -48,6 +48,13 @@ Element3D dampElem(int id, int n1, int n2, double c, int dof = 1) {
     Element3D e;
     e.id = id; e.type = "DAMP"; e.n1 = n1; e.n2 = n2;
     e.dampC = c; e.edof = dof;
+    return e;
+}
+
+Element3D inerterElem(int id, int n1, int n2, double b, int dof = 1) {
+    Element3D e;
+    e.id = id; e.type = "INERTER"; e.n1 = n1; e.n2 = n2;
+    e.inerterB = b; e.edof = dof;
     return e;
 }
 
@@ -143,18 +150,20 @@ int testParse() {
     const auto dir = std::filesystem::temp_directory_path();
     const auto good = dir / "s1_discrete_good.dat";
     const auto bad = dir / "s1_discrete_bad.dat";
+    const auto bad2 = dir / "s2_inerter_bad.dat";
     {
         std::ofstream out(good);
         out << "*NODE\n1 0 0 0\n2 1 0 0\n"
-            << "*ET\n1 SPRING\n2 MASS\n3 DAMP\n"
+            << "*ET\n1 SPRING\n2 MASS\n3 DAMP\n4 INERTER\n"
             << "*TYPE,1\n*EN,1,1,2 SK=1000 SD=1\n"
             << "*TYPE,2\n*EN,2,2,2 SM=4 SD=1\n"
             << "*TYPE,3\n*EN,3,1,2 SC=5 SD=1\n"
+            << "*TYPE,4\n*EN,4,1,2 BI=3 SD=1\n"
             << "*BOUNDARY\n1 1-6 0\n2 2-6 0\n"
             << "*CLOAD\n2 1 10\n";
     }
     const Model3D m = readModel3D(good.string());
-    if (m.elements.size() != 3) return fail("parse: element count != 3");
+    if (m.elements.size() != 4) return fail("parse: element count != 4");
     const auto& a = m.elements[0];
     const auto& b = m.elements[1];
     const auto& c = m.elements[2];
@@ -164,19 +173,159 @@ int testParse() {
         return fail("parse: MASS fields wrong");
     if (c.type != "DAMP" || !closeEnough(c.dampC, 5.0, 1e-12) || c.edof != 1)
         return fail("parse: DAMP fields wrong");
+    const auto& d = m.elements[3];
+    if (d.type != "INERTER" || !closeEnough(d.inerterB, 3.0, 1e-12) || d.edof != 1)
+        return fail("parse: INERTER fields wrong");
     {
         std::ofstream out(bad);
         out << "*NODE\n1 0 0 0\n2 1 0 0\n"
             << "*ET\n1 SPRING\n"
             << "*TYPE,1\n*EN,1,1,2 SD=1\n";
     }
+    {
+        std::ofstream out(bad2);
+        out << "*NODE\n1 0 0 0\n2 1 0 0\n"
+            << "*ET\n1 INERTER\n"
+            << "*TYPE,1\n*EN,1,1,2 SD=1\n";
+    }
     bool threw = false;
     try { (void)readModel3D(bad.string()); }
     catch (const std::exception&) { threw = true; }
     if (!threw) return fail("parse negative: SPRING without SK accepted");
+    threw = false;
+    try { (void)readModel3D(bad2.string()); }
+    catch (const std::exception&) { threw = true; }
+    if (!threw) return fail("parse negative: INERTER without BI accepted");
     std::filesystem::remove(good);
     std::filesystem::remove(bad);
-    std::cout << "PASS discrete_element_parse (3 fields + 1 negative)\n";
+    std::filesystem::remove(bad2);
+    std::cout << "PASS discrete_element_parse (4 fields + 2 negatives)\n";
+    return 0;
+}
+
+// ---------- S2：INERTER 惯容单元 ----------
+
+// 质量矩阵锚点：b·[[1,−1],[−1,1]] 与点质量相加
+int testInerterMassMatrix() {
+    Model3D m;
+    m.nodes[1] = xyz(0, 0, 0);
+    m.nodes[2] = xyz(1, 0, 0);
+    m.elements.push_back(inerterElem(1, 1, 2, 3.0));
+    m.elements.push_back(massElem(2, 2, 4.0));
+    const DofMap3D dm = buildDofMap3D(m);
+    const SparseMat3D M = assembleMassMatrix3D(m, dm);
+    const int n1 = dm.dof(1, 0), n2 = dm.dof(2, 0);
+    if (!closeEnough(M.coeff(n1, n1), 3.0, 1e-12)
+        || !closeEnough(M.coeff(n2, n2), 7.0, 1e-12)
+        || !closeEnough(M.coeff(n1, n2), -3.0, 1e-12)
+        || !closeEnough(M.coeff(n2, n1), -3.0, 1e-12))
+        return fail("inerter mass matrix: expected b[[1,-1],[-1,1]] + mass");
+    std::cout << "PASS inerter_mass_matrix M11=" << M.coeff(n1, n1)
+              << " M22=" << M.coeff(n2, n2) << "\n";
+    return 0;
+}
+
+// 接地惯容 ≡ 附加质量：f = sqrt(k/(m+b))/(2π)
+int testModalInerter() {
+    Model3D m;
+    m.nodes[1] = xyz(0, 0, 0);
+    m.nodes[2] = xyz(1, 0, 0);
+    m.elements.push_back(springElem(1, 1, 2, 1000.0));
+    m.elements.push_back(inerterElem(2, 1, 2, 3.0));
+    m.elements.push_back(massElem(3, 2, 4.0));
+    fixDofs(m, 1, 1, 6);
+    fixDofs(m, 2, 2, 6);
+    const auto r = computeNaturalFrequencies3D(m, 1);
+    if (r.frequencies.empty()) return fail("modal inerter: no frequency");
+    constexpr double pi = 3.14159265358979323846;
+    const double expected = std::sqrt(1000.0 / 7.0) / (2.0 * pi);
+    if (!closeEnough(r.frequencies[0], expected, 1e-8))
+        return fail("modal inerter: f=" + std::to_string(r.frequencies[0])
+                    + " expected=" + std::to_string(expected));
+    std::cout << "PASS modal_grounded_inerter f=" << r.frequencies[0] << "\n";
+    return 0;
+}
+
+// 静力零贡献：有无 INERTER，位移逐位一致
+int testStaticInerterZero() {
+    auto make = [](bool withInerter) {
+        Model3D mm;
+        mm.nodes[1] = xyz(0, 0, 0);
+        mm.nodes[2] = xyz(1, 0, 0);
+        Element3D tr;
+        tr.id = 1; tr.type = "TRUSS"; tr.n1 = 1; tr.n2 = 2;
+        tr.E = 1e9; tr.A = 1e-3;
+        mm.elements.push_back(tr);
+        mm.elements.push_back(springElem(2, 1, 2, 2e5));
+        if (withInerter) mm.elements.push_back(inerterElem(3, 1, 2, 50.0));
+        fixDofs(mm, 1, 1, 6);
+        fixDofs(mm, 2, 2, 6);
+        mm.loads.emplace_back(2, 1, 1e6);
+        return mm;
+    };
+    const auto m0 = make(false);
+    const auto u0 = solveModel3D(m0);
+    const auto u1 = solveModel3D(make(true));
+    const int d = buildDofMap3D(m0).dof(2, 0);
+    if (u0.size() != u1.size() || !closeEnough(u0[d], u1[d], 1e-12))
+        return fail("static inerter: displacement changed");
+    std::cout << "PASS static_inerter_zero_contribution u=" << u1[d] << "\n";
+    return 0;
+}
+
+Model3D inerterDynamicModel() {
+    Model3D m;
+    m.nodes[1] = xyz(0, 0, 0);
+    m.nodes[2] = xyz(1, 0, 0);
+    m.elements.push_back(springElem(1, 1, 2, 1000.0));
+    m.elements.push_back(inerterElem(2, 1, 2, 3.0));
+    m.elements.push_back(massElem(3, 2, 4.0));
+    m.elements.push_back(dampElem(4, 1, 2, 2.0));
+    fixDofs(m, 1, 1, 6);
+    fixDofs(m, 2, 2, 6);
+    m.loads.emplace_back(2, 1, 1000.0);
+    return m;
+}
+
+// 时程：阶跃荷载下有效质量 m+b，闭式阻尼响应
+int testNewmarkInerter() {
+    NewmarkOptions3D opt;
+    opt.dt = 0.001;
+    opt.tEnd = 1.0;
+    opt.ctrlNode = 2;
+    opt.ctrlDof = 1;
+    opt.loadType = 0;
+    const auto r = solveNewmarkDynamic3D(inerterDynamicModel(), opt);
+    if (!r.converged || r.points.empty())
+        return fail("Newmark inerter failed: " + r.error);
+    const double meff = 7.0, k = 1000.0, c = 2.0, F = 1000.0;
+    const double wn = std::sqrt(k / meff);
+    const double zeta = c / (2.0 * std::sqrt(k * meff));
+    const double wd = wn * std::sqrt(1.0 - zeta * zeta);
+    const double t = r.points.back().t;
+    const double expected = F / k *
+        (1.0 - std::exp(-zeta * wn * t) *
+         (std::cos(wd * t) + (zeta * wn / wd) * std::sin(wd * t)));
+    if (!closeEnough(r.points.back().ctrlDisp, expected, 5e-3))
+        return fail("Newmark inerter: u=" + std::to_string(r.points.back().ctrlDisp)
+                    + " expected=" + std::to_string(expected));
+    std::cout << "PASS newmark_inerter u=" << r.points.back().ctrlDisp
+              << " expected=" << expected << "\n";
+    return 0;
+}
+
+// 集中质量模式会抹掉惯容的非对角质量，必须显式拒绝
+int testLumpedReject() {
+    NewmarkOptions3D opt;
+    opt.dt = 0.001;
+    opt.tEnd = 0.1;
+    opt.ctrlNode = 2;
+    opt.ctrlDof = 1;
+    opt.massMode = 1;
+    const auto r = solveNewmarkDynamic3D(inerterDynamicModel(), opt);
+    if (r.error != "inerter_requires_consistent_mass")
+        return fail("lumped mass mode with INERTER not rejected: " + r.error);
+    std::cout << "PASS inerter_lumped_rejected\n";
     return 0;
 }
 
@@ -189,6 +338,11 @@ int main() {
         if (testStaticSpring()) return 1;
         if (testModalMass()) return 1;
         if (testDampedStep()) return 1;
+        if (testInerterMassMatrix()) return 1;
+        if (testModalInerter()) return 1;
+        if (testStaticInerterZero()) return 1;
+        if (testNewmarkInerter()) return 1;
+        if (testLumpedReject()) return 1;
     } catch (const std::exception& e) {
         return fail(std::string("exception: ") + e.what());
     }

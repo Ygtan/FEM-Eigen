@@ -163,6 +163,16 @@ inline NewmarkResult3D solveNewmarkDynamic3D(const Model3D& m,
     for (int i = 0; i < nd; ++i) trace += M(i, i);
     out.massTotal = trace / 3.0;
     if (!(trace > 0.0)) { out.error = "zero_mass_matrix"; return out; }
+    // S2：惯容的 b·[[1,−1],[−1,1]] 是非对角质量，行和集中会把它整块抹掉。
+    // 显式拒绝而不是静默给出错误结果；无 INERTER 的既有模型不受影响。
+    if (opt.massMode == 1) {
+        for (const auto& e : m.elements) {
+            if (e.type == "INERTER") {
+                out.error = "inerter_requires_consistent_mass";
+                return out;
+            }
+        }
+    }
 
     // ---- S1 单元阻尼：从 DAMP 单元装配，和 Rayleigh 阻尼叠加 ----
     const SparseMat3D Cs = assembleDampingMatrix3D(m, dm);
