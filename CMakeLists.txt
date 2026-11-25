@@ -847,6 +847,14 @@ fem_add_executable(loss_probe_3d loss_probe_3d.cpp)
 # 暴露成 CSV，供第 35 项 CTest 独立闭式 oracle 逐键核对；不新增力学、
 # 不改任何既有路径，与 σl6 表值链保持口径隔离。
 fem_add_executable(creep_probe_2d creep_probe_2d.cpp)
+# S1 阶段：3D 离散弹簧/质量/阻尼单元探针（*ET SPRING/MASS/DAMP + SK/SM/SC/SD）。
+# 自检静力并联刚度、点质量模态、单元阻尼阶跃响应及文件解析负例；
+# 默认不写新单元时零污染，不改任何既有求解链。
+fem_add_executable(discrete_elements_probe discrete_elements_probe.cpp)
+add_test(NAME discrete_elements_3d_benchmark COMMAND discrete_elements_probe)
+set_tests_properties(discrete_elements_3d_benchmark PROPERTIES
+    TIMEOUT 120
+    LABELS "benchmark")
 
 # ---- 2D/3D 分库 ----
 # 2D 层（fem_2d）编译为静态库；共享核心 fem.hpp 与 3D 层 fem_3d.hpp 为纯头文件。

@@ -118,6 +118,7 @@ inline NewmarkResult3D solveNewmarkDynamic3D(const Model3D& m,
     std::vector<CRElemData> eds;
     eds.reserve(m.elements.size());
     for (const auto& e : m.elements) {
+        if (isDiscrete3D(e)) continue;   // S1：离散单元走线性 K/M/C，不进共转链
         if (!m.nodes.count(e.n1) || !m.nodes.count(e.n2))
             throw std::runtime_error("动力单元 " + std::to_string(e.id) + " 引用不存在节点");
         eds.push_back(crMakeElemData(m, e, dm));
@@ -163,6 +164,13 @@ inline NewmarkResult3D solveNewmarkDynamic3D(const Model3D& m,
     out.massTotal = trace / 3.0;
     if (!(trace > 0.0)) { out.error = "zero_mass_matrix"; return out; }
 
+    // ---- S1 单元阻尼：从 DAMP 单元装配，和 Rayleigh 阻尼叠加 ----
+    const SparseMat3D Cs = assembleDampingMatrix3D(m, dm);
+    Eigen::MatrixXd Cdamp = Eigen::MatrixXd::Zero(nd, nd);
+    for (int k = 0; k < Cs.outerSize(); ++k)
+        for (SparseMat3D::InnerIterator it(Cs, k); it; ++it)
+            Cdamp(it.row(), it.col()) += it.value();
+
     // ---- Fint / Kt 装配（复用 CR 单元的一致切线）----
     auto assemble = [&](const Eigen::VectorXd& uu, Eigen::VectorXd& Fint,
                         Eigen::MatrixXd& Kt) {
@@ -206,6 +214,19 @@ inline NewmarkResult3D solveNewmarkDynamic3D(const Model3D& m,
         for (const auto& s : springs) {
             Fint(s.dof) += s.k * uu(s.dof);
             Kt(s.dof, s.dof) += s.k;
+        }
+        // S1 两节点弹簧单元（接地弹簧仍由上面的 springs 处理）。
+        for (const auto& e : m.elements) {
+            if (e.type != "SPRING") continue;
+            const std::vector<int> g = elementGdofs3D(dm, e);
+            const double k = e.springK;
+            const double du = uu(g[1]) - uu(g[0]);
+            Fint(g[0]) -= k * du;
+            Fint(g[1]) += k * du;
+            Kt(g[0], g[0]) += k;
+            Kt(g[1], g[1]) += k;
+            Kt(g[0], g[1]) -= k;
+            Kt(g[1], g[0]) -= k;
         }
     };
 
@@ -276,8 +297,8 @@ inline NewmarkResult3D solveNewmarkDynamic3D(const Model3D& m,
         const double lam = lambdaAt(t);
         Fext = lam * Fref;
 
-        // Rayleigh 阻尼：Kt 在步起点冻结（保证 Keff 在迭代中对称定常）
-        Cmat = opt.cMass * M + opt.cStiff * Kt;
+        // Rayleigh 阻尼 + S1 单元阻尼：Kt 在步起点冻结（保证 Keff 在迭代中对称定常）
+        Cmat = opt.cMass * M + opt.cStiff * Kt + Cdamp;
         A.noalias() = a0 * M + a1 * Cmat;
 
         // Newmark 经典预测步：u_pred = u + dt·v + dt²(0.5−β)·a

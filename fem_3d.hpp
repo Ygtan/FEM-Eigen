@@ -300,7 +300,20 @@ struct Element3D {
     // 只有模型级 SHEAR3D=1 时这些字段才参与计算；缺项/负值显式拒绝。
     double asY = 0.0, asZ = 0.0;
     double kY = 0.0, kZ = 0.0;
+
+    // 第四十九次 S1 opt-in：离散弹簧/质量/阻尼单元（对标 COMBIN14/MASS21）。
+    // 与既有「接地弹簧」（*BOUNDARY K=）是两套入口：这里是 *ET + *EN 真单元。
+    // 默认全 0；模型里没有这三种类型时所有既有链逐位不变。
+    int edof = 0;              // 作用的自由度 1~6；0=默认（见下方注释）
+    double springK = 0.0;      // SPRING 刚度 N/m（转动自由度 N·m/rad）
+    double pointMass = 0.0;    // MASS 点质量 kg（edof=0 时作用于 1~3 平动）
+    double dampC = 0.0;        // DAMP 阻尼 N·s/m（转动自由度 N·m·s/rad）
 };
+
+// 离散单元判定：这些单元没有 E/A/I，不能走梁/桁架装配链。
+inline bool isDiscrete3D(const Element3D& e) {
+    return e.type == "SPRING" || e.type == "MASS" || e.type == "DAMP";
+}
 
 // 三维约束：节点 + 自由度(1~6) + 指定位移值。
 // value 默认 0；非零即支座沉降 / 强制位移。
@@ -677,6 +690,9 @@ inline DofMap3D buildDofMap3D(const Model3D& m) {
         } else if (e.type == "BEAM7") {
             need[e.n1] = 7;   // 6 + 翘曲自由度 φ
             need[e.n2] = 7;
+        } else if (isDiscrete3D(e) && e.edof > 3) {
+            need[e.n1] = std::max(need[e.n1], 6);
+            need[e.n2] = std::max(need[e.n2], 6);
         }
     }
     int start = 0;
@@ -705,6 +721,18 @@ inline std::vector<int> elementGdofs3D(const DofMap3D& dm, const Element3D& e) {
         for (int k = 0; k < 7; ++k) {
             g[k]      = dm.dof(e.n1, k);
             g[7 + k]  = dm.dof(e.n2, k);
+        }
+    } else if (e.type == "SPRING" || e.type == "DAMP") {
+        g.resize(2);
+        g[0] = dm.dof(e.n1, e.edof - 1);
+        g[1] = dm.dof(e.n2, e.edof - 1);
+    } else if (e.type == "MASS") {
+        if (e.edof == 0) {
+            g.resize(3);
+            for (int k = 0; k < 3; ++k) g[k] = dm.dof(e.n1, k);
+        } else {
+            g.resize(1);
+            g[0] = dm.dof(e.n1, e.edof - 1);
         }
     } else {
         g.resize(6);
@@ -966,6 +994,9 @@ inline Eigen::VectorXd distributedLoadEquivalent3D(const Element3D& e,
 // 汇总某单元的全部等效节点荷载：*ELEMENT_LOAD + 自动自重 + *SELF_WEIGHT。
 // 无荷载时返回严格零向量，保证既有算例的端内力结果逐位不变。
 inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D& e) {
+    // S1 离散单元没有分布荷载/自重，返回与轴向单元同长度的零向量，
+    // 兼容各调用方按 fe(0..2) 取轴向分量的既有写法。
+    if (isDiscrete3D(e)) return Eigen::VectorXd::Zero(6);
     const int nd = (e.type == "BEAM") ? 12 : ((e.type == "BEAM7") ? 14 : 6);
     const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
     bool hasLoad = false;
@@ -1063,6 +1094,14 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
                 for (int c = 0; c < 14; ++c)
                     if (std::abs(Ke(r, c)) > 1e-12 * scale)
                         trips.emplace_back(g[r], g[c], Ke(r, c));
+        } else if (e.type == "SPRING") {
+            const double k = e.springK;
+            trips.emplace_back(g[0], g[0], k);
+            trips.emplace_back(g[1], g[1], k);
+            trips.emplace_back(g[0], g[1], -k);
+            trips.emplace_back(g[1], g[0], -k);
+        } else if (isDiscrete3D(e)) {
+            continue;   // MASS / DAMP 不进静力 K
         } else {
             const auto Ke = truss3DStiffness(Eeff, e.A, m.nodes.at(e.n1), m.nodes.at(e.n2));
             const double scale = std::max(1.0, Ke.cwiseAbs().maxCoeff());
@@ -1236,6 +1275,15 @@ inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm) {
     for (const auto& e : m.elements) {
         const double Eeff = effectiveModulus3D(m, e);
         const std::vector<int> g = elementGdofs3D(dm, e);
+        if (e.type == "SPRING") {
+            const double k = e.springK;
+            trips.emplace_back(g[0], g[0], k);
+            trips.emplace_back(g[1], g[1], k);
+            trips.emplace_back(g[0], g[1], -k);
+            trips.emplace_back(g[1], g[0], -k);
+            continue;
+        }
+        if (isDiscrete3D(e)) continue;   // MASS / DAMP 不进 K
         if (e.type == "BEAM") {
             BeamElement b;
             b.E = Eeff; b.A = e.A; b.Iy = e.Iy; b.Iz = e.Iz; b.J = e.J; b.G = e.G;
@@ -1272,6 +1320,12 @@ inline SparseMat3D assembleMassMatrix3D(const Model3D& m, const DofMap3D& dm) {
     const int nd = dm.nDofs;
     std::vector<Eigen::Triplet<double>> trips;
     for (const auto& e : m.elements) {
+        if (e.type == "MASS") {
+            const std::vector<int> g = elementGdofs3D(dm, e);
+            for (int d : g) trips.emplace_back(d, d, e.pointMass);
+            continue;
+        }
+        if (isDiscrete3D(e)) continue;   // SPRING / DAMP 不进 M
         const double rhoA = e.dens * e.A + e.addmass;
         if (rhoA <= 0.0) continue;
         const std::vector<int> g = elementGdofs3D(dm, e);
@@ -1307,6 +1361,26 @@ inline SparseMat3D assembleMassMatrix3D(const Model3D& m, const DofMap3D& dm) {
     M.setFromTriplets(trips.begin(), trips.end());
     M.makeCompressed();
     return M;
+}
+
+// S1：单元级阻尼矩阵。只有 DAMP 单元有贡献；模型没有 DAMP 时返回零矩阵，
+// 既有 Rayleigh 阻尼链逐位不变。
+inline SparseMat3D assembleDampingMatrix3D(const Model3D& m, const DofMap3D& dm) {
+    const int nd = dm.nDofs;
+    std::vector<Eigen::Triplet<double>> trips;
+    for (const auto& e : m.elements) {
+        if (e.type != "DAMP") continue;
+        const std::vector<int> g = elementGdofs3D(dm, e);
+        const double c = e.dampC;
+        trips.emplace_back(g[0], g[0], c);
+        trips.emplace_back(g[1], g[1], c);
+        trips.emplace_back(g[0], g[1], -c);
+        trips.emplace_back(g[1], g[0], -c);
+    }
+    SparseMat3D C(nd, nd);
+    C.setFromTriplets(trips.begin(), trips.end());
+    C.makeCompressed();
+    return C;
 }
 
 // 自由自由度：去掉约束 + 零刚度（+ 可选零质量）自由度。
@@ -3319,7 +3393,30 @@ inline Model3D readModel3D(const std::string& path) {
                 else if (key == "KZ") e.kZ = v;
                 else { e.kY = v; e.kZ = v; }
             }
+            // S1 离散单元：SK=弹簧刚度，SM=点质量，SC=阻尼，SD=作用自由度。
+            // 用 SK/SM/SC/SD 而非 K/MASS，避免与 B3 剪切修正 K= 及 *R MASS 规则冲突。
+            else if (kv.rfind("SK=", 0) == 0) e.springK = std::stod(kv.substr(3));
+            else if (kv.rfind("SM=", 0) == 0) e.pointMass = std::stod(kv.substr(3));
+            else if (kv.rfind("SC=", 0) == 0) e.dampC = std::stod(kv.substr(3));
+            else if (kv.rfind("SD=", 0) == 0) {
+                e.edof = static_cast<int>(std::stoi(kv.substr(3)));
+            }
             else std::cerr << "[警告] *EN 未知关键字: " << kv << "\n";
+        }
+        // S1 离散单元自检：缺参数/非法自由度显式拒绝，不静默按零处理。
+        if (isDiscrete3D(e)) {
+            if (e.edof < 0 || e.edof > 6)
+                throw std::runtime_error("*EN 离散单元 " + std::to_string(e.id)
+                    + " 的 SD 必须是 0~6（0=默认）");
+            if (e.type != "MASS" && e.edof == 0) e.edof = 2;   // 默认竖向 UY
+            const double val = (e.type == "SPRING") ? e.springK
+                             : (e.type == "MASS") ? e.pointMass : e.dampC;
+            if (!std::isfinite(val) || val <= 0.0)
+                throw std::runtime_error("*EN 离散单元 " + std::to_string(e.id)
+                    + " 缺少正的有限参数（SK=/SM=/SC=）");
+            if (e.type != "MASS" && e.n1 == e.n2)
+                throw std::runtime_error("*EN 离散单元 " + std::to_string(e.id)
+                    + " 的两端节点不能相同（接地请连至一个全约束的接地节点）");
         }
         // 无应力曲率是梁的弯曲属性：非 BEAM 单元给了就显式拒绝，不静默丢弃。
         if ((e.k0y != 0.0 || e.k0z != 0.0) && e.type != "BEAM")
