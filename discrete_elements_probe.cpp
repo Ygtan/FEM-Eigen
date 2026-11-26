@@ -384,6 +384,34 @@ int testInerterCEReference() {
     return 0;
 }
 
+// S3b：AOD 的 CE 质量放大，去掉附加弹簧/阻尼后 == 接地惯容 b = α²·m₂。
+// 解析：f = sqrt(k1/(m1 + α²·m2))/(2π)。内核用 INERTER(1<->ground) 表达，
+// ANSYS 对照由 cases/inerter_ce/aod_no_spring.inp 真跑提供。
+int testAodGroundedInerter() {
+    const double m1 = 1000.0, k1 = 100000.0, m2 = 50.0, alpha = 4.0;
+    const double b = alpha * alpha * m2;   // 800 kg
+    Model3D m;
+    m.nodes[0] = xyz(0, 0, 0);
+    m.nodes[1] = xyz(1, 0, 0);
+    m.elements.push_back(massElem(1, 1, m1, 1));
+    m.elements.push_back(springElem(2, 0, 1, k1, 1));
+    m.elements.push_back(inerterElem(3, 0, 1, b, 1));  // 一端接地
+    fixDofs(m, 0, 1, 6);
+    fixDofs(m, 1, 2, 6);
+
+    constexpr double pi = 3.14159265358979323846;
+    const double expected = std::sqrt(k1 / (m1 + b)) / (2.0 * pi);
+    const auto r = computeNaturalFrequencies3D(m, 1);
+    if (r.frequencies.empty()) return fail("AOD grounded: no frequency");
+    if (!closeEnough(r.frequencies[0], expected, 1e-10))
+        return fail("AOD grounded: f=" + std::to_string(r.frequencies[0])
+                    + " expected=" + std::to_string(expected));
+    std::cout << "AOD_GROUNDED b=" << b << " f=" << std::setprecision(12)
+              << r.frequencies[0] << "\n";
+    std::cout << "PASS aod_grounded_equals_inerter f=" << r.frequencies[0] << "\n";
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -399,6 +427,7 @@ int main() {
         if (testNewmarkInerter()) return 1;
         if (testLumpedReject()) return 1;
         if (testInerterCEReference()) return 1;
+        if (testAodGroundedInerter()) return 1;
     } catch (const std::exception& e) {
         return fail(std::string("exception: ") + e.what());
     }
