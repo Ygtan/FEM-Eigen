@@ -22,6 +22,7 @@
 //   0 = 阶跃（t>0 起 Fext=Fref，动力 snap-through 经典激励）
 //   1 = 线性爬升 Fext=Fref·t/tEnd
 //   2 = 半正弦 Fext=Fref·sin(π·t/tEnd)
+//   3 = 完整正弦 Fext=Fref·sin(2π·sineCycles·t/tEnd)（惯容 CE 对照用，opt-in）
 //
 // 能量：动能 T=0.5·vᵀMv；应变能 U 用梯形增量积分（与单元类型无关）；
 // 外功 W 同样梯形积分。无阻尼时 E=T+U−W 近似守恒（Newmark 对线性系统
@@ -47,7 +48,8 @@ struct NewmarkOptions3D {
     int massMode = 0;           // 0=一致质量（默认） 1=行和集中质量
     double cMass = 0.0;         // 质量比例阻尼
     double cStiff = 0.0;        // 刚度比例阻尼（每步起点冻结 Kt）
-    int loadType = 0;           // 0=阶跃 1=爬升 2=半正弦
+    int loadType = 0;           // 0=阶跃 1=爬升 2=半正弦 3=完整正弦
+    int sineCycles = 1;         // loadType=3 完整正弦的周期数（默认 1，零污染）
     double tolForce = 1.0e-7;   // 残差相对 |Fref| 容差
     int maxIter = 30;           // 每步最大 Newton 迭代
     int ctrlNode = 2;           // 控制节点（诊断 / snap 判据）
@@ -264,6 +266,11 @@ inline NewmarkResult3D solveNewmarkDynamic3D(const Model3D& m,
         if (opt.loadType == 2) {
             constexpr double pi = 3.14159265358979323846;
             return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
+        }
+        if (opt.loadType == 3) {
+            constexpr double pi = 3.14159265358979323846;
+            const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
+            return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
         }
         return (t > 0.0) ? 1.0 : 0.0;   // 阶跃
     };

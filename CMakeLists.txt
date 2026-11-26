@@ -851,6 +851,10 @@ fem_add_executable(creep_probe_2d creep_probe_2d.cpp)
 # 自检静力并联刚度、点质量模态、单元阻尼阶跃响应及文件解析负例；
 # 默认不写新单元时零污染，不改任何既有求解链。
 fem_add_executable(discrete_elements_probe discrete_elements_probe.cpp)
+# S5：惯容两种模拟方式（原生 INERTER / 等效质量）的正弦时程对拍探针。
+# 读通用 *.dat，用 Newmark-β 完整正弦荷载（loadType=3）输出位移时程 CSV。
+# 独立新文件，不改任何既有求解器 / 探针，默认零污染。
+fem_add_executable(inerter_td_probe inerter_td_probe.cpp)
 add_test(NAME discrete_elements_3d_benchmark COMMAND discrete_elements_probe)
 set_tests_properties(discrete_elements_3d_benchmark PROPERTIES
     TIMEOUT 120
