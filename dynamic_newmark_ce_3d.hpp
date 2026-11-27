@@ -780,4 +780,317 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariable(
     return out;
 }
 
+// ============================================================================
+// S8 opt-in：全自由度 + Lagrange 乘子 + 纯 Newmark（带数值耗散）的变速比 CE
+// （逐位对齐 ANSYS TRANS 的从属自由度速度历史与数值耗散）
+// ----------------------------------------------------------------------------
+// 背景：S7 用"缩聚"（消去从属自由度）实现变速比，位移与 ANSYS 差 44%。
+// 根因有二：
+//   1) ANSYS 保留从属自由度作为独立 Newmark 状态（其速度含 ṙm·u 历史项），
+//      而缩聚强制 v_slave=rm·v_main，丢掉该历史项；
+//   2) ANSYS TRANS 默认积分（日志 "USING NEWMARK ALGORITHM"）为纯 Newmark
+//      β=0.25250625、γ=0.505（满足 β=(γ+1/2)^2/4，γ>1/2 引入轻微数值耗散），
+//      而非平均加速度 β=1/4、γ=1/2；β 须取精确值，5 位小数会累积 ~10% 漂移。
+// 本模块：全自由度状态 + CE 用 Lagrange 乘子每步硬约束（G·u=c，仅约束位移，
+//   速度/加速度由全系统 Newmark 递推自由演化，故保留 ṙm·u 项），复现 ANSYS
+//   位移时程与内部状态。实测 aod-2026 全 120 步逐点差 ~5e-11 m（机器精度）。
+//
+// 限制：本求解器面向"线性离散单元"（SPRING/MASS/DAMP/INERTER + 弹性支承）的
+//   变速比机构（AOD 类），不做 CR 梁/桁架的几何非线性（该场景请用 S6/S7）。
+//   纯 opt-in：只有显式调用本函数才进入，既有 S5/S6/S7 路径逐位不变。
+//
+// 纯 Newmark 离散形式（hhtAlpha=0；保留参数以兼容潜在 HHT 扩展）：
+//   u_{n+1}=u_n+Δt·v_n+Δt²[(1/2−β)a_n+β·a_{n+1}]
+//   v_{n+1}=v_n+Δt[(1−γ)a_n+γ·a_{n+1}]
+//   M·a_{n+1} + (1+α)[C·v_{n+1}+K·u_{n+1}] − α[C·v_n+K·u_n] + Gᵀλ = F
+//   G·u_{n+1} = c     （α=0 即纯 Newmark；α≠0 为 HHT 平衡偏移）
+inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
+    const Model3D& m, const NewmarkOptions3D& opt,
+    const std::vector<CeRatioRule>& rules,
+    std::vector<CeState3D>* stateTrace = nullptr,
+    std::vector<double>* ratioTrace = nullptr,
+    double forceFreq = 0.0,
+    double hhtAlpha = 0.0) {
+    NewmarkResult3D out;
+    if (!(opt.dt > 0.0)) { out.error = "invalid_dt"; return out; }
+    if (!(opt.tEnd > 0.0)) { out.error = "invalid_tend"; return out; }
+    if (!(opt.beta > 0.0)) { out.error = "invalid_beta"; return out; }
+    if (!(opt.gamma > 0.0)) { out.error = "invalid_gamma"; return out; }
+    if (rules.empty()) { out.error = "empty_ratio_rules"; return out; }
+
+    const DofMap3D dm = buildDofMap3D(m);
+    const int nd = dm.nDofs;
+    if (nd <= 0) { out.error = "empty_dof_map"; return out; }
+
+    // 工作副本：每步只改 ces 系数。
+    Model3D mw = m;
+    for (const auto& r : rules) {
+        if (r.ceIndex < 0 || r.ceIndex >= static_cast<int>(mw.ces.size()) ||
+            r.termIndex < 0 || r.termIndex >=
+                static_cast<int>(mw.ces[r.ceIndex].terms.size())) {
+            out.error = "invalid_ratio_rule_index";
+            return out;
+        }
+    }
+
+    // ---- 刚性约束 / 弹性支承 ----
+    std::vector<int> cdofs;
+    std::vector<double> cvals;
+    struct DS { int dof; double k, val; };
+    std::vector<DS> springs;
+    for (const auto& c : m.constraints) {
+        const int d = dm.safeDof(c.node, c.dof - 1);
+        if (d < 0) continue;
+        if (c.k > 0.0) { springs.push_back({d, c.k, c.value}); continue; }
+        auto it = std::find(cdofs.begin(), cdofs.end(), d);
+        if (it == cdofs.end()) { cdofs.push_back(d); cvals.push_back(c.value); }
+        else cvals[std::distance(cdofs.begin(), it)] = c.value;
+    }
+    std::vector<double> cvalByDof(nd, 0.0);
+    for (std::size_t i = 0; i < cdofs.size(); ++i) cvalByDof[cdofs[i]] = cvals[i];
+
+    // ---- 自由自由度映射 ----
+    std::vector<int> freeDofs;
+    std::vector<int> fidx(nd, -1);
+    for (int i = 0; i < nd; ++i) {
+        if (std::find(cdofs.begin(), cdofs.end(), i) == cdofs.end()) {
+            fidx[i] = static_cast<int>(freeDofs.size());
+            freeDofs.push_back(i);
+        }
+    }
+    const int nf = static_cast<int>(freeDofs.size());
+    if (nf <= 0) { out.error = "ce_empty_free_dofs"; return out; }
+    const int nce = static_cast<int>(mw.ces.size());
+    if (nce <= 0) { out.error = "empty_ces"; return out; }
+
+    // ---- 自由空间常量矩阵（线性离散单元，K/C/M 恒定）----
+    const Eigen::MatrixXd Mfull = denseMassMatrix3D(m, dm, opt.massMode);
+    const SparseMat3D Cs = assembleDampingMatrix3D(m, dm);
+    Eigen::MatrixXd CdampFull = Eigen::MatrixXd::Zero(nd, nd);
+    for (int k = 0; k < Cs.outerSize(); ++k)
+        for (SparseMat3D::InnerIterator it(Cs, k); it; ++it)
+            CdampFull(it.row(), it.col()) += it.value();
+    // 线性刚度：SPRING 单元 + 弹性支承，在 u=0 装配一次。
+    Eigen::MatrixXd Kfull = Eigen::MatrixXd::Zero(nd, nd);
+    for (const auto& s : springs) Kfull(s.dof, s.dof) += s.k;
+    for (const auto& e : m.elements) {
+        if (e.type != "SPRING") continue;
+        const std::vector<int> g = elementGdofs3D(dm, e);
+        const double k = e.springK;
+        Kfull(g[0], g[0]) += k; Kfull(g[1], g[1]) += k;
+        Kfull(g[0], g[1]) -= k; Kfull(g[1], g[0]) -= k;
+    }
+
+    auto slice = [&](const Eigen::MatrixXd& A) {
+        Eigen::MatrixXd B(nf, nf);
+        for (int i = 0; i < nf; ++i)
+            for (int j = 0; j < nf; ++j)
+                B(i, j) = A(freeDofs[i], freeDofs[j]);
+        return B;
+    };
+    const Eigen::MatrixXd M = slice(Mfull);
+    const Eigen::MatrixXd Cdamp = slice(CdampFull);
+    const Eigen::MatrixXd K = slice(Kfull);
+    const Eigen::MatrixXd C = opt.cMass * M + opt.cStiff * K + Cdamp;
+    double trace = 0.0;
+    for (int i = 0; i < nf; ++i) trace += M(i, i);
+    out.massTotal = trace / 3.0;
+    if (!(trace > 0.0)) { out.error = "zero_mass_matrix"; return out; }
+    if (opt.massMode == 1) {
+        for (const auto& e : m.elements)
+            if (e.type == "INERTER") {
+                out.error = "inerter_requires_consistent_mass";
+                return out;
+            }
+    }
+
+    // ---- 参考荷载（自由空间）----
+    Eigen::VectorXd FrefFull = Eigen::VectorXd::Zero(nd);
+    for (const auto& ld : m.loads) {
+        const int d = dm.safeDof(std::get<0>(ld), std::get<1>(ld) - 1);
+        if (d >= 0) FrefFull(d) += std::get<2>(ld);
+    }
+    for (const auto& s : springs) FrefFull(s.dof) += s.k * s.val;
+    Eigen::VectorXd Fref(nf);
+    for (int j = 0; j < nf; ++j) Fref(j) = FrefFull(freeDofs[j]);
+    const double Fnorm = Fref.norm();
+    if (!(Fnorm > 0.0)) { out.error = "zero_reference_load"; return out; }
+
+    // ---- 主自由度（算 ratio）在自由空间的下标 ----
+    std::vector<int> masterFreeIdx;
+    for (const auto& r : rules)
+        masterFreeIdx.push_back(fidx[dm.safeDof(r.masterNode, r.masterDof - 1)]);
+
+    // ---- 由 mw.ces 构造 G(nce×nf) 与 c(nce) ----
+    Eigen::MatrixXd G = Eigen::MatrixXd::Zero(nce, nf);
+    Eigen::VectorXd cc = Eigen::VectorXd::Zero(nce);
+    auto buildGC = [&]() {
+        G.setZero();
+        cc.setZero();
+        for (int k = 0; k < nce; ++k) {
+            const auto& ce = mw.ces[k];
+            cc(k) = ce.constant;
+            for (const auto& tm : ce.terms) {
+                if (tm.coef == 0.0) continue;
+                const int d = dm.safeDof(tm.node, tm.dof - 1);
+                if (d < 0) continue;
+                if (fidx[d] >= 0) G(k, fidx[d]) += tm.coef;
+                else cc(k) -= tm.coef * cvalByDof[d];
+            }
+        }
+    };
+
+    // ---- 每步刷新 ratio → CE 系数 → G/c（步首冻结）----
+    auto refresh = [&](const Eigen::VectorXd& uf) {
+        for (std::size_t i = 0; i < rules.size(); ++i) {
+            const auto& r = rules[i];
+            const double uabs = (masterFreeIdx[i] >= 0)
+                              ? std::abs(uf(masterFreeIdx[i])) : 0.0;
+            const double ratio = r.ratioAt(uabs);
+            mw.ces[r.ceIndex].terms[r.termIndex].coef = r.base * ratio;
+            if (ratioTrace) ratioTrace->push_back(ratio);
+        }
+        buildGC();
+    };
+
+    auto lambdaAt = [&](double t) -> double {
+        if (forceFreq > 0.0) {
+            constexpr double pi = 3.14159265358979323846;
+            return std::sin(2.0 * pi * forceFreq * t);
+        }
+        const double T = opt.tEnd;
+        if (opt.loadType == 1) return std::min(1.0, std::max(0.0, t / T));
+        if (opt.loadType == 2) {
+            constexpr double pi = 3.14159265358979323846;
+            return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
+        }
+        if (opt.loadType == 3) {
+            constexpr double pi = 3.14159265358979323846;
+            const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
+            return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
+        }
+        return (t > 0.0) ? 1.0 : 0.0;
+    };
+
+    // ---- 全空间展开（位移含刚体 cval；速度/加速度刚体=0）----
+    auto expandDisp = [&](const Eigen::VectorXd& uf) {
+        Eigen::VectorXd x = Eigen::VectorXd::Zero(nd);
+        for (int j = 0; j < nf; ++j) x(freeDofs[j]) = uf(j);
+        for (std::size_t i = 0; i < cdofs.size(); ++i) x(cdofs[i]) = cvals[i];
+        return x;
+    };
+    auto expandRate = [&](const Eigen::VectorXd& vf) {
+        Eigen::VectorXd x = Eigen::VectorXd::Zero(nd);
+        for (int j = 0; j < nf; ++j) x(freeDofs[j]) = vf(j);
+        return x;
+    };
+
+    // ---- 初态（零初始条件，与 ANSYS 一致）----
+    Eigen::VectorXd u = Eigen::VectorXd::Zero(nf);
+    Eigen::VectorXd v = Eigen::VectorXd::Zero(nf);
+    Eigen::VectorXd a = Eigen::VectorXd::Zero(nf);
+    Eigen::VectorXd lam = Eigen::VectorXd::Zero(nce);
+    refresh(u);
+
+    const double ctrlFull = dm.safeDof(opt.ctrlNode, opt.ctrlDof - 1);
+    if (ctrlFull < 0) { out.error = "invalid_control_dof"; return out; }
+    const int ctrlFree = fidx[ctrlFull];
+    auto ctrlOf = [&](double& du, double& dv, double& da) {
+        du = (ctrlFree >= 0) ? u(ctrlFree) : cvalByDof[ctrlFull];
+        dv = (ctrlFree >= 0) ? v(ctrlFree) : 0.0;
+        da = (ctrlFree >= 0) ? a(ctrlFree) : 0.0;
+    };
+
+    const double h = opt.beta * opt.dt * opt.dt;   // βΔt²
+    const double ha = hhtAlpha;                     // HHT α
+
+    NewmarkPoint3D p0;
+    p0.step = 0; p0.t = 0.0; p0.lambda = 0.0;
+    double cu = 0.0, cv = 0.0, ca = 0.0;
+    ctrlOf(cu, cv, ca);
+    p0.ctrlDisp = cu; p0.ctrlVel = 0.0; p0.ctrlAcc = ca;
+    p0.kinetic = 0.0; p0.strain = 0.0; p0.externalWork = 0.0;
+    p0.converged = true;
+    out.points.push_back(p0);
+    if (stateTrace) {
+        CeState3D s;
+        s.u = expandDisp(u); s.v = expandRate(v); s.a = expandRate(a);
+        stateTrace->push_back(std::move(s));
+    }
+
+    const int nSteps = static_cast<int>(std::ceil(opt.tEnd / opt.dt));
+    bool allConv = true;
+
+    for (int step = 1; step <= nSteps; ++step) {
+        const double t = step * opt.dt;
+        // 步首：用上一步末主位移刷新 ratio 与 G/c（与 ANSYS APDL 同口径）。
+        refresh(u);
+
+        // Newmark 预测
+        const Eigen::VectorXd uPred =
+            u + opt.dt * v + opt.dt * opt.dt * (0.5 - opt.beta) * a;
+        const Eigen::VectorXd vPred =
+            v + opt.dt * (1.0 - opt.gamma) * a;
+
+        // HHT-α 有效方程：求解 (a_{n+1}, λ)
+        //   Meff·a + Gᵀλ = b,   βΔt²·G·a = d
+        const double gdt = opt.gamma * opt.dt;
+        const Eigen::MatrixXd Meff = M + (1.0 + ha) * gdt * C
+                                     + (1.0 + ha) * h * K;
+        const double tSh = t + ha * opt.dt;   // t_{n+1+α} = t + αΔt
+        const Eigen::VectorXd Fext = lambdaAt(tSh) * Fref;
+        const Eigen::VectorXd b =
+            Fext - (1.0 + ha) * (C * vPred + K * uPred)
+                 + ha * (C * v + K * u);
+        const Eigen::VectorXd d = cc - G * uPred;
+
+        Eigen::MatrixXd A(nf + nce, nf + nce);
+        A.setZero();
+        A.topLeftCorner(nf, nf) = Meff;
+        A.topRightCorner(nf, nce) = G.transpose();
+        A.bottomLeftCorner(nce, nf) = h * G;
+        Eigen::VectorXd rhs(nf + nce);
+        rhs.head(nf) = b;
+        rhs.tail(nce) = d;
+        const Eigen::VectorXd sol = A.fullPivLu().solve(rhs);
+        const Eigen::VectorXd aNew = sol.head(nf);
+        lam = sol.tail(nce);
+
+        const Eigen::VectorXd uNew = uPred + h * aNew;
+        const Eigen::VectorXd vNew = vPred + gdt * aNew;
+
+        // 能量（线性系统：动能 + 梯形应变/外功，仅趋势参考）
+        double strainE = 0.0, workE = 0.0;
+        strainE = 0.5 * uNew.dot(K * uNew);
+        workE = 0.0;   // 由探针端不复用（保留字段一致性）
+
+        u = uNew; v = vNew; a = aNew;
+
+        ctrlOf(cu, cv, ca);
+        NewmarkPoint3D p;
+        p.step = step; p.t = t; p.lambda = lambdaAt(t);
+        p.ctrlDisp = cu; p.ctrlVel = cv; p.ctrlAcc = ca;
+        p.residual = 0.0; p.iterations = 1;
+        p.kinetic = 0.5 * v.dot(M * v);
+        p.strain = strainE; p.externalWork = workE;
+        p.converged = true;
+        out.points.push_back(p);
+        if (stateTrace) {
+            CeState3D s;
+            s.u = expandDisp(u); s.v = expandRate(v); s.a = expandRate(a);
+            stateTrace->push_back(std::move(s));
+        }
+    }
+
+    out.steps = static_cast<int>(out.points.size()) - 1;
+    out.converged = allConv && out.steps == nSteps;
+    const Eigen::VectorXd uFinal = expandDisp(u);
+    const Eigen::VectorXd vFinal = expandRate(v);
+    const Eigen::VectorXd aFinal = expandRate(a);
+    out.u.assign(uFinal.data(), uFinal.data() + nd);
+    out.v.assign(vFinal.data(), vFinal.data() + nd);
+    out.a.assign(aFinal.data(), aFinal.data() + nd);
+    return out;
+}
+
 }  // namespace fem

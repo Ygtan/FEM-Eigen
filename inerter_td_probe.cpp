@@ -15,10 +15,13 @@
 //                辅助节点 u2/v2/a2 与真实质量受力 F2=m2*a2）
 //   VARRATIO=1 VR_CE=<i> VR_TERM=<j> VR_MASTER=<node:dof> VR_BASE=<b>
 //   VR_DLO=<d1> VR_DHI=<d2> VR_RLO=<r1> VR_RHI=<r2> FREQ=<Hz>
+//   HHT_ALPHA=<a>
 //               （可选：变速比 CE，每步按上一步主位移刷新 CE 系数；
 //                ratio=rLo(|u|<=dLo) / 线性(dLo~dHi) / rHi(|u|>=dHi)，
 //                系数=base*ratio；FREQ>0 时荷载取 Fref*sin(2π*FREQ*t)，
-//                额外输出 T3,<step>,<t>,<ratio> 行）
+//                额外输出 T3,<step>,<t>,<ratio> 行。
+//                VARRATIO=1 走全自由度 Lagrange+HHT-α 求解器对齐 ANSYS；
+//                HHT_ALPHA=-0.005 为 ANSYS TRANS 默认数值耗散）
 //
 // 力学：Fref 来自 *.dat 的 *CLOAD（与 solveModel3D 同口径）；
 //   Fext(t)=FAMP*Fref*sin(2π·CYCLES·t/TEND)。
@@ -139,9 +142,10 @@ int main(int argc, char** argv) {
             rule.rLo = getD(kv, "VR_RLO", 1.0);
             rule.rHi = getD(kv, "VR_RHI", 1.0);
             const double freq = getD(kv, "FREQ", 0.0);
+            const double hhtAlpha = getD(kv, "HHT_ALPHA", 0.0);
             std::vector<fem::CeRatioRule> rules{rule};
-            r = fem::solveNewmarkDynamic3D_CeVariable(m, opt, rules,
-                    &trace, &ratioTrace, freq);
+            r = fem::solveNewmarkDynamic3D_CeVariableFull(m, opt, rules,
+                    &trace, &ratioTrace, freq, hhtAlpha);
         } else if (hasCe) r = fem::solveNewmarkDynamic3D_CE(m, opt, &trace);
         else              r = fem::solveNewmarkDynamic3D(m, opt);
 
