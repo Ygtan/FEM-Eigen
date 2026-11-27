@@ -417,4 +417,367 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CE(
     return out;
 }
 
+// ============================================================================
+// S7 opt-in：变速比 CE（AOD-2026 多传动比算例）
+// ----------------------------------------------------------------------------
+// ANSYS 的 aod-2026 在每个时间步 SOLVE 前用"上一步末"的主位移重算传动比 rm，
+// 再更新 CE 系数求解该步（步首冻结、步内固定）。例如 AOD 分段规则：
+//   rm=3                       |u|<=0.05
+//   rm=3+(|u|-0.05)/0.15*2     0.05<|u|<0.2
+//   rm=5                       |u|>=0.2
+// 这与固定 α 的 S6 缩聚不同：T 每步随 rm 变化，M_r=TᵀMT、C_r、F_r 同步刷新。
+// 状态量取缩聚空间的 q（主自由度），故 u1 连续；从属 u2=rm*q 随 rm 跳变——
+// 与 ANSYS 重定义 CE 后的语义一致。
+struct CeRatioRule {
+    int ceIndex = 0;        // m.ces 下标
+    int termIndex = 0;      // 该 CE 中系数随位移变化的项（0-based）
+    int masterNode = 0;     // 用哪个节点的位移算 ratio
+    int masterDof = 1;      // 该节点的自由度（1~6）
+    double base = 1.0;      // 该项系数 = base * ratio(...)（负系数用 base=-1）
+    double dLo = 0.0, dHi = 0.0;   // |u| 分段端点
+    double rLo = 1.0, rHi = 1.0;   // 对应 ratio
+    double ratioAt(double uabs) const {
+        if (uabs <= dLo) return rLo;
+        if (uabs >= dHi) return rHi;
+        if (!(dHi > dLo)) return rLo;
+        return rLo + (uabs - dLo) / (dHi - dLo) * (rHi - rLo);
+    }
+};
+
+// 变速比 CE Newmark 求解。rules 非空才启用刷新；forceFreq>0 时荷载取
+// Fref*sin(2π*forceFreq*t)，否则沿用 opt.loadType（与 S6 同）。
+// ratioTrace 非空时逐步记录各 rule 的当前 ratio（供与 ANSYS ux.txt 对照）。
+inline NewmarkResult3D solveNewmarkDynamic3D_CeVariable(
+    const Model3D& m, const NewmarkOptions3D& opt,
+    const std::vector<CeRatioRule>& rules,
+    std::vector<CeState3D>* stateTrace = nullptr,
+    std::vector<double>* ratioTrace = nullptr,
+    double forceFreq = 0.0) {
+    NewmarkResult3D out;
+    if (!(opt.dt > 0.0)) { out.error = "invalid_dt"; return out; }
+    if (!(opt.tEnd > 0.0)) { out.error = "invalid_tend"; return out; }
+    if (!(opt.beta > 0.0)) { out.error = "invalid_beta"; return out; }
+    if (!(opt.gamma > 0.0)) { out.error = "invalid_gamma"; return out; }
+    if (rules.empty()) { out.error = "empty_ratio_rules"; return out; }
+
+    const DofMap3D dm = buildDofMap3D(m);
+    const int nd = dm.nDofs;
+    if (nd <= 0) { out.error = "empty_dof_map"; return out; }
+
+    // 工作副本：每步只改 ces 系数，不改质量/刚度/荷载。
+    Model3D mw = m;
+    for (const auto& r : rules) {
+        if (r.ceIndex < 0 || r.ceIndex >= static_cast<int>(mw.ces.size()) ||
+            r.termIndex < 0 || r.termIndex >=
+                static_cast<int>(mw.ces[r.ceIndex].terms.size())) {
+            out.error = "invalid_ratio_rule_index";
+            return out;
+        }
+    }
+
+    std::vector<CRElemData> eds;
+    eds.reserve(m.elements.size());
+    for (const auto& e : m.elements) {
+        if (isDiscrete3D(e)) continue;
+        if (!m.nodes.count(e.n1) || !m.nodes.count(e.n2))
+            throw std::runtime_error("动力单元 " + std::to_string(e.id) + " 引用不存在节点");
+        eds.push_back(crMakeElemData(m, e, dm));
+    }
+
+    std::vector<int> cdofs;
+    std::vector<double> cvals;
+    struct DS { int dof; double k, val; };
+    std::vector<DS> springs;
+    for (const auto& c : m.constraints) {
+        const int d = dm.safeDof(c.node, c.dof - 1);
+        if (d < 0) continue;
+        if (c.k > 0.0) { springs.push_back({d, c.k, c.value}); continue; }
+        auto it = std::find(cdofs.begin(), cdofs.end(), d);
+        if (it == cdofs.end()) { cdofs.push_back(d); cvals.push_back(c.value); }
+        else cvals[std::distance(cdofs.begin(), it)] = c.value;
+    }
+
+    // 不随 CE 变化的全空间量（只算一次）
+    Eigen::VectorXd FrefFull = Eigen::VectorXd::Zero(nd);
+    for (const auto& ld : m.loads) {
+        const int d = dm.safeDof(std::get<0>(ld), std::get<1>(ld) - 1);
+        if (d >= 0) FrefFull(d) += std::get<2>(ld);
+    }
+    for (const auto& s : springs) FrefFull(s.dof) += s.k * s.val;
+    for (const auto& e : m.elements) {
+        if (e.type != "CABLE" || e.w <= 0.0) continue;
+        const double Lc = (e.L0 > 0.0) ? e.L0
+                                       : (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
+        const double half = -0.5 * e.w * Lc;
+        const int d1 = dm.safeDof(e.n1, 2), d2 = dm.safeDof(e.n2, 2);
+        if (d1 >= 0) FrefFull(d1) += half;
+        if (d2 >= 0) FrefFull(d2) += half;
+    }
+    const Eigen::MatrixXd Mfull = denseMassMatrix3D(m, dm, opt.massMode);
+    const SparseMat3D Cs = assembleDampingMatrix3D(m, dm);
+    Eigen::MatrixXd CdampFull = Eigen::MatrixXd::Zero(nd, nd);
+    for (int k = 0; k < Cs.outerSize(); ++k)
+        for (SparseMat3D::InnerIterator it(Cs, k); it; ++it)
+            CdampFull(it.row(), it.col()) += it.value();
+
+    // 随 CE 刷新的缩聚量
+    CeReduction3D R;
+    Eigen::VectorXd Fref;
+    Eigen::MatrixXd M, Cdamp;
+    double Fnorm = 0.0;
+    int nq = 0;
+
+    // 用当前全空间位移刷新 ratio → CE 系数 → R → M/C/F（步首冻结）
+    std::vector<int> masterDofIdx;
+    for (const auto& r : rules)
+        masterDofIdx.push_back(dm.safeDof(r.masterNode, r.masterDof - 1));
+
+    auto refresh = [&](const Eigen::VectorXd& uFull) -> bool {
+        for (std::size_t i = 0; i < rules.size(); ++i) {
+            const auto& r = rules[i];
+            const double uabs = (masterDofIdx[i] >= 0)
+                              ? std::abs(uFull(masterDofIdx[i])) : 0.0;
+            const double ratio = r.ratioAt(uabs);
+            mw.ces[r.ceIndex].terms[r.termIndex].coef = r.base * ratio;
+            if (ratioTrace) ratioTrace->push_back(ratio);
+        }
+        R = buildCeReduction3D(mw, dm, cdofs, cvals);
+        nq = R.nq;
+        if (nq <= 0) return false;
+        Fref = R.T.transpose() * FrefFull;
+        Fnorm = Fref.norm();
+        M = R.T.transpose() * Mfull * R.T;
+        Cdamp = R.T.transpose() * CdampFull * R.T;
+        return Fnorm > 0.0 && M.trace() > 0.0;
+    };
+
+    // 初态：u=0 → 各 rule 的 rLo
+    Eigen::VectorXd q0Full = Eigen::VectorXd::Zero(nd);
+    if (!refresh(q0Full)) { out.error = "ce_refresh_failed_initial"; return out; }
+    if (opt.massMode == 1) {
+        for (const auto& e : m.elements)
+            if (e.type == "INERTER") {
+                out.error = "inerter_requires_consistent_mass";
+                return out;
+            }
+    }
+    double trace = 0.0;
+    for (int i = 0; i < nq; ++i) trace += M(i, i);
+    out.massTotal = trace / 3.0;
+
+    auto assembleFull = [&](const Eigen::VectorXd& uu, Eigen::VectorXd& Fint,
+                            Eigen::MatrixXd& Kt) {
+        Fint = Eigen::VectorXd::Zero(nd);
+        Kt = Eigen::MatrixXd::Zero(nd, nd);
+        Eigen::Matrix<double, 14, 1> ue, fe;
+        Eigen::Matrix<double, 14, 14> Ke;
+        for (const auto& ed : eds) {
+            if (opt.strainMeasure == 1 && ed.n == 6 && ed.type == "TRUSS") {
+                const Vec3 u1(uu(ed.gdofs[0]), uu(ed.gdofs[1]), uu(ed.gdofs[2]));
+                const Vec3 u2(uu(ed.gdofs[3]), uu(ed.gdofs[4]), uu(ed.gdofs[5]));
+                const Vec3 lv = (ed.p2 + u2) - (ed.p1 + u1);
+                const double Ln = std::max(lv.norm(), 1.0e-12);
+                const Vec3 c = lv / Ln;
+                const double EA = ed.Eeff * ed.A;
+                const double N = EA * std::log(Ln / ed.L0) - EA * ed.istrnEff;
+                const Eigen::Matrix3d Gm =
+                    (EA / Ln) * (c * c.transpose())
+                    + (N / Ln) * (Eigen::Matrix3d::Identity() - c * c.transpose());
+                Eigen::Matrix<double, 6, 6> K6;
+                K6.block<3, 3>(0, 0) = Gm;  K6.block<3, 3>(0, 3) = -Gm;
+                K6.block<3, 3>(3, 0) = -Gm; K6.block<3, 3>(3, 3) = Gm;
+                const Vec3 f1 = -N * c, f2 = N * c;
+                for (int k = 0; k < 3; ++k) {
+                    Fint(ed.gdofs[k]) += f1[k];
+                    Fint(ed.gdofs[3 + k]) += f2[k];
+                }
+                for (int r = 0; r < 6; ++r)
+                    for (int cc = 0; cc < 6; ++cc)
+                        Kt(ed.gdofs[r], ed.gdofs[cc]) += K6(r, cc);
+                continue;
+            }
+            ue.setZero();
+            for (int k = 0; k < ed.n; ++k) ue[k] = uu(ed.gdofs[k]);
+            crElementInternal(ed, ue, fe, true, &Ke);
+            for (int k = 0; k < ed.n; ++k) Fint(ed.gdofs[k]) += fe[k];
+            for (int r = 0; r < ed.n; ++r)
+                for (int c = 0; c < ed.n; ++c)
+                    Kt(ed.gdofs[r], ed.gdofs[c]) += Ke(r, c);
+        }
+        for (const auto& s : springs) {
+            Fint(s.dof) += s.k * uu(s.dof);
+            Kt(s.dof, s.dof) += s.k;
+        }
+        for (const auto& e : m.elements) {
+            if (e.type != "SPRING") continue;
+            const std::vector<int> g = elementGdofs3D(dm, e);
+            const double k = e.springK;
+            const double du = uu(g[1]) - uu(g[0]);
+            Fint(g[0]) -= k * du;
+            Fint(g[1]) += k * du;
+            Kt(g[0], g[0]) += k;
+            Kt(g[1], g[1]) += k;
+            Kt(g[0], g[1]) -= k;
+            Kt(g[1], g[0]) -= k;
+        }
+    };
+
+    auto assemble = [&](const Eigen::VectorXd& qq, Eigen::VectorXd& Fr,
+                        Eigen::MatrixXd& Kr) {
+        const Eigen::VectorXd uu = R.T * qq + R.c;
+        Eigen::VectorXd Fint;
+        Eigen::MatrixXd Kt;
+        assembleFull(uu, Fint, Kt);
+        Fr = R.T.transpose() * Fint;
+        Kr = R.T.transpose() * Kt * R.T;
+    };
+
+    const int ctrlFull = dm.safeDof(opt.ctrlNode, opt.ctrlDof - 1);
+    if (ctrlFull < 0) { out.error = "invalid_control_dof"; return out; }
+    auto ctrlOf = [&](const Eigen::VectorXd& qq, const Eigen::VectorXd& qv,
+                      const Eigen::VectorXd& qa,
+                      double& du, double& dv, double& da) {
+        du = (R.T * qq + R.c)(ctrlFull);
+        dv = (R.T * qv)(ctrlFull);
+        da = (R.T * qa)(ctrlFull);
+    };
+
+    auto lambdaAt = [&](double t) -> double {
+        if (forceFreq > 0.0) {
+            constexpr double pi = 3.14159265358979323846;
+            return std::sin(2.0 * pi * forceFreq * t);
+        }
+        const double T = opt.tEnd;
+        if (opt.loadType == 1) return std::min(1.0, std::max(0.0, t / T));
+        if (opt.loadType == 2) {
+            constexpr double pi = 3.14159265358979323846;
+            return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
+        }
+        if (opt.loadType == 3) {
+            constexpr double pi = 3.14159265358979323846;
+            const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
+            return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
+        }
+        return (t > 0.0) ? 1.0 : 0.0;
+    };
+
+    Eigen::VectorXd q = Eigen::VectorXd::Zero(nq);
+    Eigen::VectorXd qv = Eigen::VectorXd::Zero(nq);
+    Eigen::VectorXd qa = Eigen::VectorXd::Zero(nq);
+    Eigen::VectorXd Fint_r, Rvec;
+    Eigen::MatrixXd Kt_r;
+    assemble(q, Fint_r, Kt_r);
+    {
+        // 正弦激励（forceFreq>0）用 t=0 的荷载算初始加速度，与 ANSYS
+        // TRANS 默认初态一致（S5 的 lambdaAt(dt) 口径仅适用于阶跃）。
+        const double lam0 = (forceFreq > 0.0) ? lambdaAt(0.0) : lambdaAt(opt.dt);
+        Rvec = lam0 * Fref - Fint_r;
+        qa = M.ldlt().solve(Rvec);
+    }
+
+    const double a0 = 1.0 / (opt.beta * opt.dt * opt.dt);
+    const double a1 = opt.gamma / (opt.beta * opt.dt);
+    const double a2 = 1.0 / (opt.beta * opt.dt);
+    const double a3 = 1.0 / (2.0 * opt.beta) - 1.0;
+    const double a4 = 1.0 - opt.gamma / opt.beta;
+    const double a5 = opt.dt * (1.0 - opt.gamma / (2.0 * opt.beta));
+
+    double strainE = 0.0, workE = 0.0;
+    Eigen::VectorXd FintOld = Fint_r;
+    double lamOld = 0.0;
+
+    NewmarkPoint3D p0;
+    p0.step = 0; p0.t = 0.0; p0.lambda = 0.0;
+    double cu = 0.0, cv = 0.0, ca = 0.0;
+    ctrlOf(q, qv, qa, cu, cv, ca);
+    p0.ctrlDisp = cu; p0.ctrlVel = 0.0; p0.ctrlAcc = ca;
+    p0.converged = true;
+    out.points.push_back(p0);
+    if (stateTrace) {
+        CeState3D s;
+        s.u = R.T * q + R.c; s.v = R.T * qv; s.a = R.T * qa;
+        stateTrace->push_back(std::move(s));
+    }
+
+    const int nSteps = static_cast<int>(std::ceil(opt.tEnd / opt.dt));
+    Eigen::MatrixXd Keff, Cmat, A;
+    Eigen::VectorXd b, aNew, vNew, Fext;
+    bool allConv = true;
+
+    for (int step = 1; step <= nSteps; ++step) {
+        const double t = step * opt.dt;
+        // 步首：用上一步末的全空间位移刷新变速比与缩聚矩阵
+        const Eigen::VectorXd uCur = R.T * q + R.c;
+        if (!refresh(uCur)) { out.error = "ce_refresh_failed_step"; allConv = false; break; }
+        Eigen::VectorXd FiCur;
+        Eigen::MatrixXd KtCur;
+        assemble(q, FiCur, KtCur);
+        FintOld = FiCur;
+        Kt_r = KtCur;
+
+        const double lam = lambdaAt(t);
+        Fext = lam * Fref;
+        Cmat = opt.cMass * M + opt.cStiff * Kt_r + Cdamp;
+        A.noalias() = a0 * M + a1 * Cmat;
+
+        Eigen::VectorXd qTrial = q + opt.dt * qv
+                               + (opt.dt * opt.dt * (0.5 - opt.beta)) * qa;
+        bool conv = false;
+        int iter = 0;
+        double resNorm = 0.0;
+        while (iter < opt.maxIter) {
+            aNew = a0 * (qTrial - q) - a2 * qv - a3 * qa;
+            vNew = a1 * (qTrial - q) + a4 * qv + a5 * qa;
+            Eigen::VectorXd FiTrial;
+            Eigen::MatrixXd KtTrial;
+            assemble(qTrial, FiTrial, KtTrial);
+            Rvec = Fext - FiTrial - M * aNew - Cmat * vNew;
+            Keff = A + KtTrial;
+            b = Rvec;
+            resNorm = b.norm();
+            const Eigen::VectorXd dq = Keff.ldlt().solve(b);
+            qTrial += dq;
+            ++iter;
+            if (resNorm <= opt.tolForce * Fnorm) { conv = true; break; }
+        }
+        if (!conv) { out.error = "newton_not_converged"; allConv = false; break; }
+
+        aNew = a0 * (qTrial - q) - a2 * qv - a3 * qa;
+        vNew = a1 * (qTrial - q) + a4 * qv + a5 * qa;
+        Eigen::VectorXd FiNew;
+        Eigen::MatrixXd KtNew;
+        assemble(qTrial, FiNew, KtNew);
+        strainE += 0.5 * (FiNew + FintOld).dot(qTrial - q);
+        workE += 0.5 * (lam + lamOld) * Fref.dot(qTrial - q);
+
+        q = qTrial; qv = vNew; qa = aNew;
+        FintOld = FiNew; Kt_r = KtNew; lamOld = lam;
+
+        ctrlOf(q, qv, qa, cu, cv, ca);
+        NewmarkPoint3D p;
+        p.step = step; p.t = t; p.lambda = lam;
+        p.ctrlDisp = cu; p.ctrlVel = cv; p.ctrlAcc = ca;
+        p.residual = resNorm; p.iterations = iter;
+        p.kinetic = 0.5 * qv.dot(M * qv);
+        p.strain = strainE; p.externalWork = workE;
+        p.converged = true;
+        out.points.push_back(p);
+        if (stateTrace) {
+            CeState3D s;
+            s.u = R.T * q + R.c; s.v = R.T * qv; s.a = R.T * qa;
+            stateTrace->push_back(std::move(s));
+        }
+    }
+
+    out.steps = static_cast<int>(out.points.size()) - 1;
+    out.converged = allConv && out.steps == nSteps;
+    const Eigen::VectorXd uFinal = R.T * q + R.c;
+    const Eigen::VectorXd vFinal = R.T * qv;
+    const Eigen::VectorXd aFinal = R.T * qa;
+    out.u.assign(uFinal.data(), uFinal.data() + nd);
+    out.v.assign(vFinal.data(), vFinal.data() + nd);
+    out.a.assign(aFinal.data(), aFinal.data() + nd);
+    return out;
+}
+
 }  // namespace fem
