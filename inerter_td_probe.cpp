@@ -10,6 +10,9 @@
 //   MASSMODE=<0|1>  BETA=<b>  GAMMA=<g>  TOL=<r>  MAXITER=<n>
 //   FAMP=<N>   （可选：把 *.dat 里的 *CLOAD 作为单位幅值，整体缩放到此值；
 //                缺省 1.0 = 直接用 .dat 的 *CLOAD 数值）
+//   SNODE=<id> SDOF=<1..6> SM2=<kg> ALPHA=<a>
+//               （可选：*.dat 含 *CE 时启用 CE 精确缩聚，并额外输出 T2 行：
+//                辅助节点 u2/v2/a2 与真实质量受力 F2=m2*a2）
 //
 // 力学：Fref 来自 *.dat 的 *CLOAD（与 solveModel3D 同口径）；
 //   Fext(t)=FAMP*Fref*sin(2π·CYCLES·t/TEND)。
@@ -19,6 +22,7 @@
 //   T,<step>,<t>,<lambda>,<u>,<v>,<a>,<residual>,<iter>
 //   S,<key>,<value>   （控制量诊断：m_total/f_closed/umax 等）
 #include "dynamic_newmark_3d.hpp"
+#include "dynamic_newmark_ce_3d.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -106,7 +110,12 @@ int main(int argc, char** argv) {
         opt.ctrlNode = getI(kv, "CNODE", 1);
         opt.ctrlDof = getI(kv, "CDOF", 1);
 
-        fem::NewmarkResult3D r = fem::solveNewmarkDynamic3D(m, opt);
+        // 含 *CE 时自动走精确缩聚动力路径；无 CE 时走原求解器（逐位不变）。
+        const bool hasCe = !m.ces.empty();
+        std::vector<fem::CeState3D> trace;
+        fem::NewmarkResult3D r;
+        if (hasCe) r = fem::solveNewmarkDynamic3D_CE(m, opt, &trace);
+        else       r = fem::solveNewmarkDynamic3D(m, opt);
 
         std::ofstream out(argv[2]);
         out << std::setprecision(14);
@@ -130,6 +139,31 @@ int main(int argc, char** argv) {
                 << p.ctrlDisp << "," << p.ctrlVel << "," << p.ctrlAcc << ","
                 << p.residual << "," << p.iterations << "\n";
             umax = std::max(umax, std::abs(p.ctrlDisp));
+        }
+
+        // CE 机构内部状态：辅助节点行程 u2、真实质量受力 F2=m2*a2。
+        // 以独立 T2 行输出，非 CE 模型的 CSV 逐字不变。
+        S("ce_mode", hasCe ? 1.0 : 0.0);
+        if (hasCe) {
+            const auto dm = fem::buildDofMap3D(m);
+            const int sd = dm.safeDof(getI(kv, "SNODE", 2), getI(kv, "SDOF", 2) - 1);
+            const double m2 = getD(kv, "SM2", 0.0);
+            const double alpha = getD(kv, "ALPHA", 0.0);
+            S("slave_dof", static_cast<double>(sd));
+            S("m2", m2);
+            S("alpha", alpha);
+            S("b_equiv", alpha * alpha * m2);
+            S("n_states", static_cast<double>(trace.size()));
+            for (std::size_t i = 0; i < r.points.size() && i < trace.size(); ++i) {
+                const auto& p = r.points[i];
+                const auto& st = trace[i];
+                const double u2 = sd >= 0 ? st.u(sd) : 0.0;
+                const double v2 = sd >= 0 ? st.v(sd) : 0.0;
+                const double a2 = sd >= 0 ? st.a(sd) : 0.0;
+                out << "T2," << p.step << "," << p.t << ","
+                    << u2 << "," << v2 << "," << a2 << ","
+                    << m2 * a2 << "\n";
+            }
         }
         S("u_max_abs", umax);
         S("u_final", r.points.empty() ? 0.0 : r.points.back().ctrlDisp);
