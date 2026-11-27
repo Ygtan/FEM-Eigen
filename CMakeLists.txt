@@ -860,6 +860,14 @@ set_tests_properties(discrete_elements_3d_benchmark PROPERTIES
     TIMEOUT 120
     LABELS "benchmark")
 
+# S8：aod-2026 多变速比 CE（全自由度 Lagrange）回归锚点。
+# 冻结 ANSYS 机器精度对拍结果（位移关键点 + rm 起步 + 负例守卫），离线、不跑 ANSYS。
+fem_add_executable(test_aod2026_ce test_aod2026_ce.cpp)
+add_test(NAME aod2026_ce_benchmark COMMAND test_aod2026_ce)
+set_tests_properties(aod2026_ce_benchmark PROPERTIES
+    TIMEOUT 120
+    LABELS "benchmark")
+
 # ---- 2D/3D 分库 ----
 # 2D 层（fem_2d）编译为静态库；共享核心 fem.hpp 与 3D 层 fem_3d.hpp 为纯头文件。
 # 3D 层用 INTERFACE 目标表达头文件与第三方依赖，不产生编译产物。

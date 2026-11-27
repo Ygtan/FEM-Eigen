@@ -818,6 +818,15 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
     if (!(opt.gamma > 0.0)) { out.error = "invalid_gamma"; return out; }
     if (rules.empty()) { out.error = "empty_ratio_rules"; return out; }
 
+    // 本求解器只装配 SPRING/MASS/DAMP/INERTER + 弹性支承的线性 K/M/C；
+    // 含梁/桁架/索等单元会静默丢刚度，显式拒绝而非给错结果。
+    for (const auto& e : m.elements) {
+        if (!isDiscrete3D(e)) {
+            out.error = "unsupported_element_for_full_solver";
+            return out;
+        }
+    }
+
     const DofMap3D dm = buildDofMap3D(m);
     const int nd = dm.nDofs;
     if (nd <= 0) { out.error = "empty_dof_map"; return out; }
@@ -1053,6 +1062,14 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
         rhs.head(nf) = b;
         rhs.tail(nce) = d;
         const Eigen::VectorXd sol = A.fullPivLu().solve(rhs);
+        // 回代验残差：CE 线性相关时鞍点系统秩亏，fullPivLu 会给出伪解而不报错，
+        // 显式检出并终止，避免静默输出错误时程。
+        const double rhsNorm = rhs.norm();
+        if (!((A * sol - rhs).norm() <= 1.0e-9 * (1.0 + rhsNorm))) {
+            out.error = "ce_constraint_rank_deficient";
+            allConv = false;
+            break;
+        }
         const Eigen::VectorXd aNew = sol.head(nf);
         lam = sol.tail(nce);
 
