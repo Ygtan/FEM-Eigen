@@ -32,6 +32,44 @@
 
 namespace fem {
 
+// ---- S6/S7/S8 共用的纯函数 helper（消除三份 lambdaAt / 约束解析复制）----
+
+// 荷载时程因子 λ(t)：forceFreq>0 时优先取 sin(2π·forceFreq·t)（变速比 CE 对齐
+// ANSYS TRANS），否则按 opt.loadType（与 dynamic_newmark_3d.hpp 同语义）。
+inline double newmarkLambdaAt(const NewmarkOptions3D& opt, double forceFreq,
+                              double t) {
+    constexpr double pi = 3.14159265358979323846;
+    if (forceFreq > 0.0) return std::sin(2.0 * pi * forceFreq * t);
+    const double T = opt.tEnd;
+    if (opt.loadType == 1) return std::min(1.0, std::max(0.0, t / T));
+    if (opt.loadType == 2)
+        return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
+    if (opt.loadType == 3) {
+        const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
+        return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
+    }
+    return (t > 0.0) ? 1.0 : 0.0;
+}
+
+// 弹性支承（接地弹簧）快照：全局自由度下标 + 刚度 + 预载位移。
+struct GroundSpring3D { int dof = 0; double k = 0.0, val = 0.0; };
+
+// 把 m.constraints 拆成刚性约束（cdofs/cvals）与弹性支承（springs）。
+inline void collectConstraints3D(const Model3D& m, const DofMap3D& dm,
+                                 std::vector<int>& cdofs,
+                                 std::vector<double>& cvals,
+                                 std::vector<GroundSpring3D>& springs) {
+    cdofs.clear(); cvals.clear(); springs.clear();
+    for (const auto& c : m.constraints) {
+        const int d = dm.safeDof(c.node, c.dof - 1);
+        if (d < 0) continue;
+        if (c.k > 0.0) { springs.push_back({d, c.k, c.value}); continue; }
+        auto it = std::find(cdofs.begin(), cdofs.end(), d);
+        if (it == cdofs.end()) { cdofs.push_back(d); cvals.push_back(c.value); }
+        else cvals[std::distance(cdofs.begin(), it)] = c.value;
+    }
+}
+
 // CE 缩聚变换：u = T q + c（nd 个全局自由度 → nq 个独立自由度）
 struct CeReduction3D {
     bool active = false;
@@ -141,16 +179,8 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CE(
     // ---- 约束 / 弹性支承 ----
     std::vector<int> cdofs;
     std::vector<double> cvals;
-    struct DS { int dof; double k, val; };
-    std::vector<DS> springs;
-    for (const auto& c : m.constraints) {
-        const int d = dm.safeDof(c.node, c.dof - 1);
-        if (d < 0) continue;
-        if (c.k > 0.0) { springs.push_back({d, c.k, c.value}); continue; }
-        auto it = std::find(cdofs.begin(), cdofs.end(), d);
-        if (it == cdofs.end()) { cdofs.push_back(d); cvals.push_back(c.value); }
-        else cvals[std::distance(cdofs.begin(), it)] = c.value;
-    }
+    std::vector<GroundSpring3D> springs;
+    collectConstraints3D(m, dm, cdofs, cvals, springs);
 
     // ---- CE 缩聚变换 ----
     const CeReduction3D R = buildCeReduction3D(m, dm, cdofs, cvals);
@@ -282,18 +312,7 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CE(
     };
 
     auto lambdaAt = [&](double t) -> double {
-        const double T = opt.tEnd;
-        if (opt.loadType == 1) return std::min(1.0, std::max(0.0, t / T));
-        if (opt.loadType == 2) {
-            constexpr double pi = 3.14159265358979323846;
-            return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
-        }
-        if (opt.loadType == 3) {
-            constexpr double pi = 3.14159265358979323846;
-            const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
-            return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
-        }
-        return (t > 0.0) ? 1.0 : 0.0;
+        return newmarkLambdaAt(opt, 0.0, t);
     };
 
     // ---- 初态 ----
@@ -486,16 +505,8 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariable(
 
     std::vector<int> cdofs;
     std::vector<double> cvals;
-    struct DS { int dof; double k, val; };
-    std::vector<DS> springs;
-    for (const auto& c : m.constraints) {
-        const int d = dm.safeDof(c.node, c.dof - 1);
-        if (d < 0) continue;
-        if (c.k > 0.0) { springs.push_back({d, c.k, c.value}); continue; }
-        auto it = std::find(cdofs.begin(), cdofs.end(), d);
-        if (it == cdofs.end()) { cdofs.push_back(d); cvals.push_back(c.value); }
-        else cvals[std::distance(cdofs.begin(), it)] = c.value;
-    }
+    std::vector<GroundSpring3D> springs;
+    collectConstraints3D(m, dm, cdofs, cvals, springs);
 
     // 不随 CE 变化的全空间量（只算一次）
     Eigen::VectorXd FrefFull = Eigen::VectorXd::Zero(nd);
@@ -643,22 +654,7 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariable(
     };
 
     auto lambdaAt = [&](double t) -> double {
-        if (forceFreq > 0.0) {
-            constexpr double pi = 3.14159265358979323846;
-            return std::sin(2.0 * pi * forceFreq * t);
-        }
-        const double T = opt.tEnd;
-        if (opt.loadType == 1) return std::min(1.0, std::max(0.0, t / T));
-        if (opt.loadType == 2) {
-            constexpr double pi = 3.14159265358979323846;
-            return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
-        }
-        if (opt.loadType == 3) {
-            constexpr double pi = 3.14159265358979323846;
-            const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
-            return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
-        }
-        return (t > 0.0) ? 1.0 : 0.0;
+        return newmarkLambdaAt(opt, forceFreq, t);
     };
 
     Eigen::VectorXd q = Eigen::VectorXd::Zero(nq);
@@ -845,16 +841,8 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
     // ---- 刚性约束 / 弹性支承 ----
     std::vector<int> cdofs;
     std::vector<double> cvals;
-    struct DS { int dof; double k, val; };
-    std::vector<DS> springs;
-    for (const auto& c : m.constraints) {
-        const int d = dm.safeDof(c.node, c.dof - 1);
-        if (d < 0) continue;
-        if (c.k > 0.0) { springs.push_back({d, c.k, c.value}); continue; }
-        auto it = std::find(cdofs.begin(), cdofs.end(), d);
-        if (it == cdofs.end()) { cdofs.push_back(d); cvals.push_back(c.value); }
-        else cvals[std::distance(cdofs.begin(), it)] = c.value;
-    }
+    std::vector<GroundSpring3D> springs;
+    collectConstraints3D(m, dm, cdofs, cvals, springs);
     std::vector<double> cvalByDof(nd, 0.0);
     for (std::size_t i = 0; i < cdofs.size(); ++i) cvalByDof[cdofs[i]] = cvals[i];
 
@@ -950,6 +938,9 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
     };
 
     // ---- 每步刷新 ratio → CE 系数 → G/c（步首冻结）----
+    // refresh 在「初态」与「每步开头」各调用一次，故 ratioTrace 依次为
+    // [初态 rm, step1 rm, ...]，与 out.points（含 t=0 的 step0）一一对齐；
+    // 探针端 T3 行据此用 ratioTrace[i] 对应 points[i]（单 rule 语义）。
     auto refresh = [&](const Eigen::VectorXd& uf) {
         for (std::size_t i = 0; i < rules.size(); ++i) {
             const auto& r = rules[i];
@@ -963,22 +954,7 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
     };
 
     auto lambdaAt = [&](double t) -> double {
-        if (forceFreq > 0.0) {
-            constexpr double pi = 3.14159265358979323846;
-            return std::sin(2.0 * pi * forceFreq * t);
-        }
-        const double T = opt.tEnd;
-        if (opt.loadType == 1) return std::min(1.0, std::max(0.0, t / T));
-        if (opt.loadType == 2) {
-            constexpr double pi = 3.14159265358979323846;
-            return (t >= 0.0 && t <= T) ? std::sin(pi * t / T) : 0.0;
-        }
-        if (opt.loadType == 3) {
-            constexpr double pi = 3.14159265358979323846;
-            const int nc = (opt.sineCycles > 0) ? opt.sineCycles : 1;
-            return (t >= 0.0 && t <= T) ? std::sin(2.0 * pi * nc * t / T) : 0.0;
-        }
-        return (t > 0.0) ? 1.0 : 0.0;
+        return newmarkLambdaAt(opt, forceFreq, t);
     };
 
     // ---- 全空间展开（位移含刚体 cval；速度/加速度刚体=0）----
@@ -1101,6 +1077,12 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
 
     out.steps = static_cast<int>(out.points.size()) - 1;
     out.converged = allConv && out.steps == nSteps;
+    // ratioTrace 与 points 的对齐不变量（单 rule）：正常跑完全程时，初态 + 每步
+    // 各 refresh 一次，size 应一致；不一致说明 step 推进与刷新脱钩（内部 bug）。
+    if (allConv && ratioTrace && rules.size() == 1 &&
+        ratioTrace->size() != out.points.size()) {
+        out.error = "ratio_trace_size_mismatch";
+    }
     const Eigen::VectorXd uFinal = expandDisp(u);
     const Eigen::VectorXd vFinal = expandRate(v);
     const Eigen::VectorXd aFinal = expandRate(a);
