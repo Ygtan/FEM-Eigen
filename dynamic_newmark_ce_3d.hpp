@@ -989,11 +989,16 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
     const double h = opt.beta * opt.dt * opt.dt;   // βΔt²
     const double ha = hhtAlpha;                     // HHT α
     const double gdt = opt.gamma * opt.dt;          // γΔt
-    // 有效矩阵恒定（线性离散单元 + 常数 α），循环外算一次；
-    // 鞍点 A 也预分配，循环内仅 setZero 复用，避免每步重复分配。
+    // 有效矩阵恒定（线性离散单元 + 常数 α），循环外算一次。
+    // Schur 补：Meff 只 LDLT 分解一次；每步仅解 nce×nce 的
+    // S' = h·G·Meff⁻¹·Gᵀ 与两次回代，替代每步 fullPivLu 稠密鞍点分解。
     const Eigen::MatrixXd Meff = M + (1.0 + ha) * gdt * C
                                  + (1.0 + ha) * h * K;
-    Eigen::MatrixXd A(nf + nce, nf + nce);
+    Eigen::LDLT<Eigen::MatrixXd> ldlt(Meff);
+    if (ldlt.info() != Eigen::Success) {
+        out.error = "ce_effective_matrix_not_positive_definite";
+        return out;
+    }
 
     NewmarkPoint3D p0;
     p0.step = 0; p0.t = 0.0; p0.lambda = 0.0;
@@ -1032,24 +1037,27 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
                  + ha * (C * v + K * u);
         const Eigen::VectorXd d = cc - G * uPred;
 
-        A.setZero();
-        A.topLeftCorner(nf, nf) = Meff;
-        A.topRightCorner(nf, nce) = G.transpose();
-        A.bottomLeftCorner(nce, nf) = h * G;
-        Eigen::VectorXd rhs(nf + nce);
-        rhs.head(nf) = b;
-        rhs.tail(nce) = d;
-        const Eigen::VectorXd sol = A.fullPivLu().solve(rhs);
-        // 回代验残差：CE 线性相关时鞍点系统秩亏，fullPivLu 会给出伪解而不报错，
-        // 显式检出并终止，避免静默输出错误时程。
-        const double rhsNorm = rhs.norm();
-        if (!((A * sol - rhs).norm() <= 1.0e-9 * (1.0 + rhsNorm))) {
+        // Schur 补求解 (a_{n+1}, λ)：
+        //   X = Meff⁻¹·Gᵀ,  y = Meff⁻¹·b,  S' = h·G·X
+        //   S'·λ = h·G·y − d,   a = y − X·λ
+        const Eigen::MatrixXd X = ldlt.solve(G.transpose());
+        const Eigen::VectorXd y = ldlt.solve(b);
+        const Eigen::MatrixXd Sp = h * (G * X);
+        const Eigen::VectorXd rhsLam = h * (G * y) - d;
+        Eigen::LDLT<Eigen::MatrixXd> ldltS(Sp);
+        lam = ldltS.solve(rhsLam);
+        const Eigen::VectorXd aNew = y - X * lam;
+        // 回代验残差：CE 线性相关时 S' 秩亏，LDLT 会给出伪解而不报错；
+        // 直接回代原方程 (Meff·a+Gᵀλ, h·G·a) 算残差显式检出，避免静默输出错误时程。
+        const Eigen::VectorXd r1 = Meff * aNew + G.transpose() * lam - b;
+        const Eigen::VectorXd r2 = h * (G * aNew) - d;
+        const double rhsNorm = std::sqrt(b.squaredNorm() + d.squaredNorm());
+        if (!(std::sqrt(r1.squaredNorm() + r2.squaredNorm())
+                <= 1.0e-9 * (1.0 + rhsNorm))) {
             out.error = "ce_constraint_rank_deficient";
             allConv = false;
             break;
         }
-        const Eigen::VectorXd aNew = sol.head(nf);
-        lam = sol.tail(nce);
 
         const Eigen::VectorXd uNew = uPred + h * aNew;
         const Eigen::VectorXd vNew = vPred + gdt * aNew;
