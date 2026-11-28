@@ -988,6 +988,12 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
 
     const double h = opt.beta * opt.dt * opt.dt;   // βΔt²
     const double ha = hhtAlpha;                     // HHT α
+    const double gdt = opt.gamma * opt.dt;          // γΔt
+    // 有效矩阵恒定（线性离散单元 + 常数 α），循环外算一次；
+    // 鞍点 A 也预分配，循环内仅 setZero 复用，避免每步重复分配。
+    const Eigen::MatrixXd Meff = M + (1.0 + ha) * gdt * C
+                                 + (1.0 + ha) * h * K;
+    Eigen::MatrixXd A(nf + nce, nf + nce);
 
     NewmarkPoint3D p0;
     p0.step = 0; p0.t = 0.0; p0.lambda = 0.0;
@@ -1019,9 +1025,6 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
 
         // HHT-α 有效方程：求解 (a_{n+1}, λ)
         //   Meff·a + Gᵀλ = b,   βΔt²·G·a = d
-        const double gdt = opt.gamma * opt.dt;
-        const Eigen::MatrixXd Meff = M + (1.0 + ha) * gdt * C
-                                     + (1.0 + ha) * h * K;
         const double tSh = t + ha * opt.dt;   // t_{n+1+α} = t + αΔt
         const Eigen::VectorXd Fext = lambdaAt(tSh) * Fref;
         const Eigen::VectorXd b =
@@ -1029,7 +1032,6 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
                  + ha * (C * v + K * u);
         const Eigen::VectorXd d = cc - G * uPred;
 
-        Eigen::MatrixXd A(nf + nce, nf + nce);
         A.setZero();
         A.topLeftCorner(nf, nf) = Meff;
         A.topRightCorner(nf, nce) = G.transpose();
