@@ -1,7 +1,7 @@
 // test_aod2026_ce.cpp —— S8 全自由度 Lagrange 变速比 CE 回归锚点
 //
 // 冻结 ANSYS aod-2026 多变速比对拍的机器精度结果：位移时程关键点 + rm 序列，
-// 防止未来改动破坏 solveNewmarkDynamic3D_CeVariableFull 的逐位对齐。
+// 防止未来改动破坏 solveNewmarkDynamic3D_CeVariableLagrange 的逐位对齐。
 // 模型复刻 BridgeStudio cases/aod_2026/gen_fem_aod2026.py 的 .dat：
 //   MASS m1=1000@1, m2=50@3; SPRING k1=1e5(0-1), k2=1e3(0-11); DAMP c=400(0-101);
 //   CE1: ux3=rm·ux1（rm 随 |ux1| 分段 3/线性3→5/5）; CE2: ux11=3ux1; CE3: ux101=2ux1;
@@ -97,7 +97,7 @@ CeRatioRule aod2026Rule() {
     rule.ceIndex = 0; rule.termIndex = 0;
     rule.masterNode = 1; rule.masterDof = 1;
     rule.base = 1.0;
-    rule.dLo = 0.05; rule.dHi = 0.2; rule.rLo = 3.0; rule.rHi = 5.0;
+    rule.points = {{0.05, 3.0}, {0.2, 5.0}};
     return rule;
 }
 
@@ -109,7 +109,7 @@ int main() {
     const std::vector<CeRatioRule> rules{aod2026Rule()};
 
     std::vector<double> ratioTrace;
-    NewmarkResult3D r = solveNewmarkDynamic3D_CeVariableFull(
+    NewmarkResult3D r = solveNewmarkDynamic3D_CeVariableLagrange(
         m, opt, rules, nullptr, &ratioTrace, 2.0, 0.0);
 
     expect("S8 converged", r.converged, r.error);
@@ -156,7 +156,7 @@ int main() {
         tr.id = 99; tr.type = "TRUSS"; tr.n1 = 0; tr.n2 = 1;
         tr.E = 2e11; tr.A = 1.0;
         mBad.elements.push_back(tr);
-        NewmarkResult3D rb = solveNewmarkDynamic3D_CeVariableFull(
+        NewmarkResult3D rb = solveNewmarkDynamic3D_CeVariableLagrange(
             mBad, opt, rules, nullptr, nullptr, 2.0, 0.0);
         expect("非离散单元显式拒绝",
                rb.error == "unsupported_element_for_full_solver", rb.error);
@@ -172,7 +172,7 @@ int main() {
         Model3D::ConstraintEquationTerm b; b.node = 3; b.dof = 1; b.coef = -1.0;
         mRank.ces[1].terms.push_back(a); mRank.ces[1].terms.push_back(b);
         mRank.ces[1].constant = 5.0;
-        NewmarkResult3D rr = solveNewmarkDynamic3D_CeVariableFull(
+        NewmarkResult3D rr = solveNewmarkDynamic3D_CeVariableLagrange(
             mRank, opt, rules, nullptr, nullptr, 2.0, 0.0);
         expect("矛盾 CE 秩亏显式检出", rr.error == "ce_constraint_rank_deficient",
                rr.error);

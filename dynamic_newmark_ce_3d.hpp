@@ -28,6 +28,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fem {
@@ -453,13 +454,23 @@ struct CeRatioRule {
     int masterNode = 0;     // 用哪个节点的位移算 ratio
     int masterDof = 1;      // 该节点的自由度（1~6）
     double base = 1.0;      // 该项系数 = base * ratio(...)（负系数用 base=-1）
-    double dLo = 0.0, dHi = 0.0;   // |u| 分段端点
-    double rLo = 1.0, rHi = 1.0;   // 对应 ratio
+    // 折线表 (|u|, ratio)，按 |u| 升序；首尾点即两侧平台，段间线性插值。
+    // 例如 AOD-2026 的 rm=3(|u|<=0.05)/线性/5(|u|>=0.2) 即 [(0.05,3),(0.2,5)]。
+    // 至少 2 点才有效；空表恒返回 1.0（退化为固定 base）。
+    std::vector<std::pair<double, double>> points;
     double ratioAt(double uabs) const {
-        if (uabs <= dLo) return rLo;
-        if (uabs >= dHi) return rHi;
-        if (!(dHi > dLo)) return rLo;
-        return rLo + (uabs - dLo) / (dHi - dLo) * (rHi - rLo);
+        if (points.size() < 2) return 1.0;
+        if (uabs <= points.front().first) return points.front().second;
+        if (uabs >= points.back().first) return points.back().second;
+        for (std::size_t i = 1; i < points.size(); ++i) {
+            const double x0 = points[i - 1].first, x1 = points[i].first;
+            if (uabs <= x1) {
+                const double y0 = points[i - 1].second, y1 = points[i].second;
+                if (x1 > x0) return y0 + (uabs - x0) / (x1 - x0) * (y1 - y0);
+                return y0;   // 退化段（x1<=x0）取左端值
+            }
+        }
+        return points.back().second;
     }
 };
 
@@ -562,7 +573,7 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariable(
         return Fnorm > 0.0 && M.trace() > 0.0;
     };
 
-    // 初态：u=0 → 各 rule 的 rLo
+    // 初态：u=0 → 各 rule 折线在 u=0 处取值（AOD 即平台段 ratio）
     Eigen::VectorXd q0Full = Eigen::VectorXd::Zero(nd);
     if (!refresh(q0Full)) { out.error = "ce_refresh_failed_initial"; return out; }
     if (opt.massMode == 1) {
@@ -800,7 +811,7 @@ inline NewmarkResult3D solveNewmarkDynamic3D_CeVariable(
 //   v_{n+1}=v_n+Δt[(1−γ)a_n+γ·a_{n+1}]
 //   M·a_{n+1} + (1+α)[C·v_{n+1}+K·u_{n+1}] − α[C·v_n+K·u_n] + Gᵀλ = F
 //   G·u_{n+1} = c     （α=0 即纯 Newmark；α≠0 为 HHT 平衡偏移）
-inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableFull(
+inline NewmarkResult3D solveNewmarkDynamic3D_CeVariableLagrange(
     const Model3D& m, const NewmarkOptions3D& opt,
     const std::vector<CeRatioRule>& rules,
     std::vector<CeState3D>* stateTrace = nullptr,

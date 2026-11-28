@@ -137,14 +137,16 @@ int main(int argc, char** argv) {
                 rule.masterDof = std::stoi(vm.substr(colon + 1));
             }
             rule.base = getD(kv, "VR_BASE", 1.0);
-            rule.dLo = getD(kv, "VR_DLO", 0.0);
-            rule.dHi = getD(kv, "VR_DHI", 1.0);
-            rule.rLo = getD(kv, "VR_RLO", 1.0);
-            rule.rHi = getD(kv, "VR_RHI", 1.0);
+            // 三折线（平台 rLo → 线性 → 平台 rHi）折叠为两点折线表；
+            // 两侧平台由 ratioAt 的 <=front / >=back 分支表达，段间线性插值。
+            rule.points.push_back(
+                {getD(kv, "VR_DLO", 0.0), getD(kv, "VR_RLO", 1.0)});
+            rule.points.push_back(
+                {getD(kv, "VR_DHI", 1.0), getD(kv, "VR_RHI", 1.0)});
             const double freq = getD(kv, "FREQ", 0.0);
             const double hhtAlpha = getD(kv, "HHT_ALPHA", 0.0);
             std::vector<fem::CeRatioRule> rules{rule};
-            r = fem::solveNewmarkDynamic3D_CeVariableFull(m, opt, rules,
+            r = fem::solveNewmarkDynamic3D_CeVariableLagrange(m, opt, rules,
                     &trace, &ratioTrace, freq, hhtAlpha);
         } else if (hasCe) r = fem::solveNewmarkDynamic3D_CE(m, opt, &trace);
         else              r = fem::solveNewmarkDynamic3D(m, opt);
