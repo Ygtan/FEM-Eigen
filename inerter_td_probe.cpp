@@ -121,31 +121,41 @@ int main(int argc, char** argv) {
 
         // 含 *CE 时自动走精确缩聚动力路径；无 CE 时走原求解器（逐位不变）。
         const bool hasCe = !m.ces.empty();
-        const bool varRatio = getI(kv, "VARRATIO", 0) == 1;
+        const int nRatio = getI(kv, "VARRATIO", 0);
+        const bool varRatio = nRatio > 0;
         std::vector<fem::CeState3D> trace;
         std::vector<double> ratioTrace;
+        std::vector<fem::CeRatioRule> rules;
         fem::NewmarkResult3D r;
         if (varRatio) {
-            fem::CeRatioRule rule;
-            rule.ceIndex = getI(kv, "VR_CE", 0);
-            rule.termIndex = getI(kv, "VR_TERM", 0);
-            // VR_MASTER=<node:dof>
-            const std::string vm = getS(kv, "VR_MASTER", "1:1");
-            const auto colon = vm.find(':');
-            if (colon != std::string::npos) {
-                rule.masterNode = std::stoi(vm.substr(0, colon));
-                rule.masterDof = std::stoi(vm.substr(colon + 1));
+            rules.reserve(static_cast<std::size_t>(nRatio));
+            // 单规则且存在无编号旧键 → 走旧语法（向后兼容，逐位一致）；
+            // 否则按编号键 VR_*_<i>（i 从 1 起）读取。
+            const bool legacy = (nRatio == 1 && kv.count("VR_CE") != 0 &&
+                                 kv.count("VR_CE_1") == 0);
+            for (int i = 1; i <= nRatio; ++i) {
+                const std::string sfx = legacy ? "" : "_" + std::to_string(i);
+                fem::CeRatioRule rule;
+                rule.ceIndex = getI(kv, "VR_CE" + sfx, 0);
+                rule.termIndex = getI(kv, "VR_TERM" + sfx, 0);
+                // VR_MASTER=<node:dof>
+                const std::string vm = getS(kv, "VR_MASTER" + sfx, "1:1");
+                const auto colon = vm.find(':');
+                if (colon != std::string::npos) {
+                    rule.masterNode = std::stoi(vm.substr(0, colon));
+                    rule.masterDof = std::stoi(vm.substr(colon + 1));
+                }
+                rule.base = getD(kv, "VR_BASE" + sfx, 1.0);
+                // 三折线（平台 rLo → 线性 → 平台 rHi）折叠为两点折线表；
+                // 两侧平台由 ratioAt 的 <=front / >=back 分支表达，段间线性插值。
+                rule.points.push_back(
+                    {getD(kv, "VR_DLO" + sfx, 0.0), getD(kv, "VR_RLO" + sfx, 1.0)});
+                rule.points.push_back(
+                    {getD(kv, "VR_DHI" + sfx, 1.0), getD(kv, "VR_RHI" + sfx, 1.0)});
+                rules.push_back(rule);
             }
-            rule.base = getD(kv, "VR_BASE", 1.0);
-            // 三折线（平台 rLo → 线性 → 平台 rHi）折叠为两点折线表；
-            // 两侧平台由 ratioAt 的 <=front / >=back 分支表达，段间线性插值。
-            rule.points.push_back(
-                {getD(kv, "VR_DLO", 0.0), getD(kv, "VR_RLO", 1.0)});
-            rule.points.push_back(
-                {getD(kv, "VR_DHI", 1.0), getD(kv, "VR_RHI", 1.0)});
             const double freq = getD(kv, "FREQ", 0.0);
             const double hhtAlpha = getD(kv, "HHT_ALPHA", 0.0);
-            std::vector<fem::CeRatioRule> rules{rule};
             r = fem::solveNewmarkDynamic3D_CeVariableLagrange(m, opt, rules,
                     &trace, &ratioTrace, freq, hhtAlpha);
         } else if (hasCe) r = fem::solveNewmarkDynamic3D_CE(m, opt, &trace);
@@ -180,10 +190,25 @@ int main(int argc, char** argv) {
         S("ce_mode", hasCe ? 1.0 : 0.0);
         if (varRatio) {
             S("var_ratio", 1.0);
+            S("n_rules", static_cast<double>(rules.size()));
             S("n_ratios", static_cast<double>(ratioTrace.size()));
-            for (std::size_t i = 0; i < ratioTrace.size() && i < r.points.size(); ++i) {
-                out << "T3," << i << "," << r.points[i].t << ","
-                    << ratioTrace[i] << "\n";
+            const std::size_t nr = rules.size();
+            if (nr == 1) {
+                // 单规则：旧格式 T3,<i>,<t>,<ratio>（逐位不变）
+                for (std::size_t i = 0; i < ratioTrace.size() && i < r.points.size(); ++i) {
+                    out << "T3," << i << "," << r.points[i].t << ","
+                        << ratioTrace[i] << "\n";
+                }
+            } else {
+                // 多规则：ratioTrace 每步交错 nr 个 → T3,<step>,<t>,<ruleIdx>,<ratio>
+                for (std::size_t i = 0; i < ratioTrace.size(); ++i) {
+                    const std::size_t step = i / nr;
+                    const std::size_t ruleIdx = i % nr;
+                    const double t = (step < r.points.size())
+                                   ? r.points[step].t : 0.0;
+                    out << "T3," << step << "," << t << "," << ruleIdx << ","
+                        << ratioTrace[i] << "\n";
+                }
             }
         }
         if (hasCe) {
