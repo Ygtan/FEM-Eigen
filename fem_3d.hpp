@@ -263,6 +263,12 @@ struct Element3D {
     double Iy = 0.0, Iz = 0.0, J = 0.0, G = 0.0;
     double Iw = 0.0;                 // 扇形惯性矩/翘曲常数（BEAM7 约束扭转用）
     double dens = 0.0, addmass = 0.0;   // 密度 kg/m^3、附加线质量 kg/m（模态/自重）
+    // 第五十一次 opt-in：3D 温度荷载入口（对标 2D 的 alpha/h + ETMP/GTMP）。
+    // alpha = 线膨胀系数 1/℃（默认 0 → 所有温度段早退，逐字节不变）；
+    // h     = 截面高度 m（梯度温度 M=EIαΔT/h 用，默认 0 → 梯度请求显式拒绝）。
+    // 随 *R 的 ALPHA=/H= 继承，可由 *EN 的 ALPHA=/H= 单元级覆盖。
+    double alpha = 0.0;
+    double h = 0.0;
     double istrn = 0.0;
     // 无应力长度（m）：CABLE/索长迭代用；<=0 表示取几何长度。
     // 索的"无应力索长"是成桥态找形的核心量——给定索力与几何即可反算 L0，
@@ -364,6 +370,19 @@ struct Model3D {
         double q1 = 0.0, q2 = 0.0;  // N/m，i/j 端强度
     };
     std::vector<ElemLoad3D> elemLoads;
+
+    // ---- 3D 温度荷载（opt-in；默认 uniformTemp=0 且 elemTemps 空 → 逐位不变）----
+    // 与 fem_2d.cpp 的 m.uniformTemp / m.elemTemps 同构，公式也一致：
+    //   均匀 UNIFORM：轴力 N = E·A·α·ΔT（沿单元轴，拉为正）
+    //   梯度 GRADIENT：固端弯矩 M = E·I·α·ΔT/h（梁单元，I 取弯曲轴惯性矩）
+    // kind 为 "UNIFORM" / "GRADIENT"；ΔT 单位 ℃，正值升温。
+    struct ElemTemp3D {
+        int elem = 0;
+        std::string kind = "UNIFORM";
+        double dT = 0.0;
+    };
+    double uniformTemp = 0.0;              // *TEMPERATURE <dT>：全场均匀温升
+    std::vector<ElemTemp3D> elemTemps;    // *ELEMENT_TEMPERATURE <es> <kind> <dT>
 
     struct SelfWeight3D {
         bool all = false;
@@ -996,6 +1015,54 @@ inline Eigen::VectorXd distributedLoadEquivalent3D(const Element3D& e,
     return T.transpose() * fl;
 }
 
+// 第五十一次 opt-in：3D 温度等效节点荷载（与 2D uniformTempEquivalent /
+// gradientTempEquivalent 同公式、同符号约定）。
+//   均匀 UNIFORM：轴力 N = E·A·α·ΔT，升温把两端沿轴向推开
+//                （i 端 -N·î，j 端 +N·î；与收缩 strain 的符号相反）。
+//   梯度 GRADIENT：竖向温度梯度沿局部 z，绕局部 y 轴弯曲，
+//                M = E·Iy·α·ΔT/h，落在 (θy1, θy2) = (-M, +M)，
+//                与 κ0y 固端力同式（θy = -dw/dx）。只支持 BEAM。
+// alpha=0 或 dT=0 时返回长度 0 的空向量，调用方据此早退、逐位不变。
+inline Eigen::VectorXd temperatureEquivalent3D(const Model3D& m,
+        const Element3D& e, double dT, bool gradient) {
+    if (e.alpha == 0.0 || dT == 0.0) return Eigen::VectorXd::Zero(0);
+    if (e.type == "BEAM7")
+        throw std::runtime_error("3D BEAM7 暂不支持温度荷载；请改用 BEAM 单元");
+    const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
+    const double Eeff = effectiveModulus3D(m, e);
+    if (gradient) {
+        if (e.type != "BEAM")
+            throw std::runtime_error("3D 梯度温度只支持 BEAM 单元；单元 "
+                + std::to_string(e.id) + " 的类型是 " + e.type);
+        if (e.h <= 0.0)
+            throw std::runtime_error("3D 梯度温度需要梁高 H（*R H= 或 *EN H=）；单元 "
+                + std::to_string(e.id));
+        const double M = Eeff * e.Iy * e.alpha * dT / e.h;
+        Eigen::VectorXd fl = Eigen::VectorXd::Zero(12);
+        fl(4)  = -M;   // θy1
+        fl(10) = +M;   // θy2
+        const auto T = beam3DTransformation(p1, p2);
+        return T.transpose() * fl;
+    }
+    const double N = Eeff * e.A * e.alpha * dT;
+    const Vec3 d = p2 - p1;
+    const double L = std::max(d.norm(), 1e-12);
+    const Vec3 c = d / L;
+    if (e.type != "BEAM") {   // TRUSS/CABLE/SPRING 等轴向单元：6 平动自由度
+        Eigen::VectorXd fe = Eigen::VectorXd::Zero(6);
+        for (int k = 0; k < 3; ++k) {
+            fe(k)     = -N * c(k);
+            fe(3 + k) = +N * c(k);
+        }
+        return fe;
+    }
+    Eigen::VectorXd fl = Eigen::VectorXd::Zero(12);
+    fl(0) = -N;   // u1 局部 x
+    fl(6) = +N;   // u2 局部 x
+    const auto T = beam3DTransformation(p1, p2);
+    return T.transpose() * fl;
+}
+
 // 汇总某单元的全部等效节点荷载：*ELEMENT_LOAD + 自动自重 + *SELF_WEIGHT。
 // 无荷载时返回严格零向量，保证既有算例的端内力结果逐位不变。
 inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D& e) {
@@ -1029,6 +1096,24 @@ inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D
             else throw std::runtime_error("3D *SELF_WEIGHT 未知规则: " + sw.rule);
             fe += distributedLoadEquivalent3D(e, p1, p2, gdir, wi, wi);
             hasLoad = true;
+        }
+    }
+    // 第五十一次 opt-in：3D 温度荷载。m.uniformTemp=0 且 elemTemps 空时整段早退，
+    // 既有算例逐字节不变；alpha=0 的单元也不会产生力。
+    if (m.uniformTemp != 0.0 || !m.elemTemps.empty()) {
+        if (m.uniformTemp != 0.0) {
+            const Eigen::VectorXd ft = temperatureEquivalent3D(m, e, m.uniformTemp, false);
+            if (ft.size() != 0) { fe += ft; hasLoad = true; }
+        }
+        for (const auto& et : m.elemTemps) {
+            if (et.elem != e.id) continue;
+            const std::string kind = upperAscii3(et.kind);
+            if (kind != "UNIFORM" && kind != "GRADIENT")
+                throw std::runtime_error("3D *ELEMENT_TEMPERATURE 未知 kind: " + et.kind
+                                         + "（仅 UNIFORM/GRADIENT）");
+            const Eigen::VectorXd ft =
+                temperatureEquivalent3D(m, e, et.dT, kind == "GRADIENT");
+            if (ft.size() != 0) { fe += ft; hasLoad = true; }
         }
     }
     // 第二十六次 opt-in：成桥态无应力曲率 κ0 的等效固端力。
@@ -3298,6 +3383,8 @@ inline Model3D readModel3D(const std::string& path) {
     std::map<int, double> mats;
     std::map<int, double> areas;
     std::map<int, double> realIy, realIz, realJ, realG, realHth;
+    // 3D 温度 opt-in：*R 的 ALPHA=（1/℃）与 H=（截面高度 m），默认缺席 → 0。
+    std::map<int, double> realAlpha, realSectionH;
     std::map<int, double> realIstrn;
     std::map<int, double> mpDens, realAddmass;
     std::map<int,double> realWtop, realWbot, realWy, realWt, realIw;
@@ -3353,6 +3440,9 @@ inline Model3D readModel3D(const std::string& path) {
         e.kY = realKY[activeReal];   e.kZ = realKZ[activeReal];
         e.w = realCableW[activeReal];  e.L0 = realCableL0[activeReal];
         e.hTheory = realHth[activeReal];
+        // 3D 温度 opt-in：从 *R 的 ALPHA=/H= 继承（*EN 可再覆盖）。
+        e.alpha = realAlpha[activeReal];
+        e.h = realSectionH[activeReal];
         // 第二十一次力学③：opt-in 材料非线性（默认字段缺席 → ELASTIC/0/0）
         {
             const auto itk = realMatKind.find(activeReal);
@@ -3373,6 +3463,19 @@ inline Model3D readModel3D(const std::string& path) {
         while (ss >> kv) {
             if (kv.rfind("W=", 0) == 0) e.w = std::stod(kv.substr(2));
             else if (kv.rfind("L0=", 0) == 0) e.L0 = std::stod(kv.substr(3));
+            // 3D 温度 opt-in：单元级覆盖 *R 的 ALPHA=/H=。
+            else if (kv.rfind("ALPHA=", 0) == 0) {
+                e.alpha = std::stod(kv.substr(6));
+                if (!std::isfinite(e.alpha))
+                    throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
+                        + " 的 ALPHA 不是有限数");
+            }
+            else if (kv.rfind("H=", 0) == 0) {
+                e.h = std::stod(kv.substr(2));
+                if (!std::isfinite(e.h) || e.h < 0.0)
+                    throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
+                        + " 的 H（梁高）必须为非负有限数");
+            }
             // 第二十六次 opt-in：成桥态无应力曲率（1/m），默认不写 = 0 = 现行为。
             else if (kv.rfind("K0Y=", 0) == 0) {
                 e.k0y = std::stod(kv.substr(4));
@@ -3603,6 +3706,16 @@ inline Model3D readModel3D(const std::string& path) {
                 section = "*CE";
                 continue;
             }
+            if (kw == "*TEMPERATURE") {
+                // 同行写法 *TEMPERATURE <dT ℃>：有值直接读；无值回退到段式
+                // （section = 本行，下一行给 dT），与 2D 的两种写法一致。
+                std::string args = (sep == std::string::npos) ? "" : line.substr(sep + 1);
+                std::istringstream ts(args);
+                double dT = 0.0;
+                if (ts >> dT) { m.uniformTemp = dT; continue; }
+                section = line;   // 段式：交给下方 section.rfind("*TEMPERATURE") 分支
+                continue;
+            }
             if (kw == "*INFLUENCE_3D" || kw == "*LANE_3D" || kw == "*LANE_SURFACE_3D" || kw == "*ELEMENT_INFLUENCE_3D") {
                 section = line;
                 continue;
@@ -3671,6 +3784,9 @@ inline Model3D readModel3D(const std::string& path) {
                 else if (kv.rfind("W=",0)==0) realCableW[id]=std::stod(kv.substr(2));
                 else if (kv.rfind("L0=",0)==0) realCableL0[id]=std::stod(kv.substr(3));
                 else if (kv.rfind("HTH=",0)==0) realHth[id]=std::stod(kv.substr(4));
+                // 3D 温度 opt-in：ALPHA= 线膨胀系数 1/℃，H= 截面高度 m（梯度用）。
+                else if (kv.rfind("ALPHA=",0)==0) realAlpha[id]=std::stod(kv.substr(6));
+                else if (kv.rfind("H=",0)==0) realSectionH[id]=std::stod(kv.substr(2));
                 // 第二十一次力学③：材料非线性 opt-in（MATKIND 为字符串，其余数值）
                 else if (kv.rfind("MATKIND=",0)==0) realMatKind[id]=kv.substr(8);
                 else if (kv.rfind("MATFY=",0)==0) realMatFy[id]=std::stod(kv.substr(6));
@@ -3708,6 +3824,23 @@ inline Model3D readModel3D(const std::string& path) {
                 throw std::runtime_error("3D *ELEMENT_LOAD 行格式错误: " + line);
             for (int id : parseElemRange3(es))
                 m.elemLoads.push_back({id, id, upperAscii3(dir), q1, q2});
+        } else if (section.rfind("*TEMPERATURE", 0) == 0) {
+            // 段式：整行如 "*TEMPERATURE 20" 时 "20" 已在 ss 之前被吞掉（见下方
+            // 命令式分支）；这里只处理下一行单独给值的 *TEMPERATURE 段写法。
+            double dT = 0.0;
+            if (!(ss >> dT))
+                throw std::runtime_error("3D *TEMPERATURE 行格式错误: " + line);
+            m.uniformTemp = dT;
+        } else if (section.rfind("*ELEMENT_TEMPERATURE", 0) == 0) {
+            // <单元号|区间|逗号列表> <UNIFORM|GRADIENT> <dT ℃>。kind 与 2D 同。
+            std::string es, kind; double dT = 0.0;
+            if (!(ss >> es >> kind >> dT))
+                throw std::runtime_error("3D *ELEMENT_TEMPERATURE 行格式错误: " + line);
+            const std::string kk = upperAscii3(kind);
+            if (kk != "UNIFORM" && kk != "GRADIENT")
+                throw std::runtime_error("3D *ELEMENT_TEMPERATURE 未知 kind: " + kind);
+            for (int id : parseElemRange3(es))
+                m.elemTemps.push_back({id, kk, dT});
         } else if (section.rfind("*GRAVITY", 0) == 0) {
             // <gx> <gy> <gz>，第三列可省略（默认 0）。默认 0 表示关闭自重。
             double gx = 0.0, gy = 0.0, gz = 0.0;
@@ -3954,10 +4087,11 @@ inline Model3D readModel3D(const std::string& path) {
     // 新荷载字段不会自动带过去。这里显式拒绝，避免"写进去了却静默不生效"——
     // 这是 3D 内核历史上最坑的一类问题。需要阶段荷载时请用 *STAGE_LOAD。
     if (!m.stages.empty() &&
-        (!m.elemLoads.empty() || !m.selfWeights.empty() || m.g.squaredNorm() > 0.0))
+        (!m.elemLoads.empty() || !m.selfWeights.empty() || m.g.squaredNorm() > 0.0 ||
+         m.uniformTemp != 0.0 || !m.elemTemps.empty()))
         throw std::runtime_error(
-            "3D 阶段求解暂不支持 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT；"
-            "请在 *STAGE_LOAD 中按增量显式表达，或改用无阶段的线性模型");
+            "3D 阶段求解暂不支持 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
+            "*ELEMENT_TEMPERATURE；请在 *STAGE_LOAD 中按增量显式表达，或改用无阶段的线性模型");
     resolvePrestressLosses3D(m);
     applyJtgD60LaneLoads(m);
     if (m.k0CreepCouple) {

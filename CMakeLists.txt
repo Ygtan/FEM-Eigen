@@ -262,6 +262,17 @@ if(Python3_Interpreter_FOUND)
         TIMEOUT 600
         LABELS "benchmark")
 
+    # 3D 温度荷载内核级闭式解验证（opt-in，默认零污染）：
+    # 自由/固支均匀温度 N=EAαΔT、梯度温度 My=EIαΔT/h、单元与全局入口一致、
+    # 无温度段逐位为零、非法 kind / 缺梁高显式拒绝。
+    add_test(NAME temperature_3d_kernel_validation
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/element_loads_3d/verify_kernel_temperature.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(temperature_3d_kernel_validation PROPERTIES
+        TIMEOUT 600
+        LABELS "benchmark")
+
     # 非线性成桥态 vs ANSYS NLGEOM：CB3D10 由同一 ModelSpec3D 导出
     # .dat / BEAM4+LINK180+NLGEOM+INISTATE .inp。重跑 cable_solver.exe，
     # 与冻结自真实 ANSYS 18.0 批处理的 325 项黄金值逐项比对；同时校验
