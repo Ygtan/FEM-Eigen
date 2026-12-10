@@ -105,11 +105,39 @@ int main(int argc, char** argv) {
             std::cout << "反馈修正：当前响应=" << fc.current
                       << " 灵敏度=" << fc.derivative
                       << " 修正量=" << fc.correction << "\n";
+            // 机读版本：前处理不再解析中文控制台，只读这个文件。
+            // 只在 --feedback 下写出，默认路径不产生任何新文件。
+            const std::string fbPath = baseName(path) + "_feedback.txt";
+            std::ofstream fbOut(fbPath);
+            if (!fbOut) throw std::runtime_error("无法写入反馈修正结果: " + fbPath);
+            fbOut << std::setprecision(12);
+            fbOut << "# 2D 实测反馈修正（*FEEDBACK + *STAGE_CONTROL）\n";
+            fbOut << "NODE\t" << model.feedbacks.front().node << "\n";
+            fbOut << "DOF\t" << model.feedbacks.front().dof << "\n";
+            fbOut << "MEASURED\t" << model.feedbacks.front().measured << "\n";
+            fbOut << "CURRENT\t" << fc.current << "\n";
+            fbOut << "DERIVATIVE\t" << fc.derivative << "\n";
+            fbOut << "CORRECTION\t" << fc.correction << "\n";
+            std::cout << "已写入反馈修正结果: " << fbPath << "\n";
         } else if (camberIterate) {
             const auto it = iterateCamber(model, solver);
             const std::string outPath = baseName(path) + "_stages_camber_iterated.txt";
             writeStageResults(outPath, model, it.stages);
             std::cout << "已写入非线性预拱度迭代结果: " << outPath << "\n";
+            // 机读版本：逐节点预拱度 + 收敛后总位移 + 迭代次数。
+            const std::string cbPath = baseName(path) + "_camber_iterated.txt";
+            std::ofstream cbOut(cbPath);
+            if (!cbOut) throw std::runtime_error("无法写入预拱度迭代结果: " + cbPath);
+            cbOut << std::setprecision(12);
+            cbOut << "# 2D 非线性预拱度迭代（*CAMBER；目标=成桥总位移）\n";
+            cbOut << "ITER\t" << it.iterations << "\n";
+            cbOut << "node\tdof\tcamber\tfinal_displacement\ttarget\n";
+            for (int k = 0; k < it.cambers.size(); ++k)
+                cbOut << model.cambers[k].node << '\t' << model.cambers[k].dof
+                      << '\t' << it.cambers(k) << '\t'
+                      << it.finalDisplacements(k) << '\t'
+                      << model.cambers[k].value << '\n';
+            std::cout << "已写入预拱度迭代机读结果: " << cbPath << "\n";
             for (int k = 0; k < it.cambers.size(); ++k)
                 std::cout << "节点 " << model.cambers[k].node
                           << " dof " << model.cambers[k].dof
@@ -121,6 +149,20 @@ int main(int argc, char** argv) {
             const std::string outPath = baseName(path) + "_stages_iterated.txt";
             writeStageResults(outPath, model, it.stages);
             std::cout << "已写入迭代后施工阶段结果: " << outPath << "\n";
+            // 机读版本：控制变量缩放系数与目标响应终值。
+            const std::string itPath = baseName(path) + "_iterate.txt";
+            std::ofstream itOut(itPath);
+            if (!itOut) throw std::runtime_error("无法写入正装-倒拆迭代结果: " + itPath);
+            itOut << std::setprecision(12);
+            itOut << "# 2D 正装-倒拆迭代（*STAGE_CONTROL + *STAGE_TARGET）\n";
+            itOut << "ITER\t" << it.iterations << "\n";
+            itOut << "SCALES\t" << it.scales.size() << "\n";
+            for (int k = 0; k < it.scales.size(); ++k)
+                itOut << "CONTROL\t" << (k + 1) << '\t' << it.scales(k) << '\n';
+            itOut << "TARGETS\t" << it.finalValues.size() << "\n";
+            for (int j = 0; j < it.finalValues.size(); ++j)
+                itOut << "TARGET\t" << (j + 1) << '\t' << it.finalValues(j) << '\n';
+            std::cout << "已写入正装-倒拆迭代机读结果: " << itPath << "\n";
             for (int k = 0; k < it.scales.size(); ++k)
                 std::cout << "控制变量 " << (k + 1) << " 缩放系数=" << it.scales(k) << "\n";
             for (int j = 0; j < it.finalValues.size(); ++j)
