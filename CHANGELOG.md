@@ -2,6 +2,26 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-10
+
+### 修复：多束 `*PRESTRESS METHOD=TENDON` 因悬垂指针误报「只支持 BEAM」
+
+`processPrestress` 原本在 `for (const auto& ps : m.prestresses)` **循环外**
+预建 `std::unordered_map<int, Element*> elemById`。TENDON 分支在循环**内**
+`m.elements.push_back(...)` 追加 CABLE 筋单元与 RIGID_PIN 销接刚臂，
+`std::vector` 扩容后先前缓存的所有 `Element*` 全部悬垂。
+
+- 单束侥幸：第一次 `getElem` 早于任何 `push_back`，结果正确；
+- **多束必错**：连续梁每跨一束时，第二束起 `e->type` 读到脏内存，不匹配
+  `"BEAM"`，抛 `*PRESTRESS 目前只支持施加到 BEAM 单元`（三跨 3 束 100% 复现）。
+
+改为缓存**下标** `elemIndexById`，`getElem` 访问时 `&m.elements[idx]` 现取。
+下标不随扩容失效，语义与指针版逐位相同。
+
+零污染证据（BridgeStudio 侧）：2D 族 `recompute --case 2d` 12/12
+（worst_rel = 0）、归档指纹 45/45、能力矩阵 362/362、RC01 31/31、
+`verify_prestress_loss_2d` 308/308 全绿；TENDON 验证 24/24。
+
 ## 2026-11-24
 
 ### B3 3D Timoshenko 剪切变形梁——第 47 项 CTest

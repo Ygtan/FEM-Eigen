@@ -519,9 +519,14 @@ void processPrestress(Model2D& m) {
     if (m.prestresses.empty()) return;
 
     // 预建单元索引，避免 getElem 的 O(n) 线性扫描。
-    std::unordered_map<int, Model2D::Element*> elemById;
-    elemById.reserve(m.elements.size() * 2);
-    for (auto& e : m.elements) elemById[e.id] = &e;
+    // 存下标而不是指针：TENDON 分支会在循环内 push_back 筋单元与销接刚臂，
+    // m.elements 一旦扩容，先前缓存的 Element* 全部悬垂。多束 TENDON
+    // （连续梁每跨一束）曾因此读到脏 type，误报"只支持施加到 BEAM 单元"。
+    // 下标不受扩容影响，每次访问现取，语义与指针版逐位相同。
+    std::unordered_map<int, std::size_t> elemIndexById;
+    elemIndexById.reserve(m.elements.size() * 2);
+    for (std::size_t i = 0; i < m.elements.size(); ++i)
+        elemIndexById[m.elements[i].id] = i;
 
     // 预建约束索引，避免 isConstrained 的 O(n_bc) 线性扫描。
     std::unordered_set<std::uint64_t> constrainedSet;
@@ -530,8 +535,9 @@ void processPrestress(Model2D& m) {
         constrainedSet.insert(static_cast<std::uint64_t>(c.node) * 10ull + static_cast<std::uint64_t>(c.dof));
 
     auto getElem = [&](int id) -> Model2D::Element* {
-        auto it = elemById.find(id);
-        return (it != elemById.end()) ? it->second : nullptr;
+        auto it = elemIndexById.find(id);
+        if (it == elemIndexById.end()) return nullptr;
+        return &m.elements[it->second];
     };
 
     auto isConstrained = [&](int node, int dof) -> bool {
