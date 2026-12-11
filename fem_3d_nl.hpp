@@ -926,6 +926,15 @@ struct NonlinearOptions3D {
     // （大规模稀疏上通常快数倍——这是把 P1-7 里"从未接到求解路径"的 CHOLMOD
     // 真正用起来的地方）。不可用时 Factorization3D 会自动回退。
     SolverType solver = SolverType::SimplicialLDLT;
+    // 阶段求解里 `TENSION=` 调索（iterateCableUnstrainedLengths）的索力相对容差。
+    // 这是**外层**索长迭代的判据，与上面 tolForce / tolDisp（内层 Newton）不是
+    // 同一层，所以不放在一起命名。
+    //
+    // 默认 1e-4 是历史口径，既有归档结果的严格哈希基线就是按它冻结的：
+    // **改默认值会让所有含 TENSION= 的阶段算例 .nlstage.txt 变化**。
+    // 需要下料级精度（0.1 mm）时由 CLI 的 `--tol-tension=` 显式覆盖。
+    // 量级参考：10 m 索 1e-4 → 约 1 mm 索力对应长度误差；1e-8 → 约 1e-4 mm。
+    double tolTensionStage = 1e-4;
 };
 
 // ---- 内层 Newton 过程留痕（只记录，不参与任何判据 / 步长 / 收敛计算）----
@@ -3069,7 +3078,9 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             CableLengthOptions3D co;
             co.nl = nl;
             co.maxIter = 12;
-            co.tolTension = 1e-4;
+            // 默认 1e-4 = 历史口径（归档严格哈希基线）。opt-in 由 nl.tolTensionStage
+            // 覆盖；注意它是外层索长迭代的判据，收紧后要同时提高输出精度才看得出效果。
+            co.tolTension = nl.tolTensionStage;
             const CableLengthResult3D cl = iterateCableUnstrainedLengths(mc, targets, co);
             tuned = cl.converged;
             for (std::size_t k = 0; k < cl.elems.size(); ++k) {
