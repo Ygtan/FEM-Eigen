@@ -2802,6 +2802,61 @@ struct NLStageResult3D {
 inline void fillTangentGirderLive(const Model3D& mc, const NLTangent3D& tangent,
                                   NLStageResult3D& row);
 
+// ==================== 施工阶段倒拆（3D，非线性口径，opt-in）====================
+//
+// 无应力状态法应该用这个版本。与线性版（fem_3d.hpp 的
+// solveModel3DStagesBackward）的唯一差别是每步用共转列式非线性求解：
+// 索直接读 e.L0，不做 istrn 折算，因此没有 O(ε0²) 的线性化误差。
+// 代价是每步要 Newton 迭代（NLStage 里 stages 数 × loadSteps 次分解）。
+//
+// 复用 buildStageCumulative3D / stageModelAt3D 的累计逻辑（只读，不改）。
+// 输出的 out[0] 同样是**成桥态**（与正装相反），不要取 back()。
+inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
+        const Model3D& m, const NonlinearOptions3D& nl = {}) {
+    const StageCumulative3D c = buildStageCumulative3D(m);
+    const int n = static_cast<int>(c.stages.size());
+    std::vector<StageResult3D> out;
+    out.reserve(n);
+    for (int k = n - 1; k >= 0; --k) {
+        Model3D mc = stageModelAt3D(m, c, k);
+        const NonlinearResult3D r = solveModel3DNonlinear(mc, nl);
+        if (!r.converged)
+            throw std::runtime_error("倒拆（非线性）：阶段 " + std::to_string(c.stages[k].id)
+                                     + " 未收敛，请减小荷载步或放宽 tolForce");
+        const DofMap3D dm = buildDofMap3D(mc);
+        auto gd = [&](int node) {
+            double v[3] = {0.0, 0.0, 0.0};
+            for (int q = 0; q < 3; ++q) {
+                const int d = dm.safeDof(node, q);
+                if (d >= 0 && d < static_cast<int>(r.u.size())) v[q] = r.u[d];
+            }
+            return Vec3(v[0], v[1], v[2]);
+        };
+        // 索力直接取求解器的轴力（与正装同口径，不是事后用弦长反算）
+        std::map<int, double> axialOf;
+        for (std::size_t i = 0; i < r.elemIds.size() && i < r.axial.size(); ++i)
+            axialOf[r.elemIds[i]] = r.axial[i];
+
+        StageResult3D sr;
+        sr.stage = c.stages[k].id;
+        sr.U = r.u;
+        sr.dm = dm;
+        for (const auto& e : mc.elements) {
+            if (e.type != "CABLE") continue;
+            CableStageState3D cs;
+            cs.elem = e.id;
+            cs.L0 = e.L0;
+            const Vec3 dd = (mc.nodes.at(e.n2) + gd(e.n2)) - (mc.nodes.at(e.n1) + gd(e.n1));
+            cs.chord = dd.norm();
+            const auto it = axialOf.find(e.id);
+            cs.T = (it != axialOf.end()) ? it->second : 0.0;
+            sr.cables.push_back(cs);
+        }
+        out.push_back(sr);
+    }
+    return out;
+}
+
 inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         const Model3D& m, NonlinearOptions3D nl = {}) {
     validateShear3DModel(m);

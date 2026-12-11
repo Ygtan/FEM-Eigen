@@ -2287,6 +2287,162 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
     return out;
 }
 
+// ==================== 施工阶段倒拆（3D，opt-in）====================
+//
+// 为什么要单独一条路径：无应力状态法需要「从成桥态逆推各阶段」，但用户明确
+// 要求**原有正装算法一行不能动**。本节只在显式调用时进入；
+// solveModel3DStages / solveModel3DStagesNonlinear 的代码路径完全不经过这里。
+//
+// 口径（与 2D solveModel2DStagesBackward 同构，差别是补了索的无应力长度）：
+//
+//   1. 累计：activeAfter[k] = 阶段 0..k 激活/钝化之后的单元集；
+//      loadsAfter[k] = 阶段 0..k 的节点荷载累计。
+//   2. 逆序：out[0] 对应最后一阶段（成桥态），out[k] 对应阶段 n-1-k。
+//      **拿成桥态要用 out.front()，不是 out.back()**——与正装相反。
+//   3. 每步对「剩余结构」做全量平衡（不是增量叠加）。
+//   4. 索的无应力长度 L0 跨阶段**恒定**（无应力状态法的基本假定）。
+//      `TENSION=` 是「迭代 L0 命中目标索力」的正问题，与倒拆方向相反，遇到即报错。
+//
+// 两个求解口径，差别只在"每步用哪个求解器"：
+//   - 线性（本文件 solveModel3DStagesBackward）：索的预应力靠
+//     istrn=(L_ref-L0)/L0 折算，位移误差 O(ε0²)。ε0=1% 时单根索差 1 mm 量级，
+//     **索承体系不要用**。
+//   - 非线性（fem_3d_nl.hpp 的 solveModel3DStagesBackwardNonlinear）：
+//     共转列式，索直接读 e.L0，与正装同精度。无应力状态法应该用这个。
+//
+// 未覆盖（如实标明，不静默少算）：
+//   - 预应力束（*PRESTRESS）：倒拆不施加，含束模型请配合正装使用；
+//   - 徐变 / 收缩 / 温度：与 2D 倒拆同口径，均不施加（时变效应不可逆）；
+//   - 索鞍滑移重分配：分段 L0 视为恒定，悬索桥请走 cable_solver 的总长守恒口径。
+
+// 倒拆的累计状态：阶段 k 末"有哪些单元在、有哪些荷载"。
+struct StageCumulative3D {
+    std::vector<Model3D::Stage3D> stages;                      // 已按 id 升序
+    std::vector<std::vector<char>> activeAfter;                // [k][单元下标]
+    std::vector<std::vector<std::tuple<int, int, double>>> loadsAfter;
+    std::map<int, std::vector<std::pair<int, double>>> l0Decl;  // 单元 -> [(k, L0)]
+};
+
+inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
+    if (m.stages.empty())
+        throw std::runtime_error("倒拆需要施工阶段 *STAGE");
+    StageCumulative3D c;
+    c.stages = m.stages;
+    std::sort(c.stages.begin(), c.stages.end(),
+              [](const Model3D::Stage3D& a, const Model3D::Stage3D& b) { return a.id < b.id; });
+    const int n = static_cast<int>(c.stages.size());
+
+    std::map<int, std::size_t> eIdx;
+    for (std::size_t i = 0; i < m.elements.size(); ++i) eIdx[m.elements[i].id] = i;
+
+    c.activeAfter.resize(n);
+    c.loadsAfter.resize(n);
+    std::vector<char> act(m.elements.size(), 0);
+    std::vector<std::tuple<int, int, double>> ld;
+
+    for (int k = 0; k < n; ++k) {
+        const auto& st = c.stages[k];
+        if (!st.tensions.empty())
+            throw std::runtime_error(
+                "倒拆不支持 *STAGE 的 TENSION=：它是「迭代 L0 命中目标索力」的"
+                "正问题，与倒拆方向相反。请先用正装求出 L0，再改用 L0= 给下料长度");
+        for (int id : st.activate) {
+            auto it = eIdx.find(id);
+            if (it == eIdx.end())
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 激活了不存在单元 " + std::to_string(id));
+            act[it->second] = 1;
+        }
+        for (int id : st.deactivate) {
+            auto it = eIdx.find(id);
+            if (it == eIdx.end())
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 钝化了不存在单元 " + std::to_string(id));
+            act[it->second] = 0;
+        }
+        ld.insert(ld.end(), st.loads.begin(), st.loads.end());
+        for (const auto& [eid, v] : st.unstrained) {
+            if (v <= 0.0)
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 的 L0= 必须为正");
+            c.l0Decl[eid].push_back({k, v});
+        }
+        c.activeAfter[k] = act;
+        c.loadsAfter[k] = ld;
+    }
+    return c;
+}
+
+// 阶段 k 末的模型：累计单元 + 累计荷载 + 该阶段及之前最后一次声明的 L0。
+inline Model3D stageModelAt3D(const Model3D& m, const StageCumulative3D& c, int k) {
+    Model3D mc;
+    mc.nodes = m.nodes;
+    mc.constraints = m.constraints;
+    mc.loads = c.loadsAfter[k];
+    mc.shear3d = m.shear3d;
+    mc.g = m.g;
+    for (std::size_t i = 0; i < m.elements.size(); ++i) {
+        if (!c.activeAfter[k][i]) continue;
+        Element3D e = m.elements[i];
+        auto it = c.l0Decl.find(e.id);
+        if (it != c.l0Decl.end()) {
+            bool has = false;
+            double v = e.L0;
+            for (const auto& [k0, l0] : it->second)
+                if (k0 <= k) { v = l0; has = true; }
+            if (has) e.L0 = v;
+        }
+        mc.elements.push_back(e);
+    }
+    constrainDisconnected3D(mc);
+    return mc;
+}
+
+inline std::vector<StageResult3D> solveModel3DStagesBackward(const Model3D& m) {
+    const StageCumulative3D c = buildStageCumulative3D(m);
+    const int n = static_cast<int>(c.stages.size());
+    std::vector<StageResult3D> out;
+    out.reserve(n);
+    for (int k = n - 1; k >= 0; --k) {
+        Model3D mc = stageModelAt3D(m, c, k);
+        const DofMap3D dm = buildDofMap3D(mc);
+        // 线性杆的 ε0 必须用**参考几何**弦长：它是「零应力状态相对参考构形
+        // 的应变」，是常量。若拿变形后弦长回代会形成正反馈
+        // （ε0↑→u↑→Ln↓→ε0↓），实测直接振荡到无意义的正值。
+        for (auto& e : mc.elements) {
+            if (e.type != "CABLE" || e.L0 <= 0.0) continue;
+            const double Lref = (mc.nodes.at(e.n2) - mc.nodes.at(e.n1)).norm();
+            e.istrn = (Lref - e.L0) / e.L0;
+        }
+        const std::vector<double> U = solveModel3D(mc);
+        auto gd = [&](int node) {
+            double v[3] = {0.0, 0.0, 0.0};
+            for (int q = 0; q < 3; ++q) {
+                const int d = dm.safeDof(node, q);
+                if (d >= 0 && d < static_cast<int>(U.size())) v[q] = U[d];
+            }
+            return Vec3(v[0], v[1], v[2]);
+        };
+        StageResult3D sr;
+        sr.stage = c.stages[k].id;
+        sr.U = U;
+        sr.dm = dm;
+        for (const auto& e : mc.elements) {
+            if (e.type != "CABLE" || e.L0 <= 0.0) continue;
+            CableStageState3D cs;
+            cs.elem = e.id;
+            cs.L0 = e.L0;
+            const Vec3 dd = (mc.nodes.at(e.n2) + gd(e.n2)) - (mc.nodes.at(e.n1) + gd(e.n1));
+            cs.chord = dd.norm();
+            cs.T = cableTensionFromChord(cs.chord, cs.L0, e.E * e.A, e.w,
+                                         std::hypot(dd.x(), dd.y()));
+            sr.cables.push_back(cs);
+        }
+        out.push_back(sr);
+    }
+    return out;
+}
+
 struct Envelope3D {
     int id = 0;
     double Nmin = 0.0, Nmax = 0.0;
