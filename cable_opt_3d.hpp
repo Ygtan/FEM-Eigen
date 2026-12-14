@@ -198,6 +198,13 @@ struct CableOptResult3D {
     std::vector<double> T0, T, tLo, tHi;
     int nc = 0, nm = 0, nb = 0;
     int iterations = 0, irlsSteps = 0;
+    // IRLS 采纳的是**第几轮**的解（1..irlsSteps；0 = 起点本身最优、没换）。
+    // p 递增不是单调改善：实测 48 索算例第 1 轮把 MPEAK 从 35.5 压到
+    // 17.1 MN，p=4/8/16 三轮反而升到 19.2 / 40.0 / 120.8 MN。min-max 的
+    // 语义是"取各轮里真实可达到的最小峰值"，所以保留 best-so-far；
+    // 这个字段让报告的 MPEAK 与迭代表对得上，不留下"表里 17 MN、
+    // 段里 120 MN"的表面矛盾。
+    int bestRound = 0;
     std::string convergedBy = "";   // projected_gradient | irls_round_stable
     // MPEAK0 / MPEAK 是**裸结构线性化影响矩阵**口径的目标量，只用于优化；
     // 成桥态实际弯矩由 cable_solver 从本次 [GIRDEREND] 回填到
@@ -596,6 +603,17 @@ inline CableOptResult3D optimizeCableTensions3D(
     };
 
     bool converged = false;
+    // best-so-far：IRLS 的 p 递增只对**加权二次**目标单调，对真实的
+    // max|M| 不单调。实测第 1 轮（p=2）就能把 48 索算例的峰值压到
+    // 17.1 MN，之后三轮分别回到 19.2 / 40.0 / 120.8 MN——只取最后一轮
+    // 等于取最差一轮，函数恒判 objective_not_improved、永不采纳。
+    // min-max 的正确收尾是"在各轮真实达到的点里取峰值最小者"，
+    // 不是"取最后一个中间解"，也不做任何插值/回缩。
+    Eigen::VectorXd Xbest = X;
+    double mpeakBest = momentPeak(Tscale * X);
+    bool convBest = false;
+    int bestRound = 0;
+    std::string convByBest;
     if (out.objective == "MINMAXM") {
         // IRLS：p = 2 → 4 → 8 → 16，权重 ∝ |M|^(p−2) 逐轮压平弯矩峰值。
         // 轮间以 roundTol 判断解是否稳定（IRLS 的标准停止准则），稳定即
@@ -612,6 +630,16 @@ inline CableOptResult3D optimizeCableTensions3D(
             const auto Qq = makeMomentQP(w);
             const bool inner = solveQP(Qq.first, Qq.second, X, r + 1,
                                        opt.innerIter);
+            // 每轮结束先更新 best-so-far，再判轮间稳定——否则"最后一轮
+            // 变差但恰好稳定"会把最差解当收敛结果采纳。
+            const double mNow = momentPeak(Tscale * X);
+            if (mNow < mpeakBest * (1.0 - 1e-12)) {
+                mpeakBest = mNow;
+                Xbest = X;
+                convBest = inner;
+                bestRound = r + 1;
+                convByBest = inner ? "projected_gradient" : "";
+            }
             const double round = (X - Xprev).norm()
                                  / std::max(1.0, Xprev.norm());
             // 只看**最后一轮**的收敛状态：某一轮达标、后续轮又漂移，
@@ -629,6 +657,18 @@ inline CableOptResult3D optimizeCableTensions3D(
         const auto Qq = makeEnergyQP();
         converged = solveQP(Qq.first, Qq.second, X, 0, opt.maxIter);
         if (converged) out.convergedBy = "projected_gradient";
+    }
+    // MINMAXM 采纳 best-so-far（见上面的注释）；MINENERGY 是单轮凸问题，
+    // 不存在"哪一轮更好"的问题，X 就是最终解。
+    if (out.objective == "MINMAXM") {
+        X = Xbest;
+        out.bestRound = bestRound;
+        // 收敛状态取**被采纳那一轮**的状态：拿最后一轮的 true 去标一个
+        // 来自第 1 轮的解，等于虚构收敛。
+        if (bestRound > 0) {
+            converged = convBest;
+            out.convergedBy = convByBest;
+        }
     }
     T = Tscale * X;                              // 还原成 N
     out.converged = converged;
@@ -699,6 +739,12 @@ inline std::string formatCableOptSection3D(const CableOptResult3D& r,
     ss << "MPEAK_KIND=LINEAR_BARE\n";
     ss << "MPEAK0=" << r.momentPeak0 << " MPEAK=" << r.momentPeak
        << " BAL0=" << r.balance0 << " BAL=" << r.balance << "\n";
+    // IRLSBEST = 采纳的是第几轮的解（0 = 起点本身最好、没有轮次改善）。
+    // p 递增不保证 max|M| 单调下降，所以内核保留各轮里峰值最小的**真实**
+    // 解；这一行让 MPEAK 能和迭代表对上——否则表里最后一轮 120 MN、
+    // 段里 17 MN，读的人会以为数据自相矛盾。MINENERGY 没有轮次，不写。
+    if (r.irlsSteps > 0)
+        ss << "IRLSBEST=" << r.bestRound << "\n";
     // 只有 APPLIED=1 才回填了成桥态 [GIRDEREND] 峰值；未采纳时写
     // NOT_APPLICABLE 而不是 0，避免下游把 0 当成"弯矩被优化没了"。
     ss << "MPEAK_FINAL_KIND="
