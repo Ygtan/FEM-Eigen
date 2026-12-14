@@ -1826,7 +1826,12 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
     // 累积位移按**节点**存：各阶段的自由度编号不同（见 StageResult3D::dm），
     // 但"节点 n 沿 x 的位移"这个物理量跨阶段连续。索的弦长必须用累积变形后
     // 的位置——否则逐阶段调索会把前几阶段的伸长量当成本阶段新产生的，越调越大。
-    std::map<int, std::array<double, 6>> uTotal;
+    //
+    // 7 个分量而不是 6：BEAM7 节点的自由度数是 7（第 7 个是翘曲率 φ）。
+    // 用 array<double,6> 时提交循环按 `dm.count(id)` 写到下标 6，越界写坏
+    // std::map 节点（堆）——症状是 BEAM7 + 任何带 `ACTIVE=` 列表的阶段求解
+    // 直接堆损坏 `0xC0000374`，且崩在求解之后、不带任何错误信息。
+    std::map<int, std::array<double, 7>> uTotal;
     // 各索的状态，跨阶段继承：
     //   Tcur     当前（上阶段末）索力。张拉增量 ΔP = N目标 − Tcur 必须建立在
     //            这个状态上，不能每次从"参考几何 + L0"重算（理由见下面张拉段）。
@@ -1904,7 +1909,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         };
         // 弦长 = 参考几何 + 已累积位移（+ 本阶段增量，若给了）。
         auto chordOf = [&m](const Element3D& e,
-                            const std::map<int, std::array<double, 6>>& u0,
+                            const std::map<int, std::array<double, 7>>& u0,
                             const std::vector<double>* dU,
                             const DofMap3D* dmap) {
             Vec3 a = m.nodes.at(e.n1), b = m.nodes.at(e.n2);
