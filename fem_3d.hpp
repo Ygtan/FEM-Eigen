@@ -837,12 +837,14 @@ public:
     }
 
     void compute(const SparseMat3D& K,
-                 SolverType type = SolverType::SimplicialLDLT) {
+                 SolverType type = SolverType::SimplicialLDLT,
+                 bool allowFallback = false) {
         n_ = static_cast<int>(K.rows());
         type_ = type;
         useCholmod_ = false;
         useLu_ = false;
         ok_ = false;
+        fallbackReason_.clear();
 
         if (type == SolverType::CHOLMOD) {
             try {
@@ -851,8 +853,14 @@ public:
                 useCholmod_ = true;
                 ok_ = true;
                 return;
-            } catch (const std::exception&) {
-                useCholmod_ = false;   // 未启用或非正定 → 回退
+            } catch (const std::exception& e) {
+                fallbackReason_ = e.what();
+                if (!allowFallback) {
+                    throw std::runtime_error(
+                        std::string("三维求解：显式请求 CHOLMOD 失败，已拒绝静默回退：")
+                        + fallbackReason_);
+                }
+                useCholmod_ = false;   // 仅调用方明确允许时才回退
             }
         }
 
@@ -861,6 +869,7 @@ public:
             ok_ = true;
             return;
         }
+        fallbackReason_ = "SimplicialLDLT 分解失败，回退 SparseLU";
         useLu_ = true;
         lu_.compute(K);
         ok_ = (lu_.info() == Eigen::Success);
@@ -877,6 +886,7 @@ public:
         }
         ldlt_.factorize(K);
         if (ldlt_.info() != Eigen::Success) {
+            fallbackReason_ = "SimplicialLDLT 数值分解失败，回退 SparseLU";
             useLu_ = true;
             lu_.compute(K);
             ok_ = (lu_.info() == Eigen::Success);
@@ -884,7 +894,16 @@ public:
     }
 
     SolverType type() const { return type_; }
+    bool ok() const { return ok_; }
     bool usingCholmod() const { return useCholmod_; }
+    bool usingLu() const { return useLu_; }
+    bool fellBack() const { return !fallbackReason_.empty(); }
+    const std::string& fallbackReason() const { return fallbackReason_; }
+    const char* usedBackend() const {
+        if (useCholmod_) return "CHOLMOD";
+        if (useLu_) return "SparseLU";
+        return "SimplicialLDLT";
+    }
 
     Eigen::VectorXd solve(const Eigen::VectorXd& b) const {
         if (!ok_) throw std::runtime_error("三维求解：矩阵分解失败");
@@ -917,6 +936,7 @@ private:
     bool useLu_ = false;
     bool ok_ = false;
     int n_ = 0;
+    std::string fallbackReason_;
 };
 
 // =====================================================================
@@ -3564,6 +3584,7 @@ inline Model3D readModel3D(const std::string& path) {
     std::string loopVar = "I";
     long long loopBegin = 0, loopEnd = 0, loopVal = 0;
     std::vector<std::string> loopBody;
+    std::set<int> seenElementIds;
     std::string section;
     std::string line;
 
@@ -3704,6 +3725,10 @@ inline Model3D readModel3D(const std::string& path) {
         if ((e.k0y != 0.0 || e.k0z != 0.0) && e.type != "BEAM")
             throw std::runtime_error("*EN 单元 " + std::to_string(e.id)
                 + " 的类型是 " + e.type + "，无应力曲率 K0Y/K0Z 只支持 BEAM 单元");
+        if (!seenElementIds.insert(e.id).second) {
+            throw std::runtime_error("*EN 重复单元编号 " + std::to_string(e.id)
+                + "；同一编号不能让程序静默叠加刚度");
+        }
         m.elements.push_back(e);
     };
     // *SHEAR3D 支持三种等价写法：*SHEAR3D / ENABLE=1、*SHEAR3D ENABLE=1、
@@ -3786,8 +3811,11 @@ inline Model3D readModel3D(const std::string& path) {
                         const Vec3 pa = ia->second, pb = ib->second;
                         const int nseg = b - a;
                         for (int k = 1; k < nseg; ++k) {
-                            if (m.nodes.find(a + k) == m.nodes.end())
-                                m.nodes.emplace(a + k, pa + (pb - pa) * (static_cast<double>(k) / nseg));
+                            if (m.nodes.find(a + k) != m.nodes.end())
+                                throw std::runtime_error("*FILL 试图重复定义节点 "
+                                    + std::to_string(a + k)
+                                    + "；编号必须唯一");
+                            m.nodes.emplace(a + k, pa + (pb - pa) * (static_cast<double>(k) / nseg));
                         }
                     }
                 }
@@ -3892,7 +3920,17 @@ inline Model3D readModel3D(const std::string& path) {
         }
         if (section == "*NODE") {
             int id; double x,y,z;
-            if (ss >> id >> x >> y >> z) m.nodes[id] = Vec3(x,y,z);
+            if (ss >> id >> x >> y >> z) {
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                    throw std::runtime_error("*NODE 节点 " + std::to_string(id)
+                        + " 含非有限坐标");
+                if (m.nodes.find(id) != m.nodes.end())
+                    throw std::runtime_error("*NODE 重复节点编号 " + std::to_string(id)
+                        + "；后定义曾会静默覆盖前定义");
+                m.nodes.emplace(id, Vec3(x,y,z));
+            } else {
+                throw std::runtime_error("*NODE 行无法解析为 id x y z：" + line);
+            }
         } else if (section == "*ET") {
             int id; std::string t;
             if (ss >> id >> t) types[id] = t;

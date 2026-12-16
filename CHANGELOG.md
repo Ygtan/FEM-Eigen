@@ -2,6 +2,21 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-16
+
+### 输入完整性与显式求解后端策略
+
+- 3D 直接输入 `*NODE` 校验有限坐标并拒绝重复节点；`*EN` 拒绝重复单元编号；
+  `*FILL` 不再跳过已存在的内部节点，重叠填充显式报错。避免后定义覆盖或重复
+  装配刚度却仍以退出码 0 交付。
+- `CholmodSolver::factorize` 同时检查返回值和 `common_.status`；CHOLMOD 的
+  `NOT_POSDEF=1` 是正警告码，不能用负数阈值漏判。矩阵非有限值在入口拒绝。
+- `Factorization3D` 显式请求 CHOLMOD 时默认严格失败并保留回退原因，仅在
+  `allowFallback=true` 时允许换用 LDLT/LU；公开 `usedBackend()`、`fellBack()`
+  和 `fallbackReason()` 供上层记录实际后端。
+- 新增 `test_input_guard_3d`，覆盖正常输入、重复节点/单元、非有限坐标、
+  严格 CHOLMOD 失败与显式允许回退。
+
 ## 2026-12-10
 
 ### 修复：多束 `*PRESTRESS METHOD=TENDON` 因悬垂指针误报「只支持 BEAM」

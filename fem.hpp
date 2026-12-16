@@ -447,6 +447,7 @@ public:
     // 符号分解：仅依赖矩阵非零结构，同一结构只调用一次。
     void analyzePattern(const SparseMat& K) {
         clear();
+        common_.status = CHOLMOD_OK;
         n_ = static_cast<int>(K.rows());
         A_ = buildMatrix(K);
         L_ = cholmod_analyze(A_, &common_);
@@ -461,12 +462,17 @@ public:
         if (!L_)
             throw std::runtime_error("CHOLMOD: 请先调用 analyzePattern()");
         freeMatrix();
+        common_.status = CHOLMOD_OK;
         n_ = static_cast<int>(K.rows());
         A_ = buildMatrix(K);
-        if (!cholmod_factorize(A_, L_, &common_)) {
+        // CHOLMOD 的警告码（如 NOT_POSDEF=1）是正数；不能用 status < 0
+        // 判断，否则非正定矩阵会带着警告被当作成功结果继续求解。
+        if (!cholmod_factorize(A_, L_, &common_) || common_.status != CHOLMOD_OK) {
+            const int status = common_.status;
             freeMatrix();
             freeFactor();
-            throw std::runtime_error("CHOLMOD: 数值分解失败（矩阵可能非正定）");
+            throw std::runtime_error("CHOLMOD: 数值分解失败（矩阵可能非正定，status="
+                                     + std::to_string(status) + "）");
         }
     }
 
@@ -532,7 +538,9 @@ private:
         lower.reserve(Kp.nonZeros());
         for (int k = 0; k < Kp.outerSize(); ++k)
             for (SparseMat::InnerIterator it(Kp, k); it; ++it)
-                if (it.row() >= it.col())
+                if (!std::isfinite(it.value()))
+                    throw std::runtime_error("CHOLMOD: 矩阵含非有限数值");
+                else if (it.row() >= it.col())
                     lower.emplace_back(static_cast<int>(it.row()),
                                        static_cast<int>(it.col()), it.value());
         SparseMat Kl(n, n);
