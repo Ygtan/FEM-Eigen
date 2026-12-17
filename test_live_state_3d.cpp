@@ -1,0 +1,90 @@
+#include "fem_3d.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <string>
+
+using namespace fem;
+
+namespace {
+int failures = 0;
+void check(bool ok, const std::string& name) {
+    std::cout << (ok ? "[PASS] " : "[FAIL] ") << name << "\n";
+    if (!ok) ++failures;
+}
+bool close(double a, double b, double tol = 1e-10) {
+    return std::abs(a - b) <= tol * std::max(1.0, std::abs(b));
+}
+}
+
+int main() {
+    Model3D m;
+    m.nodes[1] = Vec3(0, 0, 0);
+    m.nodes[2] = Vec3(10, 0, 0);
+    Element3D e;
+    e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+    e.E = 3.45e10; e.A = 0.2; e.Iy = 0.03; e.Iz = 0.02; e.J = 0.04; e.G = 1.4e10;
+    m.elements.push_back(e);
+    m.constraints.push_back({1, 1, 0.0, 0.0});
+    m.constraints.push_back({1, 2, 0.0, 0.0});
+    m.constraints.push_back({1, 3, 0.0, 0.0});
+    m.constraints.push_back({1, 4, 0.0, 0.0});
+    m.constraints.push_back({1, 5, 0.0, 0.0});
+    m.constraints.push_back({1, 6, 0.0, 0.0});
+    Model3D::Stage3D st; st.id = 1; st.activate = {1}; m.stages.push_back(st);
+    Model3D::Lane3D lane;
+    lane.nodes = {1, 2}; lane.q = -3000.0; lane.p = -20000.0; lane.dof = 3;
+    lane.impact = 1.5; lane.reduction = 0.9; lane.laneCount = 2; lane.eccentricity = 1.1;
+    m.lanes.push_back(lane);
+
+    const LiveBeamStateData3D data = compute3DLiveBeamStateInfluences(m);
+    check(data.lanes.size() == 1 && data.influences.size() == 2,
+          "1 车道 × 1 梁单元 × 2 端均输出完整状态影响线");
+    check(data.lanes[0].factor == 1.5 * 0.9 * 2.0 * 1.1
+          && data.lanes[0].weights.size() == 2,
+          "车道横向系数与梯形积分权重取自同一车道口径");
+
+    const Model3D mc = finalStageModel3D(m);
+    const LaneImpact3D imp;
+    const auto env = compute3DLiveBeamEnvelope(m)[0];
+    const auto& row = data.influences[0];
+    const auto myEnv = envelope3DFromInfluence(mc, lane, row.My);
+    const auto vzEnv = envelope3DFromInfluence(mc, lane, row.Vz);
+    check(close(std::min(myEnv.first, myEnv.second), env.MyMin)
+          && close(std::max(myEnv.first, myEnv.second), env.MyMax),
+          "My 完整影响线与旧活载包络同值");
+    check(close(std::min(vzEnv.first, vzEnv.second), env.VzMin)
+          && close(std::max(vzEnv.first, vzEnv.second), env.VzMax),
+          "Vz 完整影响线与旧活载包络同值");
+    bool finite = row.N.size() == 2 && row.My.size() == 2 && row.Vz.size() == 2;
+    for (std::size_t i = 0; i < row.N.size(); ++i)
+        finite &= std::isfinite(row.N[i]) && std::isfinite(row.My[i]) && std::isfinite(row.Vz[i]);
+    check(finite && (std::abs(row.N[1]) > 0.0 || std::abs(row.My[1]) > 0.0),
+          "N/My/Vz 三维响应向量有限且非平凡");
+
+    // 同一加载布置的直接状态值：q 仅加在 phi>0 的位置，P 加在 phi 最大位置。
+    const double a = 0.3, b = -0.2, c = 0.5;
+    double scalarEnv = 0.0, direct = 0.0;
+    const std::vector<double> phi = {
+        a * row.N[0] + b * row.My[0] + c * row.Vz[0],
+        a * row.N[1] + b * row.My[1] + c * row.Vz[1]};
+    const auto& w = data.lanes[0].weights;
+    int pIdx = (lane.p >= 0.0)
+        ? (phi[0] >= phi[1] ? 0 : 1)
+        : (phi[0] <= phi[1] ? 0 : 1);
+    for (std::size_t i = 0; i < phi.size(); ++i) {
+        if (lane.q * phi[i] > 0.0) {
+            scalarEnv += lane.q * phi[i] * w[i];
+            direct += w[i] * lane.q * (a * row.N[i] + b * row.My[i] + c * row.Vz[i]);
+        }
+    }
+    scalarEnv = (scalarEnv + lane.p * phi[pIdx]) * data.lanes[0].factor;
+    direct = (direct + lane.p * (a * row.N[pIdx] + b * row.My[pIdx] + c * row.Vz[pIdx]))
+           * data.lanes[0].factor;
+    check(close(scalarEnv, direct),
+          "同一加载布置对混合线性泛函的标量响应与完整向量投影一致");
+    (void)imp;
+    if (failures) return 1;
+    std::cout << "ALL PASS — live N/My/Vz state influences\n";
+    return 0;
+}

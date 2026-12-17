@@ -10,6 +10,11 @@
 > `Factorization3D` 显式请求 CHOLMOD 时默认严格失败并保留原因；只有调用方传
 > `allowFallback=true` 才允许回退。CHOLMOD 的 `NOT_POSDEF` 正警告码也按失败处理。
 > 回归见 `test_input_guard_3d.cpp`。
+> **2026-12-17 活载完整状态影响线**：`example_3d_grillage.exe <dat> --live-state-influence`
+> 额外写出 `<stem>_live_state.txt`，逐车道/梁端给同一组单位集中力下的 N/My/Vz
+> 影响线及梯形权重、车道系数；不带该参数时默认 summary 产物和数值路径不变。
+> 该显式产物用于 BridgeStudio 构造同一加载布置的并发线性应力状态，不等同于
+> 多车道联合布载。回归见 `test_live_state_3d.cpp`。
 
 - 单元：一维/二维/三维桁架（杆）、二维平面应力三角形（CST）、三维四面体（T4）、二维欧拉梁、
   只受拉索（CABLE）、只受压杆（STRUT）。

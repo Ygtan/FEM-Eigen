@@ -3171,6 +3171,31 @@ struct LiveBeamEnvelope3D {
     double MyMin = 0.0, MyMax = 0.0, VzMin = 0.0, VzMax = 0.0;
 };
 
+// 完整状态影响线：每个车道、每个位置单位集中力下，同一梁端同时产生的
+// N/My/Vz。下游可用同一加载布置在各影响线上积分，得到真正并发的完整
+// 响应向量，而不是分别取 My/Vz 极值后再拼凑。
+struct LiveBeamStateLane3D {
+    int index = 0;
+    std::vector<int> nodes;
+    std::vector<double> weights;
+    double q = 0.0, p = 0.0;
+    double impact = 1.0, reduction = 1.0, eccentricity = 1.0;
+    int laneCount = 1;
+    double factor = 1.0;
+};
+
+struct LiveBeamStateInfluence3D {
+    int lane = 0;
+    int elem = 0;
+    int end = 1;
+    std::vector<double> N, My, Vz;
+};
+
+struct LiveBeamStateData3D {
+    std::vector<LiveBeamStateLane3D> lanes;
+    std::vector<LiveBeamStateInfluence3D> influences;
+};
+
 // 成桥态构型：按各 *STAGE 的 activate / deactivate 取最后仍在的单元，
 // 断开的孤立节点补约束。活载影响线与模态分析都必须用**同一个构型**——
 // 拿"某一跨还没浇完"的临时刚度去算自振频率，和拿全桥刚度算，结果不是
@@ -3299,6 +3324,76 @@ inline std::vector<LiveBeamEnvelope3D> compute3DLiveBeamEnvelope(
     }
     out.reserve(acc.size());
     for (auto& [key, v] : acc) out.push_back(v);
+    return out;
+}
+
+inline LiveBeamStateData3D compute3DLiveBeamStateInfluences(const Model3D& m) {
+    LiveBeamStateData3D out;
+    if (m.lanes.empty() || m.stages.empty()) return out;
+    const Model3D mc = finalStageModel3D(m);
+    std::vector<const Element3D*> tgt;
+    for (const auto& e : mc.elements)
+        if (e.type == "BEAM" || e.type == "BEAM7") tgt.push_back(&e);
+    if (tgt.empty()) return out;
+    const DofMap3D dm = buildDofMap3D(mc);
+
+    bool wantAuto = false;
+    for (const auto& lane : m.lanes)
+        if (lane.impact == 1.0) wantAuto = true;
+    const LaneImpact3D autoImp = wantAuto ? resolveLaneImpact3D(mc) : LaneImpact3D{};
+
+    for (std::size_t li = 0; li < m.lanes.size(); ++li) {
+        const auto& lane = m.lanes[li];
+        const std::size_t npos = lane.nodes.size();
+        if (npos == 0) continue;
+        Model3D::Lane3D laneUse = lane;
+        if (lane.impact == 1.0 && autoImp.automatic) laneUse.impact = autoImp.factor;
+        LiveBeamStateLane3D meta;
+        meta.index = static_cast<int>(li);
+        meta.nodes = lane.nodes;
+        meta.weights = laneWeights3D(mc, lane);
+        meta.q = lane.q; meta.p = lane.p;
+        meta.impact = laneUse.impact; meta.reduction = lane.reduction;
+        meta.laneCount = lane.laneCount; meta.eccentricity = lane.eccentricity;
+        meta.factor = laneUse.impact * lane.reduction
+                    * static_cast<double>(lane.laneCount) * lane.eccentricity;
+        out.lanes.push_back(std::move(meta));
+
+        std::vector<std::vector<double>> eta(tgt.size() * 6,
+                                             std::vector<double>(npos, 0.0));
+        scanLane3D(mc, lane,
+            [&](std::size_t k, const std::vector<double>& U,
+                const std::vector<double>& Ub) {
+                if (k >= npos) return;
+                for (std::size_t t = 0; t < tgt.size(); ++t) {
+                    const Element3D& e = *tgt[t];
+                    const bool is7 = (e.type == "BEAM7");
+                    const int dpe = is7 ? 14 : 12;
+                    const Eigen::VectorXd fl = is7 ? beam7LocalEndForces(mc, dm, e, U)
+                                                   : beam3DLocalEndForces(mc, dm, e, U);
+                    const Eigen::VectorXd fr = is7 ? beam7LocalEndForces(mc, dm, e, Ub)
+                                                   : beam3DLocalEndForces(mc, dm, e, Ub);
+                    for (int end = 1; end <= 2; ++end) {
+                        const BeamEndForces fi = beamEndForcesAt(fl, dpe, end);
+                        const BeamEndForces fb = beamEndForcesAt(fr, dpe, end);
+                        const std::size_t base = t * 6 + (end - 1) * 3;
+                        eta[base + 0][k] = fi.N - fb.N;
+                        eta[base + 1][k] = fi.My - fb.My;
+                        eta[base + 2][k] = fi.Vz - fb.Vz;
+                    }
+                }
+            });
+        for (std::size_t t = 0; t < tgt.size(); ++t) {
+            for (int end = 1; end <= 2; ++end) {
+                LiveBeamStateInfluence3D row;
+                row.lane = static_cast<int>(li);
+                row.elem = tgt[t]->id; row.end = end;
+                const std::size_t base = t * 6 + (end - 1) * 3;
+                row.N = eta[base + 0]; row.My = eta[base + 1]; row.Vz = eta[base + 2];
+                out.influences.push_back(std::move(row));
+            }
+        }
+    }
     return out;
 }
 

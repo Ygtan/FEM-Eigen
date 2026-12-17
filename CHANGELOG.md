@@ -2,6 +2,19 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-17
+
+### 活载完整状态影响线（opt-in）
+
+- `example_3d_grillage.exe` 新增 `--live-state-influence`：在默认 summary 之外写出
+  `bridgestudio.live_state_influence` v1 文本，逐车道、逐梁端保存同一组位置单位
+  集中力下的 N/My/Vz 影响线、梯形权重、q/p 与横向系数。
+- `compute3DLiveBeamStateInfluences` 与旧 `compute3DLiveBeamEnvelope` 使用同一
+  成桥构型、自动冲击解析、梁端力提取和车道模型；新文件只在显式参数下产生。
+- 新增 `test_live_state_3d` CTest：N/My/Vz 三组影响线由同一加载布置生成，
+  My/Vz 极值与旧包络一致，混合线性泛函的标量值等于完整向量投影。
+- 范围仅限线性成桥单车道候选状态；多车道同时布载和非线性泛函最值不在本项声明内。
+
 ## 2026-12-16
 
 ### 输入完整性与显式求解后端策略

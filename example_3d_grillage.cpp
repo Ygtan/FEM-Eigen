@@ -11,6 +11,15 @@ using namespace fem;
 int main(int argc, char** argv) {
     std::string path = "bridge_3d_grillage.dat";
     if (argc > 1) path = argv[1];
+    bool liveStateInfluence = false;
+    if (argc > 2) {
+        if (std::string(argv[2]) == "--live-state-influence") {
+            liveStateInfluence = true;
+        } else {
+            std::cerr << "未知参数: " << argv[2] << "\n";
+            return 2;
+        }
+    }
     Model3D m = readModel3D(path);
     auto stages = solveModel3DStages(m);
     auto dispEnv = compute3DDisplacementEnvelope(m, stages);
@@ -159,6 +168,42 @@ int main(int argc, char** argv) {
             out << "E" << e.elem << endName(e.end)
                 << " MyMin=" << nz(e.MyMin) << " MyMax=" << nz(e.MyMax)
                 << " VzMin=" << nz(e.VzMin) << " VzMax=" << nz(e.VzMax) << "\n";
+
+        if (liveStateInfluence) {
+            const LiveBeamStateData3D states = compute3DLiveBeamStateInfluences(m);
+            const std::string stem = path.substr(0, path.rfind(".dat"));
+            std::ofstream sf(stem + "_live_state.txt");
+            if (!sf) throw std::runtime_error("无法写出活载完整状态影响线文件");
+            sf << std::setprecision(12);
+            sf << "live state influence\n";
+            sf << "schema=bridgestudio.live_state_influence\n";
+            sf << "schema_version=1\n";
+            sf << "basis=linear_elastic_final_stage_lane_model\n";
+            sf << "lane_count=" << states.lanes.size() << "\n";
+            auto writeVec = [&](const std::vector<double>& v) {
+                for (std::size_t i = 0; i < v.size(); ++i) {
+                    if (i) sf << ',';
+                    sf << (v[i] == 0.0 ? 0.0 : v[i]);
+                }
+            };
+            for (const auto& lane : states.lanes) {
+                sf << "L" << lane.index << " npos=" << lane.nodes.size()
+                   << " q=" << lane.q << " p=" << lane.p
+                   << " impact=" << lane.impact << " reduction=" << lane.reduction
+                   << " lane_count=" << lane.laneCount
+                   << " eccentricity=" << lane.eccentricity
+                   << " factor=" << lane.factor << " weights=";
+                writeVec(lane.weights);
+                sf << "\n";
+            }
+            for (const auto& row : states.influences) {
+                sf << "T " << row.lane << " E" << row.elem << endName(row.end)
+                   << " N="; writeVec(row.N);
+                sf << " My="; writeVec(row.My);
+                sf << " Vz="; writeVec(row.Vz); sf << "\n";
+            }
+            sf << "end\n";
+        }
     }
 
     // ---- 模态：把内核本来就在算的东西写出来 -------------------------------
