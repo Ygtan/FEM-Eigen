@@ -2,6 +2,22 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-17（2D 活载完整状态影响线）
+
+### 2D `--live-state-influence`（opt-in）
+
+- 新增 `live_state_influence_2d.hpp` 与 `compute2DLiveBeamStateInfluences()`：
+  对每条车道、每个 2D BEAM 两端，在同一组位置单位集中力下同时保存 N / My / Vz
+  影响线、梯形权重、q/P 与冲击系数；`example_influence.exe` 新增
+  `--live-state-influence`，额外写 `<stem>_live_state.txt`（同一
+  `bridgestudio.live_state_influence` v1 文本，basis=`linear_elastic_2d_lane_model`）。
+- 不带参数时既有包络文件和控制台默认路径不变；实现放在 `fem_2d.cpp`，
+  避免 CHOLMOD 头文件可见性造成的 `ReusableSolver` 类布局 ODR 差异。
+- 仅支持 LINEAR 静力与 METHOD=LINEAR 车道；几何非线性模型或非线性车道显式拒绝，
+  不冒充完整非线性并发状态。
+- 新增 `test_live_state_2d`：与既有逐分量 `computeInfluenceCurve` 同值、简支梁
+  `L/4`/`0.5` 解析锚点、文本模式与非线性负例。
+
 ## 2026-12-17（规范日照折线温度梯度 2D/3D 完整化）
 
 ### 2D/3D 共用折线积分 + 真实截面宽度剖面

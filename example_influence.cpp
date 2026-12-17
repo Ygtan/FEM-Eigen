@@ -1,4 +1,5 @@
 #include "fem_2d.hpp"
+#include "live_state_influence_2d.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -103,10 +104,13 @@ int main(int argc, char** argv) {
     try {
         std::string path = "mixed_truss_beam.dat";
         SolverType solver = SolverType::SimplicialLDLT;
+        bool liveStateInfluence = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--solver" && i + 1 < argc) {
                 solver = parseSolver(argv[++i]);
+            } else if (a == "--live-state-influence") {
+                liveStateInfluence = true;
             } else {
                 path = a;
             }
@@ -129,6 +133,15 @@ int main(int argc, char** argv) {
             const std::string fname = base + "_envelope_lane" + std::to_string(lane.id) + ".txt";
             writeEnvelopeFile(fname, model, lane, solver);
             std::cout << "已写入包络: " << fname << "\n";
+        }
+        if (liveStateInfluence) {
+            const LiveStateData2D states =
+                compute2DLiveBeamStateInfluences(model, solver);
+            const std::string fname = base + "_live_state.txt";
+            std::ofstream out(fname);
+            if (!out) throw std::runtime_error("无法写入活载完整状态影响线文件: " + fname);
+            out << format2DLiveStateInfluenceText(states);
+            std::cout << "已写入活载完整状态影响线: " << fname << "\n";
         }
         return 0;
     } catch (const std::exception& e) {

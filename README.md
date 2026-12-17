@@ -15,6 +15,11 @@
 > 影响线及梯形权重、车道系数；不带该参数时默认 summary 产物和数值路径不变。
 > 该显式产物用于 BridgeStudio 构造同一加载布置的并发线性应力状态，不等同于
 > 多车道联合布载。回归见 `test_live_state_3d.cpp`。
+> **2026-12-17 2D 活载完整状态影响线**：`example_influence.exe <dat>
+> --live-state-influence` 额外写出 `<stem>_live_state.txt`，逐车道、逐 2D BEAM
+> 两端输出同一组位置单位集中力下的 N/My/Vz 影响线与梯形权重/冲击系数；
+> 不带参数时默认包络文件与输出不变。仅支持 LINEAR 静力模型与 METHOD=LINEAR
+> 车道，非线性显式拒绝；回归见 `test_live_state_2d.cpp`。
 > **2026-12-17 2D 通用束线偏心**：`*PRESTRESS ... METHOD=TENDON PROFILE=e0,e1,...`
 > 可按 ELEM 梁链逐节点给偏心（m，向下为正），非空时覆盖 E1/E2/F；只支持
 > `METHOD=TENDON`，点数须为单元数+1。默认不写 PROFILE 时旧路径逐位不变。

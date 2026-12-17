@@ -1,4 +1,5 @@
 #include "fem_2d.hpp"
+#include "live_state_influence_2d.hpp"
 #include "code_loads.hpp"
 
 namespace fem {
@@ -4547,6 +4548,93 @@ EnvelopeValue nonlinearEnvelopeFromLane(const Model2D& m,
         if (vMin < ev.minVal) { ev.minVal = vMin; ev.smin = lin.s[p]; }
     }
     return ev;
+}
+
+LiveStateData2D compute2DLiveBeamStateInfluences(
+        const Model2D& m, SolverType type) {
+    if (m.analysisType != "LINEAR")
+        throw std::runtime_error(
+            "2D 完整状态活载影响线只支持 LINEAR 模型；NONLINEAR 强加非线性需逐位置重解，暂不冒充线性叠加");
+    for (const auto& lane : m.laneLoads) {
+        if (lane.nodes.empty())
+            throw std::runtime_error("LANE_LOAD 节点列表为空");
+        if (lane.method != "LINEAR")
+            throw std::runtime_error(
+                "2D 完整状态活载影响线只支持 METHOD=LINEAR 车道；"
+                "NONLINEAR 车道需按完整非线性状态重解");
+    }
+
+    LiveStateData2D out;
+    if (m.laneLoads.empty()) return out;
+
+    std::vector<const Model2D::Element*> beams;
+    for (const auto& e : m.elements)
+        if (e.type == "BEAM") beams.push_back(&e);
+    if (beams.empty()) return out;
+
+    const Assembled2D a = assembleModel2DLinear(m);
+    ReusableSolver solver(type);
+    solver.factorizeReuse(a.K);
+    const DenseVec baseU = solver.solve(a.F);
+    const std::vector<ElementForce> baseForces = elementForces2D(m, baseU);
+    std::map<int, ElementForce> baseById;
+    for (const auto& f : baseForces) baseById[f.id] = f;
+
+    const LaneImpact2D autoImp = resolveLaneImpact2D(m);
+    for (std::size_t li = 0; li < m.laneLoads.size(); ++li) {
+        const auto& lane = m.laneLoads[li];
+        const std::size_t npos = lane.nodes.size();
+        LiveStateLane2D meta;
+        meta.index = static_cast<int>(li);
+        meta.nodes = lane.nodes;
+        meta.weights = laneTributaryWeights(m, lane);
+        meta.q = lane.q;
+        meta.p = lane.P;
+        meta.impact = laneImpactFactor(lane, autoImp);
+        // 2D 车道只有冲击系数，没有 3D 的车道数/横向折减/偏载；factor=impact。
+        meta.factor = meta.impact;
+        out.lanes.push_back(meta);
+
+        // 每根 BEAM 每端 3 个分量，逐位置完整保存。
+        std::vector<std::vector<double>> eta(
+            beams.size() * 6, std::vector<double>(npos, 0.0));
+        const int loadDof = (lane.dir == "GX") ? 1 : 2;
+        for (std::size_t k = 0; k < npos; ++k) {
+            DenseVec Fk = a.F;
+            const int d = 3 * a.index.at(lane.nodes[k]) + (loadDof - 1);
+            if (!a.isConstrained[d]) Fk(d) += 1.0;
+            const DenseVec U = solver.solve(Fk);
+            const std::vector<ElementForce> forces = elementForces2D(m, U);
+            std::map<int, ElementForce> byId;
+            for (const auto& f : forces) byId[f.id] = f;
+            for (std::size_t t = 0; t < beams.size(); ++t) {
+                const int eid = beams[t]->id;
+                const ElementForce& f = byId.at(eid);
+                const ElementForce& fb = baseById.at(eid);
+                const std::size_t base = t * 6;
+                eta[base + 0][k] = f.N1 - fb.N1;
+                eta[base + 1][k] = f.M1 - fb.M1;
+                eta[base + 2][k] = f.V1 - fb.V1;
+                eta[base + 3][k] = f.N2 - fb.N2;
+                eta[base + 4][k] = f.M2 - fb.M2;
+                eta[base + 5][k] = f.V2 - fb.V2;
+            }
+        }
+        for (std::size_t t = 0; t < beams.size(); ++t) {
+            for (int end = 1; end <= 2; ++end) {
+                LiveStateInfluence2D row;
+                row.lane = static_cast<int>(li);
+                row.elem = beams[t]->id;
+                row.end = end;
+                const std::size_t base = t * 6 + (end - 1) * 3;
+                row.N = eta[base + 0];
+                row.My = eta[base + 1];
+                row.Vz = eta[base + 2];
+                out.influences.push_back(std::move(row));
+            }
+        }
+    }
+    return out;
 }
 
 std::vector<EnvelopeSpec> defaultEnvelopeSpecs(const Model2D& m) {
