@@ -7,7 +7,9 @@
 #include "test_common.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,125 @@ void checkMat(const std::string& name, const DenseMat& got, const DenseMat& exp,
         ++g_fail;
         std::printf("  [FAIL] %-44s maxRel=%.2e (tol=%.0e)\n", name.c_str(), rel, tol);
     }
+}
+
+void test3DTemperatureProfile() {
+    std::printf("\n[3D-12] 规范折线温度梯度（*TEMP_PROFILE + *TEMP_SECTION + 阶段）\n");
+    const double h = 2.0, bw = 8.0, tw = 0.4, tf = 0.25;
+    const double E_c = 3.45e10, alpha = 1.0e-5;
+    const double A = bw * h - (bw - 2.0 * tw) * (h - 2.0 * tf);
+    const double I = bw * h * h * h / 12.0
+                   - (bw - 2.0 * tw) * std::pow(h - 2.0 * tf, 3) / 12.0;
+    const double G = E_c / 2.6, J = 20.0;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto base = "fem_temp_profile_3d_" + std::to_string(stamp);
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto p_static = dir / (base + "_static.dat");
+    const auto p_stage = dir / (base + "_stage.dat");
+    const auto p_simple = dir / (base + "_simple.dat");
+    const std::string common =
+        "*NODE\n1 0 0 0\n2 10 0 0\n*ET\n1 BEAM\n*MP\n1 E=" + std::to_string(E_c)
+        + " DENS=0\n*R\n1 A=" + std::to_string(A) + " IY=" + std::to_string(I)
+        + " IZ=" + std::to_string(I) + " J=" + std::to_string(J)
+        + " G=" + std::to_string(G) + " ALPHA=" + std::to_string(alpha)
+        + " H=" + std::to_string(h)
+        + "\n*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n"
+          "*TEMP_SECTION\n1 0 8\n1 0.25 8\n1 0.25 0.8\n"
+          "1 1.75 0.8\n1 1.75 8\n1 2.0 8\n"
+          "*BOUNDARY\n1 1-6 0\n2 1-6 0\n";
+    {
+        std::ofstream out(p_static);
+        out << common << "*TEMP_PROFILE\nALL T1=14 T2=5.5 A=0.10 B=0.30 H=2.0\n*END\n";
+    }
+    {
+        std::ofstream out(p_stage);
+        out << common << "*STAGE\n1 ACTIVE=1\n"
+            "*STAGE_TEMP_PROFILE\n1 ALL T1=14 T2=5.5 A=0.10 B=0.30 H=2.0\n*END\n";
+    }
+
+    const int nref = 200000;
+    double nInt = 0.0, mInt = 0.0;
+    const double dzr = 0.30 / nref;
+    for (int i = 0; i < nref; ++i) {
+        const double z = (i + 0.5) * dzr;
+        const double T = z <= 0.10 ? 14.0 + (5.5 - 14.0) * z / 0.10
+                                   : 5.5 * (0.30 - z) / 0.20;
+        const double w = (z <= tf || z >= h - tf) ? bw : 2.0 * tw;
+        nInt += w * T * dzr;
+        mInt += w * T * (h / 2.0 - z) * dzr;
+    }
+    const double N_th = E_c * alpha * nInt;
+    const double M_th = E_c * alpha * mInt;
+
+    Model3D m = readModel3D(p_static.string());
+    check("3D *TEMP_SECTION 解析为 6 个宽度控制点",
+          m.tempSectionWidths.count(1) && m.tempSectionWidths[1].size() == 6,
+          1.0, 0.0);
+    const auto U = solveModel3D(m);
+    const DofMap3D dm = buildDofMap3D(m);
+    const auto fl = beam3DLocalEndForces(m, dm, m.elements[0], U);
+    const auto f = beamEndForcesAt(fl, 12, 1);
+    check("3D 箱形热轴力 = Eα∫b(z)T(z)dz", -f.N, N_th, 2e-5);
+    check("3D 箱形热弯矩 = Eα∫b(z)T(z)y(z)dz", -f.My, M_th, 2e-5);
+
+    Model3D mrev = m;
+    mrev.tempProfiles[0].T1 = -7.0;
+    mrev.tempProfiles[0].T2 = -2.75;
+    const auto Ur = solveModel3D(mrev);
+    const auto fr = beamEndForcesAt(beam3DLocalEndForces(mrev, dm, mrev.elements[0], Ur), 12, 1);
+    check("3D 反温差热轴力 = -0.5 正温差", -fr.N, -0.5 * N_th, 2e-5);
+    check("3D 反温差热弯矩 = -0.5 正温差", -fr.My, -0.5 * M_th, 2e-5);
+
+    Model3D ms = readModel3D(p_stage.string());
+    const auto stages = solveModel3DStages(ms);
+    const auto fin = compute3DFinalStageBeamForces(ms, stages);
+    double n_st = 0.0, my_st = 0.0;
+    for (const auto& row : fin)
+        if (row.elem == 1 && row.end == 1) { n_st = row.N; my_st = row.My; }
+    check("3D *STAGE_TEMP_PROFILE 与顶层 N 一致", n_st, -N_th, 2e-5);
+    check("3D *STAGE_TEMP_PROFILE 与顶层 My 一致", my_st, -M_th, 2e-5);
+
+    // 简支两单元：自由热膨胀+曲率，端部内力应为 0，跨中挠度 = κL²/8。
+    {
+        std::ofstream out(p_simple);
+        out << "*NODE\n1 0 0 0\n2 5 0 0\n3 10 0 0\n*ET\n1 BEAM\n*MP\n1 E="
+            << E_c << " DENS=0\n*R\n1 A=" << A << " IY=" << I << " IZ=" << I
+            << " J=" << J << " G=" << G << " ALPHA=" << alpha << " H=" << h
+            << "\n*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+               "*TEMP_SECTION\n1 0 8\n1 0.25 8\n1 0.25 0.8\n"
+               "1 1.75 0.8\n1 1.75 8\n1 2.0 8\n*BOUNDARY\n"
+               "1 1-4 0\n1 6 0\n2 2 0\n2 4 0\n2 6 0\n3 2-4 0\n3 6 0\n"
+               "*TEMP_PROFILE\nALL T1=14 T2=5.5 A=0.10 B=0.30 H=2.0\n*END\n";
+    }
+    Model3D msp = readModel3D(p_simple.string());
+    const auto Usp = solveModel3D(msp);
+    const DofMap3D dsp = buildDofMap3D(msp);
+    for (const auto& e : msp.elements) {
+        const auto fsp = beamEndForcesAt(
+            beam3DLocalEndForces(msp, dsp, e, Usp), 12, 1);
+        check("3D 简支热梯度内部 N≈0（单元 " + std::to_string(e.id) + "）",
+              std::abs(fsp.N) / std::max(1.0, N_th), 0.0, 1e-8);
+        check("3D 简支热梯度内部 My≈0（单元 " + std::to_string(e.id) + "）",
+              std::abs(fsp.My) / std::max(1.0, M_th), 0.0, 1e-8);
+    }
+    const double w_mid = Usp[dsp.safeDof(2, 2)];
+    const double kappa = M_th / (E_c * I);
+    check("3D 简支跨中挠度 = |κ|L²/8", std::abs(w_mid),
+          std::abs(kappa) * 100.0 / 8.0, 1e-5);
+
+    // 顶层 *TEMP_PROFILE 不得在阶段模型中被静默忽略：readModel3D 必须拒绝。
+    bool rejected = false;
+    const auto p_bad = dir / (base + "_bad.dat");
+    {
+        std::ofstream out(p_bad);
+        out << common << "*STAGE\n1 ACTIVE=1\n"
+            "*TEMP_PROFILE\nALL T1=14 T2=5.5 A=0.10 B=0.30 H=2.0\n*END\n";
+    }
+    try { (void)readModel3D(p_bad.string()); }
+    catch (const std::exception&) { rejected = true; }
+    check("3D 阶段模型顶层 TEMP_PROFILE 显式拒绝", rejected ? 1.0 : 0.0, 1.0);
+    std::error_code ec;
+    for (const auto& p : {p_static, p_stage, p_simple, p_bad}) std::filesystem::remove(p, ec);
 }
 
 DenseMat submatrix(const DenseMat& M, const int* idx, int n) {
@@ -1500,6 +1621,7 @@ int main() {
         test3DStagePrestress();
         test3DStageCurvedPrestress();
         test3DPrestressLossSection();
+        test3DTemperatureProfile();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
         ++g_fail;

@@ -608,7 +608,7 @@ ALL ECS=3.0e-4
 
 ```text
 *TEMP_PROFILE
-1-10 T1=14.0 T2=5.5 A=0.10 B=0.80 H=0.80
+1-10 T1=14.0 T2=5.5 A=0.10 B=0.30 H=2.00
 ```
 
 字段：
@@ -619,14 +619,74 @@ ALL ECS=3.0e-4
 - `B`：温度降为 0 的深度，缺省取梁高
 - `H`：梁高，缺省取实常数 `H`
 
-程序对矩形截面近似计算：
+内核按三段折线定义温度场（深度 `z` 自截面顶面向下，单位 m）：
 
 ```text
-N_T = ∫ E·α·T(z)·b dz
-M_T = ∫ E·α·T(z)·(H/2 − z)·b dz
+z=0   : T = T1
+z=A   : T = T2
+z=B   : T = 0
+z>B   : T = 0
 ```
 
-然后转成梁单元轴向力和端弯矩等效节点荷载。当前假定矩形截面，宽度按 `b=A/H` 计算；复杂箱梁以后可扩展纤维截面。
+注意程序字段与 JTG D60-2015 §4.3.12 符号的对应：**程序 `A` 是 `T2` 所在深度**
+（规范通常 0.10 m），**程序 `B` 是温度归零深度**（规范里的 `A_std`：混凝土
+`H≥0.40 m` 取 0.30 m、`H<0.40 m` 取 `H-0.10 m`；带混凝土桥面板的钢结构取
+0.30 m）。`B` 缺省或 ≤0 时取 `H`。反温差直接把 `T1/T2` 同乘 -0.5。
+
+2D/3D 共用 `temperature_profile.hpp` 的同一份积分：
+
+```text
+N_T = ∫ E_eff·α·T(z)·b(z) dz
+M_T = ∫ E_eff·α·T(z)·(H/2 − z)·b(z) dz
+```
+
+其中 `E_eff` 与刚度同源（含徐变折减时取折减后的有效模量），`α` 取实常数
+`ALPHA`，`H` 取温度行 `H=` 或实常数 `H=`。积分结果转成 BEAM 单元轴向力和
+端弯矩等效节点荷载；3D 共转非线性则等价为初始轴向应变与初始曲率。
+
+### 7.12.1 `*TEMP_SECTION` —— 截面宽度剖面（opt-in）
+
+缺省时按等效矩形宽度 `b = A_sec/H` 积分（`A_sec` 是 `*R A=` 的截面积），
+兼容历史矩形模型。箱形、工形、圆截面或 3D 梁格可显式给出真实宽度剖面：
+
+```text
+*TEMP_SECTION
+1 0.00 8.0
+1 0.25 8.0
+1 0.25 0.8
+1 1.75 0.8
+1 1.75 8.0
+1 2.00 8.0
+```
+
+每行 `<REAL号> <z> <width>`：
+
+- `REAL号` 是 `*REAL` 编号；积分时按单元的实常数号查找，2D/3D 通用。
+- `z` 自截面顶面向下（m），`width` 是该深度处的有效宽度（m）。
+- 必须从 `z=0` 开始、覆盖到 `z=H`，`z` 单调不减，宽度非负。
+- 相邻两点可取相同 `z` 表示宽度突变（上例顶板底面从全宽 8 m 跳到两腹板
+  总宽 0.8 m）；相邻不同段之间宽度线性变化。
+- 每段温度/宽度均为线性，3 点 Gauss 积分对分段折线精确；未提供该段时按等效
+  矩形回退，因此无温度梯度时该段不写、不影响既有 `.dat`。
+
+温度折线只作用于 `BEAM`（`BEAM7` 暂不支持折线温度）；显式引用不存在或非
+`BEAM` 单元会报错。`*TEMP_SECTION` 应描述竖向对称的截面宽度，`H/2` 为截面
+形心轴；不对称截面的轴弯耦合不在当前梁单元列式内。
+
+阶段模型必须使用 `*STAGE_TEMP_PROFILE`：
+
+```text
+*STAGE_TEMP_PROFILE
+2 1-10 T1=14.0 T2=5.5 A=0.10 B=0.30 H=2.0
+```
+
+`ALL` 会在施加阶段按当时已激活的 `BEAM` 固化；2D 阶段全量平衡与 3D 非线性
+阶段会把这个温度作用保留到后续阶段，但不会自动施加到后续新激活构件。每条
+阶段温度行表示该阶段的一次温度增量，因此在多个阶段重复同一条会逐阶段叠加；
+若只是永久温度作用跨阶段保留，只需写在开始作用的那个阶段。为兼容历史 2D
+模型，含 `*STAGE` 时顶层 `*TEMP_PROFILE` 会被阶段求解忽略（不参与求解），
+请统一使用 `*STAGE_TEMP_PROFILE`；3D 阶段模型则显式拒绝顶层温度段。2D 倒拆
+保持旧行为（不施加阶段温度）；3D 线性/非线性倒拆显式拒绝阶段温度梯度。
 
 ### 7.13 `*STAGE` / `*STAGE_LOAD` / `*STAGE_ELEMENT_LOAD` —— 施工阶段
 
@@ -996,11 +1056,14 @@ STAGE2 P1 SIGMA_CON=0 P=600000 LOSS=0.95 PE=570000
 - `*LANE_LOAD`：`NODES` 不能为空；`DIR` 只能为 `GX` 或 `GY`；`METHOD` 只能为 `LINEAR` 或 `NONLINEAR`。
 - `*CE`：每个方程至少一个自由度项；`dof` 只能为 `1~3`；`*CE_PARAMETER PENALTY > 0`。
 - `*CREEP`：`PHI ≥ 0`，`CHI > 0`；`*SHRINKAGE` 需要 `ECS`。
-- `*TEMP_PROFILE`：`A > 0`；`B` 若指定则不能小于 `A`；梁高需由 `H` 或实常数 `H` 提供。
+- `*TEMP_PROFILE` / `*STAGE_TEMP_PROFILE`：全部数值有限、`A > 0`、`H ≥ 0`；`B` 若指定则不能小于 `A`；
+  显式单元必须存在且为 `BEAM`；梁高需由 `H` 或实常数 `H` 提供；3D 阶段模型禁止顶层 `*TEMP_PROFILE`（2D 顶层段在阶段模型中忽略）。
+- `*TEMP_SECTION`：`REAL号 > 0`，`z/width` 有限且宽度非负；积分时检查从 `z=0` 到 `z=H`、
+  `z` 单调不减且至少一个正区间。
 - `*STAGE`：阶段号必须存在；`ACTIVE/DEACTIVE` 引用的单元必须已定义；`*STAGE_LOAD` 需要 `NODE/DOF/VALUE`；
   `*STAGE_PRESTRESS` 需要 `ELEM/P`；`*STAGE_BOUNDARY/UNBOUNDARY` 需要 `NODE/DOF`；
   `*STAGE_CREEP` 需要 `PHI`，`*STAGE_SHRINKAGE` 需要 `ECS`；
-  `*STAGE_TEMP_PROFILE` 需要 `A > 0`；
+  `*STAGE_TEMP_PROFILE` 与顶层采用同一套温度梯度校验；
   `*CREEP_CURVE` / `*SHRINKAGE_CURVE` 每行需要 `time value`；
   `*STAGE_UNLOAD` 需要 `NODE/DOF` 或 `ELEM`；
   `*STAGE_TARGET` 需要 `NODE/DOF/VALUE`，`*STAGE_CONTROL` 需要 `STAGE/PRESTRESS`。

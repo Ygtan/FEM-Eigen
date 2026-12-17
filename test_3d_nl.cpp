@@ -1203,6 +1203,89 @@ void testNonlinearStagePrestress() {
                 uz1 * 1e3, uz2 * 1e3, want * 1e3);
 }
 
+void testNonlinearTemperatureProfile() {
+    std::printf("\n[CR 温度梯度：共转列式初始应变/曲率 + 阶段保持]\n");
+    const double h = 2.0, bw = 8.0, tw = 0.4, tf = 0.25;
+    const double E_c = 3.45e10, alpha = 1.0e-5, L = 10.0;
+    const double A = bw * h - (bw - 2.0 * tw) * (h - 2.0 * tf);
+    const double I = bw * h * h * h / 12.0
+                   - (bw - 2.0 * tw) * std::pow(h - 2.0 * tf, 3) / 12.0;
+    const int nref = 20000;
+    double nInt = 0.0, mInt = 0.0;
+    const double dz = 0.30 / nref;
+    for (int i = 0; i < nref; ++i) {
+        const double z = (i + 0.5) * dz;
+        const double T = z <= 0.10 ? 14.0 + (5.5 - 14.0) * z / 0.10
+                                   : 5.5 * (0.30 - z) / 0.20;
+        const double w = (z <= tf || z >= h - tf) ? bw : 2.0 * tw;
+        nInt += w * T * dz;
+        mInt += w * T * (h / 2.0 - z) * dz;
+    }
+    const double N_th = E_c * alpha * nInt;
+    const double M_th = E_c * alpha * mInt;
+
+    Model3D m;
+    m.nodes[1] = Vec3(0, 0, 0);
+    m.nodes[2] = Vec3(L, 0, 0);
+    Element3D e;
+    e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2; e.realId = 1;
+    e.E = E_c; e.A = A; e.Iy = I; e.Iz = I; e.G = E_c / 2.6; e.J = 20.0;
+    e.alpha = alpha; e.h = h;
+    m.elements.push_back(e);
+    m.tempSectionWidths[1] = {{0, bw}, {tf, bw}, {tf, 2 * tw},
+                              {h - tf, 2 * tw}, {h - tf, bw}, {h, bw}};
+    Model3D::TempProfile3D tp;
+    tp.all = true; tp.T1 = 14.0; tp.T2 = 5.5;
+    tp.A = 0.10; tp.B = 0.30; tp.H = h;
+    m.tempProfiles = {tp};
+
+    // 两端固结：共转链必须给出与线性链同号的约束轴力/弯矩。
+    for (int d = 1; d <= 6; ++d) {
+        m.constraints.push_back({1, d, 0.0, 0.0});
+        m.constraints.push_back({2, d, 0.0, 0.0});
+    }
+    NonlinearOptions3D opt;
+    opt.loadSteps = 1;
+    const auto rf = solveModel3DNonlinear(m, opt);
+    check("共转温度梯度收敛", rf.converged ? 1.0 : 0.0, 1.0, 0.0);
+    const auto& qf = rf.localForces.front();
+    check("共转固结热轴力 q0=+N_th（内部轴力 -N_th 受压）", qf[0], N_th, 2e-5);
+    check("共转固结热弯矩 q4=+M_th", qf[4], M_th, 2e-5);
+
+    // 悬臂阶段：第一阶段施加温度，第二阶段不再写温度也应保持既有变形；
+    // 自由热变形不产生截面内力（端力≈0）。
+    Model3D mc = m;
+    mc.constraints.clear();
+    for (int d = 1; d <= 6; ++d) mc.constraints.push_back({1, d, 0.0, 0.0});
+    mc.tempProfiles.clear();
+    Model3D::Stage3D s1, s2;
+    s1.id = 1; s1.activate = {1}; s1.tempProfiles = {tp};
+    s2.id = 2;
+    mc.stages = {s1, s2};
+    opt.loadSteps = 2;
+    const auto rs = solveModel3DStagesNonlinear(mc, opt);
+    check("共转温度阶段两阶段均收敛",
+          rs.size() == 2 && rs[0].converged && rs[1].converged ? 1.0 : 0.0,
+          1.0, 0.0);
+    if (rs.size() == 2) {
+        const int ux = rs[0].dm.safeDof(2, 0);
+        const int uz = rs[0].dm.safeDof(2, 2);
+        const int ry = rs[0].dm.safeDof(2, 4);
+        check("共转温度阶段：自由热伸长/曲率产生非零位移",
+              std::abs(rs[0].u[ux]) + std::abs(rs[0].u[uz]) + std::abs(rs[0].u[ry]) > 1e-6
+              ? 1.0 : 0.0, 1.0, 0.0);
+        check("共转温度阶段：下一阶段保留温度变形",
+              rs[1].u[ux], rs[0].u[ux], 1e-9);
+        check("共转温度阶段：下一阶段保留曲率变形",
+              rs[1].u[ry], rs[0].u[ry], 1e-9);
+        const auto& be = rs[0].beamEnds.at(1);
+        check("共转温度阶段：自由热变形端轴力≈0",
+              std::abs(be.first.N) / std::max(1.0, N_th), 0.0, 1e-6);
+        check("共转温度阶段：自由热变形端弯矩≈0",
+              std::abs(be.first.My) / std::max(1.0, M_th), 0.0, 1e-6);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1230,6 +1313,7 @@ int main() {
         testCableLiveInfluence();
         testNonlinearStageCable();
         testNonlinearStagePrestress();
+        testNonlinearTemperatureProfile();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
         ++g_fail;

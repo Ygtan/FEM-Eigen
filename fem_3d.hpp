@@ -5,6 +5,7 @@
 #include "code_loads.hpp"
 #include "prestress_loss.hpp"
 #include "section.hpp"
+#include "temperature_profile.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
@@ -269,6 +270,7 @@ struct Element3D {
     // 随 *R 的 ALPHA=/H= 继承，可由 *EN 的 ALPHA=/H= 单元级覆盖。
     double alpha = 0.0;
     double h = 0.0;
+    int realId = 0;            // *REAL 编号（温度梯度查找截面宽度剖面用）
     double istrn = 0.0;
     // 无应力长度（m）：CABLE/索长迭代用；<=0 表示取几何长度。
     // 索的"无应力索长"是成桥态找形的核心量——给定索力与几何即可反算 L0，
@@ -384,6 +386,22 @@ struct Model3D {
     double uniformTemp = 0.0;              // *TEMPERATURE <dT>：全场均匀温升
     std::vector<ElemTemp3D> elemTemps;    // *ELEMENT_TEMPERATURE <es> <kind> <dT>
 
+    // 规范竖向温度梯度（*TEMP_PROFILE / *STAGE_TEMP_PROFILE，opt-in）。
+    // 字段与 2D Model2D::TempProfileSpec 完全同口径：T1/T2 为 ℃，A/B/H 为 m，
+    // z 自截面顶面向下；B<=0 时取 H。
+    struct TempProfile3D {
+        bool all = false;
+        std::vector<int> elems;
+        double T1 = 0.0;
+        double T2 = 0.0;
+        double A = 0.10;
+        double B = 0.0;
+        double H = 0.0;
+    };
+    std::vector<TempProfile3D> tempProfiles;
+    // 可选截面宽度剖面（*TEMP_SECTION，按 *REAL 编号索引）；未给时退回 A_sec/H 等效矩形。
+    std::map<int, std::vector<TempSectionPoint>> tempSectionWidths;
+
     struct SelfWeight3D {
         bool all = false;
         int elem = 0;
@@ -465,6 +483,8 @@ struct Model3D {
         // 非线性 stage 解全量，内核内部把历阶段 δ 累加为累计 Δ_i 后覆盖 constant。
         // 空 = 不覆盖：stage 沿用 *CE 原 constant，既有算例逐位不变。
         std::vector<std::pair<int, double>> ceConstants;
+        // 本阶段施加的规范竖向温度梯度（*STAGE_TEMP_PROFILE，opt-in）。
+        std::vector<TempProfile3D> tempProfiles;
     };
     std::vector<Stage3D> stages;
     // *PRESTRESS_LOSS 表：编号 → JTG 3362-2018 §6.2 分项损失参数。
@@ -1083,6 +1103,71 @@ inline Eigen::VectorXd temperatureEquivalent3D(const Model3D& m,
     return T.transpose() * fl;
 }
 
+// 3D 规范折线温度梯度（*TEMP_PROFILE）：与 2D 共用同一份积分层。
+// 温度沿梁局部 z（竖向，向上为正）分布，顶面 z=+H/2 对应 T1；输出局部
+// 等效节点力：轴力 N 落在 (u1,u2) 的 (-N,+N)，弯矩 M 落在 (θy1,θy2) 的
+// (-M,+M) —— 与既有 linear GRADIENT 的符号约定一致。
+inline Eigen::VectorXd temperatureProfileEquivalent3D(
+        const Model3D& m, const Element3D& e,
+        const Model3D::TempProfile3D& tp) {
+    if (e.alpha == 0.0) return Eigen::VectorXd::Zero(0);
+    if (e.type != "BEAM") return Eigen::VectorXd::Zero(0);
+    const double H = (tp.H > 0.0) ? tp.H : e.h;
+    if (!(H > 0.0))
+        throw std::runtime_error("3D *TEMP_PROFILE 需要梁高 H（*R H= 或 *EN H=）；单元 "
+                                 + std::to_string(e.id));
+    const std::vector<TempSectionPoint>* widths = nullptr;
+    const auto itw = m.tempSectionWidths.find(e.realId);
+    if (itw != m.tempSectionWidths.end()) widths = &itw->second;
+    const double Eeff = effectiveModulus3D(m, e);
+    const TempProfileResult tr = integrateTempProfile(
+        Eeff, e.alpha, e.A, H, tp.T1, tp.T2, tp.A, tp.B, widths);
+    if (tr.N == 0.0 && tr.M == 0.0) return Eigen::VectorXd::Zero(0);
+    Eigen::VectorXd fl = Eigen::VectorXd::Zero(12);
+    fl(0)  = -tr.N;
+    fl(6)  = +tr.N;
+    fl(4)  = -tr.M;
+    fl(10) = +tr.M;
+    const auto T = beam3DTransformation(m.nodes.at(e.n1), m.nodes.at(e.n2));
+    return T.transpose() * fl;
+}
+
+// 供共转列式非线性内核使用：温度折线等价为初始轴向应变 + 初始曲率 κ0y。
+// 返回 {轴向初应变, κ0y}；仅 BEAM 参与，非 BEAM 或未选中返回 0。
+struct ThermalProfileStrain3D {
+    double strain = 0.0;
+    double k0y = 0.0;
+};
+
+inline ThermalProfileStrain3D thermalProfileStrain3D(
+        const Model3D& m, const Element3D& e) {
+    ThermalProfileStrain3D out;
+    if (e.type != "BEAM" || e.alpha == 0.0 || m.tempProfiles.empty()) return out;
+    double N = 0.0, M = 0.0;
+    bool any = false;
+    const double Eeff = effectiveModulus3D(m, e);
+    for (const auto& tp : m.tempProfiles) {
+        if (!tp.all && std::find(tp.elems.begin(), tp.elems.end(), e.id) == tp.elems.end())
+            continue;
+        const double H = (tp.H > 0.0) ? tp.H : e.h;
+        if (!(H > 0.0))
+            throw std::runtime_error("3D *TEMP_PROFILE 需要梁高 H；单元 " + std::to_string(e.id));
+        const std::vector<TempSectionPoint>* widths = nullptr;
+        const auto itw = m.tempSectionWidths.find(e.realId);
+        if (itw != m.tempSectionWidths.end()) widths = &itw->second;
+        const TempProfileResult tr = integrateTempProfile(
+            Eeff, e.alpha, e.A, H, tp.T1, tp.T2, tp.A, tp.B, widths);
+        N += tr.N; M += tr.M; any = true;
+    }
+    if (!any) return out;
+    if (!(e.A > 0.0) || !(e.Iy > 0.0))
+        throw std::runtime_error("3D *TEMP_PROFILE 的非线性换算需要正的 A 与 Iy；单元 "
+                                 + std::to_string(e.id));
+    out.strain = N / (Eeff * e.A);
+    out.k0y = M / (Eeff * e.Iy);
+    return out;
+}
+
 // 汇总某单元的全部等效节点荷载：*ELEMENT_LOAD + 自动自重 + *SELF_WEIGHT。
 // 无荷载时返回严格零向量，保证既有算例的端内力结果逐位不变。
 inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D& e) {
@@ -1120,7 +1205,7 @@ inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D
     }
     // 第五十一次 opt-in：3D 温度荷载。m.uniformTemp=0 且 elemTemps 空时整段早退，
     // 既有算例逐字节不变；alpha=0 的单元也不会产生力。
-    if (m.uniformTemp != 0.0 || !m.elemTemps.empty()) {
+    if (m.uniformTemp != 0.0 || !m.elemTemps.empty() || !m.tempProfiles.empty()) {
         if (m.uniformTemp != 0.0) {
             const Eigen::VectorXd ft = temperatureEquivalent3D(m, e, m.uniformTemp, false);
             if (ft.size() != 0) { fe += ft; hasLoad = true; }
@@ -1133,6 +1218,13 @@ inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D
                                          + "（仅 UNIFORM/GRADIENT）");
             const Eigen::VectorXd ft =
                 temperatureEquivalent3D(m, e, et.dT, kind == "GRADIENT");
+            if (ft.size() != 0) { fe += ft; hasLoad = true; }
+        }
+        for (const auto& tp : m.tempProfiles) {
+            if (e.type != "BEAM") continue;
+            if (!tp.all && std::find(tp.elems.begin(), tp.elems.end(), e.id) == tp.elems.end())
+                continue;
+            const Eigen::VectorXd ft = temperatureProfileEquivalent3D(m, e, tp);
             if (ft.size() != 0) { fe += ft; hasLoad = true; }
         }
     }
@@ -1797,6 +1889,8 @@ struct StageResult3D {
     // 位移里已经含徐变变形，再按 K·Δu 取内力会把同一批应力算第二遍。
     // 报告用的截面内力要扣掉这一项：静定、均匀 Δφ 时应力增量应为 0。
     std::map<int, std::array<double, 12>> creepRelax;
+    // 本阶段施加的温度梯度（用于内端力扣除温度固端力，避免静定梁出假内力）。
+    std::vector<Model3D::TempProfile3D> tempProfiles;
 };
 
 // 给未参与任何激活单元的节点补齐约束（否则这些节点自由度零刚度）。
@@ -1840,6 +1934,9 @@ inline Eigen::VectorXd beam3DLocalEndForces(const Model3D& m, const DofMap3D& dm
 inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                                                      int tensionRounds = 6,
                                                      double tensionTol = 1e-4) {
+    if (!m.tempProfiles.empty())
+        throw std::runtime_error(
+            "三维阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
     std::vector<char> active(m.elements.size(), 0);
     std::vector<StageResult3D> out;
 
@@ -1893,6 +1990,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         mc.shrinkageTs = m.shrinkageTs;
         mc.k0CreepCouple = m.k0CreepCouple; mc.k0CreepT = m.k0CreepT;
         mc.stageTime = st.time; mc.creepPrevTime = prevStageTime;
+        mc.tempSectionWidths = m.tempSectionWidths;
         // ---- 分级顶推 opt-in ----
         // 线性 stage 解的是本阶段增量（mc.loads = st.loads），故 CE constant
         // 直接写本阶段新增量 δ_i。m.ces 为空时覆盖循环不执行，逐位不变。
@@ -1914,6 +2012,29 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 shrinkageDone.insert(e.id);
             }
             mc.elements.push_back(e);
+        }
+        // 温度梯度与非线性阶段同口径：ALL/显式选择器只固化到本阶段已激活的
+        // BEAM；成桥态累加时 ms.tempProfiles 使用这份解析结果，不能把温度
+        // 固端力误算到尚未激活或已钝化的梁上。
+        {
+            std::vector<int> activeBeams;
+            for (const auto& e : mc.elements)
+                if (e.type == "BEAM") activeBeams.push_back(e.id);
+            for (const auto& tp : st.tempProfiles) {
+                Model3D::TempProfile3D keep = tp;
+                if (tp.all) {
+                    keep.all = false;
+                    keep.elems = activeBeams;
+                } else {
+                    keep.elems.clear();
+                    for (int id : tp.elems)
+                        if (std::find(activeBeams.begin(), activeBeams.end(), id)
+                            != activeBeams.end())
+                            keep.elems.push_back(id);
+                }
+                if (!keep.elems.empty())
+                    mc.tempProfiles.push_back(std::move(keep));
+            }
         }
         constrainDisconnected3D(mc);
         const DofMap3D dm = buildDofMap3D(mc);
@@ -2255,6 +2376,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         sr.stage = st.id;
         sr.dm = dm;
         sr.U = U;
+        sr.tempProfiles = mc.tempProfiles;
         for (const auto& e : mc.elements) {
             if (e.type != "CABLE") continue;
             CableStageState3D cs;
@@ -2284,7 +2406,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         }
         for (const auto& e : mc.elements) {
             if (e.type != "BEAM") continue;
-            const Eigen::VectorXd fel = beam3DLocalEndForces(m, dm, e, U);
+            const Eigen::VectorXd fel = beam3DLocalEndForces(mc, dm, e, U);
             std::array<double, 12> prev{};
             const auto itc = creepForce.find(e.id);
             if (itc != creepForce.end()) prev = itc->second;
@@ -2424,6 +2546,11 @@ inline Model3D stageModelAt3D(const Model3D& m, const StageCumulative3D& c, int 
 }
 
 inline std::vector<StageResult3D> solveModel3DStagesBackward(const Model3D& m) {
+    if (!m.tempProfiles.empty())
+        throw std::runtime_error("三维倒拆不支持顶层 *TEMP_PROFILE");
+    for (const auto& st : m.stages)
+        if (!st.tempProfiles.empty())
+            throw std::runtime_error("三维倒拆暂不支持 *STAGE_TEMP_PROFILE（温度作用需按正装阶段输入）");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -2478,16 +2605,24 @@ inline std::vector<Envelope3D> compute3DStageEnvelope(const Model3D& m,
     std::map<int, Envelope3D> env;
     for (const auto& sr : stages) {
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
+        Model3D ms = m;
+        ms.tempProfiles = sr.tempProfiles;
         for (const auto& e : m.elements) {
             const int d1 = dm.safeDof(e.n1, 0), d2 = dm.safeDof(e.n2, 0);
             if (d1 < 0 || d2 < 0) continue;
-            const Vec3 d = m.nodes.at(e.n2) - m.nodes.at(e.n1);
-            const double L = std::max(d.norm(), 1e-12);
-            const Vec3 c = d / L;
             double dL = 0.0;
-            for (int k = 0; k < 3; ++k)
-                dL += (sr.U[d2 + k] - sr.U[d1 + k]) * c(k);
-            const double N = e.E * e.A / L * dL;
+            double N = 0.0;
+            if (e.type == "BEAM" && dm.safeDof(e.n1, 5) >= 0 && dm.safeDof(e.n2, 5) >= 0) {
+                const Eigen::VectorXd fl = beam3DLocalEndForces(ms, dm, e, sr.U);
+                N = -fl(0);
+            } else {
+                const Vec3 d = m.nodes.at(e.n2) - m.nodes.at(e.n1);
+                const double L = std::max(d.norm(), 1e-12);
+                const Vec3 c = d / L;
+                for (int k = 0; k < 3; ++k)
+                    dL += (sr.U[d2 + k] - sr.U[d1 + k]) * c(k);
+                N = e.E * e.A / L * dL;
+            }
             auto& r = env[e.id]; r.id = e.id;
             r.Nmin = std::min(r.Nmin, N); r.Nmax = std::max(r.Nmax, N);
         }
@@ -2597,6 +2732,8 @@ inline std::vector<BeamEnvelope3D> compute3DBeamEnvelope(
     std::map<int, BeamEnvelope3D> env;
     for (const auto& sr : stages) {
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
+        Model3D ms = m;
+        ms.tempProfiles = sr.tempProfiles;
         for (const auto& e : m.elements) {
             if (e.type != "BEAM" && e.type != "BEAM7") continue;
             // 本阶段该梁是否激活：两端节点都得有转动自由度（6 自由度）才算。
@@ -2609,7 +2746,7 @@ inline std::vector<BeamEnvelope3D> compute3DBeamEnvelope(
                 accumBeamEnv(r,  fl(7), -fl(8), -fl(9),  fl(10), fl(11), fl(12), fl(13)); // j 端
             } else {
                 const Eigen::VectorXd fl = withoutCreepRelax(
-                    beam3DLocalEndForces(m, dm, e, sr.U), sr.creepRelax, e.id);
+                    beam3DLocalEndForces(ms, dm, e, sr.U), sr.creepRelax, e.id);
                 // 截面内力（成员端力，两端同一约定）：
                 //   N(受拉正) = -fl(0) / +fl(6)
                 //   Vy,Vz     = +fl(1) / -fl(7), +fl(2) / -fl(8)
@@ -3137,6 +3274,8 @@ inline std::vector<BeamEndForces3D> compute3DFinalStageBeamForces(
     std::map<std::pair<int, int>, BeamEndForces3D> acc;   // (单元, 端) → 累加值
     for (const auto& sr : stages) {
         const DofMap3D& dm = sr.dm;                       // 每阶段必用自己的映射
+        Model3D ms = m;
+        ms.tempProfiles = sr.tempProfiles;
         for (const auto& e : m.elements) {
             if (e.type != "BEAM" && e.type != "BEAM7") continue;
             // 该阶段此单元尚未接入（节点自由度不存在）→ 本阶段无贡献
@@ -3145,7 +3284,7 @@ inline std::vector<BeamEndForces3D> compute3DFinalStageBeamForces(
             const int dpe = is7 ? 14 : 12;
             const Eigen::VectorXd fl = withoutCreepRelax(
                 is7 ? beam7LocalEndForces(m, dm, e, sr.U)
-                    : beam3DLocalEndForces(m, dm, e, sr.U),
+                    : beam3DLocalEndForces(ms, dm, e, sr.U),
                 sr.creepRelax, e.id);
             for (int end = 1; end <= 2; ++end) {
                 const BeamEndForces f = beamEndForcesAt(fl, dpe, end);
@@ -3720,6 +3859,7 @@ inline Model3D readModel3D(const std::string& path) {
         // 3D 温度 opt-in：从 *R 的 ALPHA=/H= 继承（*EN 可再覆盖）。
         e.alpha = realAlpha[activeReal];
         e.h = realSectionH[activeReal];
+        e.realId = activeReal;
         // 第二十一次力学③：opt-in 材料非线性（默认字段缺席 → ELASTIC/0/0）
         {
             const auto itk = realMatKind.find(activeReal);
@@ -4308,6 +4448,62 @@ inline Model3D readModel3D(const std::string& path) {
                 }
                 m.stages.push_back(st);
             }
+        } else if (section == "*TEMP_SECTION") {
+            int rid = 0; double z = 0.0, w = 0.0;
+            if (!(ss >> rid >> z >> w))
+                throw std::runtime_error("3D *TEMP_SECTION 行格式应为 <REAL号> <z> <width>: " + line);
+            if (!std::isfinite(z) || !std::isfinite(w) || w < 0.0)
+                throw std::runtime_error("3D *TEMP_SECTION 含非有限或负宽度: " + line);
+            m.tempSectionWidths[rid].push_back({z, w});
+        } else if (section == "*TEMP_PROFILE") {
+            std::string who;
+            if (!(ss >> who))
+                throw std::runtime_error("3D *TEMP_PROFILE 行格式错误: " + line);
+            Model3D::TempProfile3D tp;
+            if (upperAscii3(who) == "ALL") tp.all = true;
+            else tp.elems = parseElemRange3(who);
+            std::string kv;
+            while (ss >> kv) {
+                const std::size_t eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = upperAscii3(kv.substr(0, eq));
+                const double v = std::stod(kv.substr(eq + 1));
+                if (!std::isfinite(v)) throw std::runtime_error("3D *TEMP_PROFILE 含非有限数");
+                if (k == "T1") tp.T1 = v;
+                else if (k == "T2") tp.T2 = v;
+                else if (k == "A") tp.A = v;
+                else if (k == "B") tp.B = v;
+                else if (k == "H") tp.H = v;
+            }
+            if (tp.A <= 0.0 || (tp.B > 0.0 && tp.B < tp.A) || tp.H < 0.0)
+                throw std::runtime_error("3D *TEMP_PROFILE 参数非法（需 A>0、B>=A、H>=0）");
+            m.tempProfiles.push_back(tp);
+        } else if (section == "*STAGE_TEMP_PROFILE") {
+            int stageId = 0; std::string who;
+            if (!(ss >> stageId >> who))
+                throw std::runtime_error("3D *STAGE_TEMP_PROFILE 行格式错误: " + line);
+            if (stageId < 1 || stageId > static_cast<int>(m.stages.size()))
+                throw std::runtime_error("3D *STAGE_TEMP_PROFILE 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            Model3D::TempProfile3D tp;
+            if (upperAscii3(who) == "ALL") tp.all = true;
+            else tp.elems = parseElemRange3(who);
+            std::string kv;
+            while (ss >> kv) {
+                const std::size_t eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = upperAscii3(kv.substr(0, eq));
+                const double v = std::stod(kv.substr(eq + 1));
+                if (!std::isfinite(v)) throw std::runtime_error("3D *STAGE_TEMP_PROFILE 含非有限数");
+                if (k == "T1") tp.T1 = v;
+                else if (k == "T2") tp.T2 = v;
+                else if (k == "A") tp.A = v;
+                else if (k == "B") tp.B = v;
+                else if (k == "H") tp.H = v;
+            }
+            if (tp.A <= 0.0 || (tp.B > 0.0 && tp.B < tp.A) || tp.H < 0.0)
+                throw std::runtime_error("3D *STAGE_TEMP_PROFILE 参数非法（需 A>0、B>=A、H>=0）");
+            m.stages[stageId - 1].tempProfiles.push_back(tp);
         } else if (section == "*STAGE_LOAD") {
             int stageId; std::string kv; ss >> stageId;
             int node=0,dof=0; double val=0;
@@ -4382,10 +4578,27 @@ inline Model3D readModel3D(const std::string& path) {
     // 这是 3D 内核历史上最坑的一类问题。需要阶段荷载时请用 *STAGE_LOAD。
     if (!m.stages.empty() &&
         (!m.elemLoads.empty() || !m.selfWeights.empty() || m.g.squaredNorm() > 0.0 ||
-         m.uniformTemp != 0.0 || !m.elemTemps.empty()))
+         m.uniformTemp != 0.0 || !m.elemTemps.empty() || !m.tempProfiles.empty()))
         throw std::runtime_error(
             "3D 阶段求解暂不支持 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
-            "*ELEMENT_TEMPERATURE；请在 *STAGE_LOAD 中按增量显式表达，或改用无阶段的线性模型");
+            "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
+    // 温度梯度选择器引用完整性（阶段内/顶层都检查）并拒绝非 BEAM 的显式选择。
+    auto validateProfiles = [&](const std::vector<Model3D::TempProfile3D>& list) {
+        for (const auto& tp : list) {
+            if (tp.all) continue;
+            for (int id : tp.elems) {
+                const auto it = std::find_if(m.elements.begin(), m.elements.end(),
+                    [id](const Element3D& e) { return e.id == id; });
+                if (it == m.elements.end())
+                    throw std::runtime_error("3D *TEMP_PROFILE 引用了不存在的单元 " + std::to_string(id));
+                if (it->type != "BEAM")
+                    throw std::runtime_error("3D *TEMP_PROFILE 只支持 BEAM 单元；单元 "
+                                             + std::to_string(id) + " 是 " + it->type);
+            }
+        }
+    };
+    validateProfiles(m.tempProfiles);
+    for (const auto& st : m.stages) validateProfiles(st.tempProfiles);
     resolvePrestressLosses3D(m);
     applyJtgD60LaneLoads(m);
     if (m.k0CreepCouple) {

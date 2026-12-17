@@ -4,6 +4,7 @@
 #include "section.hpp"
 #include "code_loads.hpp"
 #include "prestress_loss.hpp"
+#include "temperature_profile.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -94,6 +95,7 @@ struct Model2D {
         double hTheory = 0.0; // 理论厚度 mm。0 表示没有。模型 creepH>0 时以模型值为准。
         double nu = 0.0;    // 泊松比（>0 时梁按 Timoshenko 考虑剪切变形）
         double K = 5.0 / 6.0; // 剪切修正系数（矩形默认 5/6）
+        int realId = 0;       // *REAL 编号（温度梯度查找截面宽度剖面用）
         std::vector<int> conn; // 两个节点号
         // 端部释放：被释放的局部自由度索引（0=u_i,1=v_i,2=θ_i,3=u_j,4=v_j,5=θ_j）。
         // 仅对 BEAM 有意义；M 释放=铰（θ 释放），V=剪力释放，N=轴力释放。
@@ -279,6 +281,9 @@ struct Model2D {
         double H = 0.0;  // 梁高，0 表示取实常数 H
     };
     std::vector<TempProfileSpec> tempProfiles;
+    // opt-in 截面宽度剖面（*TEMP_SECTION，按 *REAL 编号索引）：z 自顶向下。
+    // 未给时温度梯度退回等效矩形 b=A_sec/H；给了则按真实 b(z) 精确积分。
+    std::map<int, std::vector<fem::TempSectionPoint>> tempSectionWidths;
 
     struct Stage {
         int id = 0;
@@ -720,10 +725,10 @@ DenseVec gradientTempEquivalent(double E, double I, double alpha, double h, doub
                                        const Eigen::Vector2d& p1, const Eigen::Vector2d& p2) ;
 
 // 规范竖向温度曲线 -> 截面温度轴力/弯矩。
-std::pair<double, double> tempProfileResultants(double E, double A, double H,
-                                                       double alpha,
-                                                       double T1, double T2,
-                                                       double A0, double B) ;
+fem::TempProfileResult tempProfileResultants(
+        double E, double A, double H, double alpha,
+        double T1, double T2, double A0, double B,
+        const std::vector<fem::TempSectionPoint>* widths = nullptr);
 
 DenseVec tempProfileEquivalent(const Model2D::Element& e,
                                       const Eigen::Vector2d& p1,

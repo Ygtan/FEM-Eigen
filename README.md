@@ -29,13 +29,18 @@
 - 可切换求解后端：Eigen 直接法/迭代法、AMGCL（代数多重网格）、CHOLMOD（SuiteSparse）。
 - CHOLMOD 分阶段求解：符号分解复用、数值分解复用、单/多右端项。
 - 输入文件：支持 `*.dat` 关键字格式，读取二维梁/桁架/索/压杆混合结构并求解；
-  荷载包括集中荷载、单元均布/梯形荷载、自重、体系温升、梁温度梯度、初应变预应力。
+  荷载包括集中荷载、单元均布/梯形荷载、自重、体系温升、梁线性温度梯度、
+  规范折线日照温度梯度、初应变预应力。
 - 分析类型：`*ANALYSIS LINEAR`（方案 A）和 `*ANALYSIS NONLINEAR`（方案 C，轴向单元几何非线性）。
 - 混凝土梁预应力：`*PRESTRESS` 可自动生成等效荷载，或生成 `CABLE` 预应力筋并接入非线性分析。
 - 影响线与车道荷载：`*INFLUENCE` 输出指定响应影响线；`*LANE_LOAD` 支持 `LINEAR` 影响线叠加和 `NONLINEAR` 直接非线性扫描包络。
 - 约束方程：`*CE` 支持 APDL 风格多点约束方程，采用罚函数法兼容现有对称求解器。
 - 混凝土徐变与收缩：`*CREEP`、`*SHRINKAGE` 第一阶段采用 AEMM 龄期调整有效模量法。
-- 日照温度梯度：`*TEMP_PROFILE` 按规范温度曲线计算梁截面 `N_T`、`M_T`。
+- 规范日照温度梯度（2D/3D 共用）：`*TEMP_PROFILE` 按 JTG D60-2015 §4.3.12
+  一类折线 `T1→T2→0` 积分梁截面 `N_T`、`M_T`；`*TEMP_SECTION` 提供真实
+  宽度剖面 `b(z)`（箱形/工形/圆截面、3D 梁格），缺省回退等效矩形 `A_sec/H`。
+  3D 支持线性、共转非线性及阶段温度；阶段模型用 `*STAGE_TEMP_PROFILE`，
+  倒拆暂不支持阶段温度。
 - 施工阶段正装分析：`*STAGE`、`*STAGE_LOAD`、`*STAGE_ELEMENT_LOAD`，支持单元激活/钝化；
   阶段预应力 `*STAGE_PRESTRESS`，支座激活/钝化 `*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`；
   阶段徐变收缩 `*STAGE_CREEP` / `*STAGE_SHRINKAGE`；

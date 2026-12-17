@@ -549,13 +549,17 @@ inline CRElemData crMakeElemData(const Model3D& m, const Element3D& e, const Dof
     const double Lg = std::max((d.p2 - d.p1).norm(), 1e-12);
     d.L0 = (e.L0 > 0.0) ? e.L0 : Lg;
     d.w = e.w;
-    d.k0y = e.k0y;
+    // 规范折线温度梯度：等效为轴向初始应变 + 绕局部 y 的初始曲率。
+    // 这只改初始变形项，不动共转列式的刚度/几何非线性；静定自由变形时
+    // 内力自动为零，支点约束时产生对应热反力。
+    const ThermalProfileStrain3D th = thermalProfileStrain3D(m, e);
+    d.k0y = e.k0y + th.k0y;
     d.k0z = e.k0z;
     if ((d.k0y != 0.0 || d.k0z != 0.0) && e.type != "BEAM")
         throw std::runtime_error("共转列式无应力曲率 K0Y/K0Z 只支持 BEAM 单元");
     // 正的收缩应变与正的初应变相反：初应变伸长，收缩缩短。
     // 阶段循环把模型收缩写进 e.ecs，且 mc.shrinkageEcs 保持 0，避免两个字段各算一遍。
-    d.istrnEff = e.istrn - m.shrinkageEcs - e.ecs;
+    d.istrnEff = e.istrn - m.shrinkageEcs - e.ecs + th.strain;
     if (d.n == 12 || d.n == 14) {
         // B3 opt-in：SHEAR3D=1 时同一份 Kl12 换成 Timoshenko，共转链无需另写本构。
         d.Kl12 = beam3DStiffnessForElement(m, e, d.Eeff, Lg);
@@ -2822,6 +2826,11 @@ inline void fillTangentGirderLive(const Model3D& mc, const NLTangent3D& tangent,
 // 输出的 out[0] 同样是**成桥态**（与正装相反），不要取 back()。
 inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
         const Model3D& m, const NonlinearOptions3D& nl = {}) {
+    if (!m.tempProfiles.empty())
+        throw std::runtime_error("三维非线性倒拆不支持顶层 *TEMP_PROFILE");
+    for (const auto& st : m.stages)
+        if (!st.tempProfiles.empty())
+            throw std::runtime_error("三维非线性倒拆暂不支持 *STAGE_TEMP_PROFILE（温度作用需按正装阶段输入）");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -2869,11 +2878,16 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
 inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         const Model3D& m, NonlinearOptions3D nl = {}) {
     validateShear3DModel(m);
+    if (!m.tempProfiles.empty())
+        throw std::runtime_error(
+            "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
     std::vector<char> active(m.elements.size(), 0);
     std::map<int, double> L0state;
     std::map<std::pair<int, int>, double> loadSum;
     // 束号 → 等效节点荷载。后一阶段不写这束时荷载仍在，全量平衡才不会把预加力丢掉。
     std::map<int, std::vector<std::tuple<int, int, double>>> psKeep;
+    // 已施加的规范温度梯度（按激活单元固化；后续全量平衡持续保留）。
+    std::vector<Model3D::TempProfile3D> tempKeep;
     // 徐变只记扣除等效荷载后的应力合力。下一次增量乘的是这个力，不是含徐变位移的内力。
     // 节点力必须是单元实际交到节点上的力。用线性坐标变换去乘局部力，会和共转列式差一截，
     // 弯矩会逐次变大。等效荷载一旦加上就留在后面的全量平衡里。
@@ -2978,6 +2992,30 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                 e.L0 = L0state[e.id];
             }
             mc.elements.push_back(e);
+        }
+        // 温度梯度在含阶段的全量平衡中必须跨阶段保留，但只固化到本阶段
+        // 已激活的 BEAM 单元，后续新浇构件不自动继承旧阶段温度场。
+        {
+            std::vector<int> activeBeams;
+            for (const auto& e : mc.elements)
+                if (e.type == "BEAM") activeBeams.push_back(e.id);
+            for (const auto& tp : st.tempProfiles) {
+                Model3D::TempProfile3D keep = tp;
+                if (tp.all) {
+                    keep.all = false;
+                    keep.elems = activeBeams;
+                } else {
+                    std::vector<int> hit;
+                    for (int id : tp.elems)
+                        if (std::find(activeBeams.begin(), activeBeams.end(), id)
+                            != activeBeams.end())
+                            hit.push_back(id);
+                    keep.elems = std::move(hit);
+                }
+                if (!keep.elems.empty()) tempKeep.push_back(std::move(keep));
+            }
+            mc.tempProfiles = tempKeep;
+            mc.tempSectionWidths = m.tempSectionWidths;
         }
         for (const auto& [eid, val] : st.unstrained) {
             if (val <= 0.0)

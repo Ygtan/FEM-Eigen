@@ -298,37 +298,11 @@ DenseVec gradientTempEquivalent(double E, double I, double alpha, double h, doub
     return be.transformation().transpose() * fl;
 }
 
-std::pair<double, double> tempProfileResultants(double E, double A, double H,
-                                                       double alpha,
-                                                       double T1, double T2,
-                                                       double A0, double B) {
-    if (H <= 0.0) throw std::runtime_error("TEMP_PROFILE 需要梁高 H");
-    if (A0 <= 0.0) throw std::runtime_error("TEMP_PROFILE A 必须大于 0");
-    const double b = A / H;
-    const double B0 = (B <= 0.0 || B > H) ? H : B;
-    if (B0 < A0) throw std::runtime_error("TEMP_PROFILE B 不能小于 A");
-
-    auto T = [&](double z) -> double {
-        if (z <= 0.0) return T1;
-        if (z <= A0)
-            return T1 + (T2 - T1) * (z / A0);
-        if (z <= B0)
-            return T2 + (0.0 - T2) * ((z - A0) / (B0 - A0));
-        return 0.0;
-    };
-
-    const int n = 400;
-    double N = 0.0, M = 0.0;
-    for (int i = 0; i < n; ++i) {
-        const double z0 = i * H / n;
-        const double z1 = (i + 1) * H / n;
-        const double zm = 0.5 * (z0 + z1);
-        const double y = H * 0.5 - zm; // 向上为正
-        const double dz = z1 - z0;
-        N += b * T(zm) * dz;
-        M += b * T(zm) * y * dz;
-    }
-    return {E * alpha * N, E * alpha * M};
+fem::TempProfileResult tempProfileResultants(
+        double E, double A, double H, double alpha,
+        double T1, double T2, double A0, double B,
+        const std::vector<fem::TempSectionPoint>* widths) {
+    return fem::integrateTempProfile(E, alpha, A, H, T1, T2, A0, B, widths);
 }
 
 DenseVec tempProfileEquivalent(const Model2D::Element& e,
@@ -408,9 +382,12 @@ DenseVec elementEquivalentLoad(const Model2D& m, const Model2D::Element& e,
         if (!tp.all && std::find(tp.elems.begin(), tp.elems.end(), e.id) == tp.elems.end())
             continue;
         const double h = (tp.H > 0.0) ? tp.H : e.h;
-        const auto [N, M] = tempProfileResultants(e.E, e.A, h, e.alpha,
-                                                  tp.T1, tp.T2, tp.A, tp.B);
-        fe += tempProfileEquivalent(e, p1, p2, N, M);
+        const std::vector<fem::TempSectionPoint>* widths = nullptr;
+        const auto itw = m.tempSectionWidths.find(e.realId);
+        if (itw != m.tempSectionWidths.end()) widths = &itw->second;
+        const auto tr = tempProfileResultants(e.E, e.A, h, e.alpha,
+                                               tp.T1, tp.T2, tp.A, tp.B, widths);
+        fe += tempProfileEquivalent(e, p1, p2, tr.N, tr.M);
     }
 
     // 初应变 ISTRN（cable/strut/truss 预应力）：等效节点力 ±EA·ISTRN 沿杆轴。
@@ -902,6 +879,7 @@ Model2D readModel2D(const std::string& path) {
                     e.istrn = rit->second.istrn;
                     e.hTheory = rit->second.hTheory;
                     e.K = rit->second.K;
+                    e.realId = activeReal;
                     e.conn = {ni, nj};
                     if (e.type == "BEAM" && e.I <= 0.0)
                         throw std::runtime_error("梁单元缺少实常数 I");
@@ -1045,6 +1023,10 @@ Model2D readModel2D(const std::string& path) {
             }
 
             if (kw == "*TEMP_PROFILE") {
+                section = kw;
+                continue;
+            }
+            if (kw == "*TEMP_SECTION") {
                 section = kw;
                 continue;
             }
@@ -1505,6 +1487,15 @@ Model2D readModel2D(const std::string& path) {
             if (tp.A <= 0.0)
                 throw std::runtime_error("*TEMP_PROFILE A 必须大于 0");
             m.tempProfiles.push_back(tp);
+        } else if (section == "*TEMP_SECTION") {
+            int rid = 0; double z = 0.0, w = 0.0;
+            if (!(ss >> rid >> z >> w))
+                throw std::runtime_error("*TEMP_SECTION 行格式应为 <REAL号> <z> <width>: " + t);
+            if (rid <= 0)
+                throw std::runtime_error("*TEMP_SECTION 的 REAL 号必须大于 0: " + t);
+            if (!std::isfinite(z) || !std::isfinite(w) || w < 0.0)
+                throw std::runtime_error("*TEMP_SECTION 含非有限或负宽度: " + t);
+            m.tempSectionWidths[rid].push_back({z, w});
         } else if (section == "*STAGE") {
             int id = 0;
             if (!(ss >> id))
@@ -1814,6 +1805,40 @@ Model2D readModel2D(const std::string& path) {
 
     if (m.nodes.empty())
         throw std::runtime_error("输入文件没有定义任何节点");
+    // 温度梯度引用与参数完整性：与 3D 同口径，避免写到不存在/非 BEAM 单元后静默跳过。
+    {
+        std::map<int, std::string> typeById;
+        for (const auto& e : m.elements) typeById[e.id] = e.type;
+        auto validateProfiles = [&](const std::vector<Model2D::TempProfileSpec>& list,
+                                    const std::string& tag) {
+            for (const auto& tp : list) {
+                if (!std::isfinite(tp.T1) || !std::isfinite(tp.T2)
+                        || !std::isfinite(tp.A) || !std::isfinite(tp.B)
+                        || !std::isfinite(tp.H))
+                    throw std::runtime_error(tag + " 含非有限参数");
+                if (tp.A <= 0.0)
+                    throw std::runtime_error(tag + " 的 A 必须大于 0");
+                if (tp.H < 0.0)
+                    throw std::runtime_error(tag + " 的 H 不能为负");
+                if (tp.B > 0.0 && tp.B < tp.A)
+                    throw std::runtime_error(tag + " 的 B 不能小于 A");
+                if (tp.all) continue;
+                for (int id : tp.elems) {
+                    const auto it = typeById.find(id);
+                    if (it == typeById.end())
+                        throw std::runtime_error(tag + " 引用了不存在的单元 "
+                                                 + std::to_string(id));
+                    if (it->second != "BEAM")
+                        throw std::runtime_error(tag + " 只支持 BEAM 单元；单元 "
+                                                 + std::to_string(id) + " 是 " + it->second);
+                }
+            }
+        };
+        validateProfiles(m.tempProfiles, "*TEMP_PROFILE");
+        for (const auto& st : m.stages)
+            validateProfiles(st.tempProfiles,
+                             "*STAGE_TEMP_PROFILE（阶段 " + std::to_string(st.id) + "）");
+    }
     processPrestress(m);
     // 先记录未折减的基准模量，再做徐变折减。
     // 之后每一次徐变处理都从这个基准重算，保证幂等。
@@ -3030,7 +3055,6 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                                                    SolverType type) {
     if (m.stages.empty())
         throw std::runtime_error("模型没有定义施工阶段 *STAGE");
-
     std::vector<Model2D::Stage> stages = m.stages;
     std::sort(stages.begin(), stages.end(),
               [](const Model2D::Stage& a, const Model2D::Stage& b) { return a.id < b.id; });
@@ -3051,6 +3075,9 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
     ReusableSolver reuse(type);
     std::vector<Model2D::Load> cumulativeLoads;
     std::vector<Model2D::ElemLoad> cumulativeElemLoads;
+    // 2D 阶段求解按累计荷载做全量平衡；温度梯度一经施加必须留在后续阶段，
+    // 但只固化到施加当时已激活的 BEAM，避免污染后来新激活的构件。
+    std::vector<Model2D::TempProfileSpec> cumulativeTempProfiles;
     DenseVec prevU;
     bool hasPrevU = false;
     double prevStageTime = 0.0;
@@ -3166,7 +3193,27 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         } else {
             mc.shrinkageSpecs = st.shrinkageSpecs;
         }
-        mc.tempProfiles = st.tempProfiles;
+        {
+            std::vector<int> activeBeams;
+            for (const auto& e : mc.elements)
+                if (e.type == "BEAM") activeBeams.push_back(e.id);
+            for (const auto& tp : st.tempProfiles) {
+                Model2D::TempProfileSpec keep = tp;
+                if (tp.all) {
+                    keep.all = false;
+                    keep.elems = activeBeams;
+                } else {
+                    keep.elems.clear();
+                    for (int id : tp.elems)
+                        if (std::find(activeBeams.begin(), activeBeams.end(), id)
+                            != activeBeams.end())
+                            keep.elems.push_back(id);
+                }
+                if (!keep.elems.empty())
+                    cumulativeTempProfiles.push_back(std::move(keep));
+            }
+        }
+        mc.tempProfiles = cumulativeTempProfiles;
         mc.uniformTemp = 0.0;
         mc.elemTemps.clear();
         mc.selfWeights.clear();
@@ -3976,7 +4023,6 @@ std::vector<StageResult> solveModel2DStagesBackward(const Model2D& m,
                                                            SolverType type) {
     if (m.stages.empty())
         throw std::runtime_error("模型没有定义施工阶段 *STAGE");
-
     std::vector<Model2D::Stage> stages = m.stages;
     std::sort(stages.begin(), stages.end(),
               [](const Model2D::Stage& a, const Model2D::Stage& b) { return a.id < b.id; });

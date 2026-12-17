@@ -9,7 +9,9 @@
 #include "test_common.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -659,6 +661,110 @@ void testBeamTemperature() {
     }
 }
 
+void testTemperatureProfile() {
+    std::printf("\n[31] 规范折线温度梯度（*TEMP_PROFILE + *TEMP_SECTION + 阶段）\n");
+    const double h = 2.0, bw = 8.0, tw = 0.4, tf = 0.25;
+    const double E_c = 3.45e10, alpha = 1.0e-5;
+    const double A = bw * h - (bw - 2.0 * tw) * (h - 2.0 * tf);
+    const double I = bw * h * h * h / 12.0
+                   - (bw - 2.0 * tw) * std::pow(h - 2.0 * tf, 3) / 12.0;
+    const double W = I / (h / 2.0);
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path()
+                    / ("fem_temp_profile_2d_" + std::to_string(stamp) + ".dat");
+    {
+        std::ofstream out(path);
+        out << "*NODE\n1 0 0\n2 10 0\n*ET\n1 BEAM\n*MP\n1 E=" << E_c
+            << " ALPX=" << alpha << " DENS=0\n*R\n1 A=" << A << " I=" << I
+            << " WT=" << W << " WB=" << W << " H=" << h
+            << "\n*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n"
+               "*TEMP_SECTION\n1 0 8\n1 0.25 8\n1 0.25 0.8\n"
+               "1 1.75 0.8\n1 1.75 8\n1 2.0 8\n"
+               "*BOUNDARY\n1 1-3 0\n2 1-3 0\n"
+               "*TEMP_PROFILE\nALL T1=14 T2=5.5 A=0.10 B=0.30 H=2.0\n*END\n";
+    }
+    Model2D m = readModel2D(path.string());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    check("*TEMP_SECTION 解析为 6 个宽度控制点",
+          m.tempSectionWidths.count(1) && m.tempSectionWidths[1].size() == 6,
+          1.0, 0.0);
+
+    // 独立于内核积分层的细网格参考（箱形实际宽度 b(z)，非 A/H 等效矩形）。
+    const int nref = 200000;
+    const double B0 = 0.30, dzr = B0 / nref;
+    double nInt = 0.0, mInt = 0.0, nRectInt = 0.0;
+    for (int i = 0; i < nref; ++i) {
+        const double z = (i + 0.5) * dzr;
+        const double T = z <= 0.10 ? 14.0 + (5.5 - 14.0) * z / 0.10
+                                   : 5.5 * (0.30 - z) / 0.20;
+        const double w = (z <= tf || z >= h - tf) ? bw : 2.0 * tw;
+        nInt += w * T * dzr;
+        mInt += w * T * (h / 2.0 - z) * dzr;
+        nRectInt += bw * T * dzr;
+    }
+    const double N_th = E_c * alpha * nInt;
+    const double M_th = E_c * alpha * mInt;
+    const ModelResult r = solveModel2D(m);
+    const auto f = elementForces2D(m, r.U).front();
+    check("2D 箱形热轴力 = Eα∫b(z)T(z)dz", -f.N1, N_th, 2e-5);
+    check("2D 箱形热弯矩 = Eα∫b(z)T(z)y(z)dz", -f.M1, M_th, 2e-5);
+
+    // 反温差 -0.5：T1/T2 同乘 -0.5，N/M 同步反号减半。
+    Model2D mrev = m;
+    mrev.tempProfiles[0].T1 = -7.0;
+    mrev.tempProfiles[0].T2 = -2.75;
+    const ModelResult rrev = solveModel2D(mrev);
+    const auto frev = elementForces2D(mrev, rrev.U).front();
+    check("2D 反温差热轴力 = -0.5 正温差", -frev.N1, -0.5 * N_th, 2e-5);
+    check("2D 反温差热弯矩 = -0.5 正温差", -frev.M1, -0.5 * M_th, 2e-5);
+
+    // 阶段入口与顶层同口径。
+    Model2D mst = m;
+    Model2D::Stage st;
+    st.id = 1;
+    st.activate = {1};
+    st.tempProfiles = m.tempProfiles;
+    mst.tempProfiles.clear();
+    mst.stages = {st};
+    const auto srs = solveModel2DStages(mst);
+    check("2D *STAGE_TEMP_PROFILE 与顶层 N 一致",
+          srs.size() == 1 && !srs[0].forces.empty() ? srs[0].forces[0].N1 : 0.0,
+          f.N1, 1e-9);
+    check("2D *STAGE_TEMP_PROFILE 与顶层 M 一致",
+          srs.size() == 1 && !srs[0].forces.empty() ? srs[0].forces[0].M1 : 0.0,
+          f.M1, 1e-9);
+
+    // 多阶段累计平衡：温度只在阶段 1 施加，阶段 2 不再写温度也应保留既有热内力。
+    Model2D mcarry = m;
+    mcarry.tempProfiles.clear();
+    Model2D::Stage cs1, cs2;
+    cs1.id = 1; cs1.activate = {1}; cs1.tempProfiles = m.tempProfiles;
+    cs2.id = 2;
+    mcarry.stages = {cs1, cs2};
+    const auto crs = solveModel2DStages(mcarry);
+    check("2D 后续阶段保留前一阶段温度梯度轴力",
+          crs.size() == 2 && !crs[1].forces.empty() ? crs[1].forces[0].N1 : 0.0,
+          f.N1, 1e-9);
+    check("2D 后续阶段保留前一阶段温度梯度弯矩",
+          crs.size() == 2 && !crs[1].forces.empty() ? crs[1].forces[0].M1 : 0.0,
+          f.M1, 1e-9);
+
+    // 无 *TEMP_SECTION 时历史等效矩形 b=A/H 仍精确可复现。
+    Model2D mr = straightBeam(10.0, 2, E_c, 16.0, 8.0 * 8.0 / 12.0);
+    for (auto& e : mr.elements) { e.alpha = alpha; e.h = 2.0; e.realId = 0; }
+    mr.constraints = {{1, 1, 0.0}, {1, 2, 0.0}, {1, 3, 0.0},
+                      {3, 1, 0.0}, {3, 2, 0.0}, {3, 3, 0.0}};
+    Model2D::TempProfileSpec tp;
+    tp.all = true; tp.T1 = 14.0; tp.T2 = 5.5;
+    tp.A = 0.10; tp.B = 0.30; tp.H = 2.0;
+    mr.tempProfiles = {tp};
+    const ModelResult rr = solveModel2D(mr);
+    const auto fr = elementForces2D(mr, rr.U).front();
+    check("2D 无宽度剖面回退 A/H 等效矩形", -fr.N1,
+          E_c * alpha * nRectInt, 2e-5);
+}
+
 void testUDLSignConvention() {
     std::printf("\n[18] 均布荷载梁端力符号\n");
     const int n = 4;
@@ -1104,6 +1210,7 @@ int main() {
         testNonlinearTwoBarTruss();
         testSolverReuse();
         testBeamTemperature();
+        testTemperatureProfile();
         testUDLSignConvention();
         testBeamPDelta();
         testBeamEndRelease();
