@@ -15,6 +15,10 @@
 > 影响线及梯形权重、车道系数；不带该参数时默认 summary 产物和数值路径不变。
 > 该显式产物用于 BridgeStudio 构造同一加载布置的并发线性应力状态，不等同于
 > 多车道联合布载。回归见 `test_live_state_3d.cpp`。
+> **2026-12-17 2D 通用束线偏心**：`*PRESTRESS ... METHOD=TENDON PROFILE=e0,e1,...`
+> 可按 ELEM 梁链逐节点给偏心（m，向下为正），非空时覆盖 E1/E2/F；只支持
+> `METHOD=TENDON`，点数须为单元数+1。默认不写 PROFILE 时旧路径逐位不变。
+> 回归见 `test_tendon_profile_2d.cpp`。
 
 - 单元：一维/二维/三维桁架（杆）、二维平面应力三角形（CST）、三维四面体（T4）、二维欧拉梁、
   只受拉索（CABLE）、只受压杆（STRUT）。

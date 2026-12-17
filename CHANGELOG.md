@@ -2,6 +2,17 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-17（2D 通用束线）
+
+### `*PRESTRESS PROFILE=` 逐节点偏心（opt-in）
+
+- 2D `Model2D::Prestress` 新增逐节点偏心向量；解析逗号分隔 `PROFILE=`，
+  仅 `METHOD=TENDON` 使用并完全覆盖 `E1/E2/F`，点数必须等于 ELEM 链节点数。
+- 非有限值、点数不符或与 EQUIV/AUTO+LINEAR 同用均显式报错；旧 .dat 不写时
+  原有逐位计算路径不变。
+- 新增 `test_tendon_profile_2d`：检查 PROFILE 覆盖用于生成筋节点坐标，以及
+  点数不足、EQUIV 冲突和非有限拒绝。
+
 ## 2026-12-17
 
 ### 活载完整状态影响线（opt-in）

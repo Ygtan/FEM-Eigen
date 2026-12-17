@@ -189,6 +189,10 @@ struct Model2D {
         double F = 0.0;             // 跨中相对两端连线的下垂量（m，向下为正）
         double E1 = 0.0;            // 起点偏心距（m，向下为正）
         double E2 = 0.0;            // 终点偏心距（m，向下为正）
+        // 通用分段线形在梁链每个节点上的偏心距（m，向下为正）。opt-in：
+        // 非空时完全覆盖 E1/E2/F，仅支持 METHOD=TENDON；长度须等于 ELEM
+        // 链节点数（单元数 + 1）。默认空，既有 .dat/数值逐位不变。
+        std::vector<double> profile;
         double loss = 1.0;          // 总损失系数，有效预应力 = P*loss
         int lossRef = 0;            // 引用 *PRESTRESS_LOSS 的 id；>0 时用 σpe/σcon 代替 loss
         double Ep = 195e9;          // 预应力筋弹性模量（Pa）

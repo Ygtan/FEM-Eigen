@@ -605,9 +605,17 @@ void processPrestress(Model2D& m) {
         const Eigen::Vector2d t = dspan / L;
         const Eigen::Vector2d n(-t(1), t(0)); // 局部 +y
 
+        if (!ps.profile.empty() && ps.profile.size() != beamNodes.size())
+            throw std::runtime_error("*PRESTRESS 的 PROFILE 点数必须等于 ELEM 链节点数（单元数+1）");
+        for (double ev : ps.profile)
+            if (!std::isfinite(ev))
+                throw std::runtime_error("*PRESTRESS 的 PROFILE 含非有限偏心距");
+
         std::string method = ps.method;
         if (method == "AUTO")
             method = (m.analysisType == "NONLINEAR") ? "TENDON" : "EQUIV";
+        if (!ps.profile.empty() && method != "TENDON")
+            throw std::runtime_error("*PRESTRESS 的 PROFILE 仅支持 METHOD=TENDON（或 NONLINEAR 下 AUTO）");
 
         if (method == "EQUIV") {
             if (ps.F != 0.0) {
@@ -688,7 +696,9 @@ void processPrestress(Model2D& m) {
             const Eigen::Vector2d pb = m.nodes.at(bn);
             const double s = std::max(0.0, std::min(L, (pb - pstart).dot(t)));
             const double xi = L > 0.0 ? s / L : 0.0;
-            const double e = (1.0 - xi) * ps.E1 + xi * ps.E2 + 4.0 * ps.F * xi * (1.0 - xi);
+            const double e = ps.profile.empty()
+                ? ((1.0 - xi) * ps.E1 + xi * ps.E2 + 4.0 * ps.F * xi * (1.0 - xi))
+                : ps.profile[k];
             const Eigen::Vector2d pt = pb - e * n;
 
             if ((pt - pb).norm() < 1e-8) {
@@ -1266,6 +1276,20 @@ Model2D readModel2D(const std::string& path) {
             it = p.find("AP"); if (it != p.end()) ps.Ap = std::stod(it->second);
             it = p.find("APS"); if (it != p.end()) ps.Ap = std::stod(it->second);
             it = p.find("METHOD"); if (it != p.end()) ps.method = detail::toUpper(it->second);
+            it = p.find("PROFILE");
+            if (it != p.end()) {
+                std::stringstream vs(it->second);
+                std::string tok;
+                while (std::getline(vs, tok, ',')) {
+                    if (tok.empty()) throw std::runtime_error("*PRESTRESS 的 PROFILE 含空值");
+                    const double ev = std::stod(tok);
+                    if (!std::isfinite(ev))
+                        throw std::runtime_error("*PRESTRESS 的 PROFILE 含非有限偏心距");
+                    ps.profile.push_back(ev);
+                }
+                if (ps.profile.empty())
+                    throw std::runtime_error("*PRESTRESS 的 PROFILE 不能为空");
+            }
             if (ps.P <= 0.0 || ps.Ep <= 0.0)
                 throw std::runtime_error("*PRESTRESS 的 P/EPS 必须大于 0");
             if (ps.method != "AUTO" && ps.method != "EQUIV" && ps.method != "TENDON")

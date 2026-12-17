@@ -127,6 +127,7 @@ fem_add_executable(test_3d_nl test_3d_nl.cpp)
 fem_add_executable(test_input_guard_3d test_input_guard_3d.cpp)
 fem_link_cholmod(test_input_guard_3d)
 fem_add_executable(test_live_state_3d test_live_state_3d.cpp)
+fem_add_executable(test_tendon_profile_2d test_tendon_profile_2d.cpp)
 # P3-3b：完整形状敏感度 K_shape 的独立验收（差分对拍 + 三路径逐轮误差）。
 fem_add_executable(test_shape_sensitivity_3d test_shape_sensitivity_3d.cpp)
 add_test(NAME analytical_exact_solutions_2d COMMAND test_2d)
@@ -134,6 +135,7 @@ add_test(NAME analytical_exact_solutions_3d COMMAND test_3d)
 add_test(NAME nonlinear_co_rotational_3d COMMAND test_3d_nl)
 add_test(NAME input_identity_and_backend_policy_3d COMMAND test_input_guard_3d)
 add_test(NAME live_state_influences_3d COMMAND test_live_state_3d)
+add_test(NAME tendon_profile_2d COMMAND test_tendon_profile_2d)
 add_test(NAME shape_sensitivity_3d COMMAND test_shape_sensitivity_3d)
 
 # 第 39 项：3D 约束方程（索鞍顶推口径 C）内核验收。
