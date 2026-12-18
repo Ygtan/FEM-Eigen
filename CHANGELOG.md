@@ -2,6 +2,18 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-18（3D 多车道完整状态影响线可追溯）
+
+### `--live-state-influence` 输出车道节点链
+
+- `example_3d_grillage.exe --live-state-influence` 的每条 `L#` 记录追加
+  `nodes=...`，保存该车道实际使用的纵列节点编号；原有 N/My/Vz、权重与
+  系数字段及默认 summary 输出不变。
+- 明确支持模型内多条显式 `*LANE_3D`：每条车道分别输出元数据与完整影响线，
+  内核不把多车道偷换成 `LANE_COUNT` 横向系数，也不自动合成联合加载状态。
+- 扩展 `test_live_state_3d.cpp` 至两车道，核对各车道独立记录、元数据与
+  梁端完整影响线数量；BridgeStudio 端到端守卫读取真实输出并做静力对拍。
+
 ## 2026-12-17（2D 活载完整状态影响线）
 
 ### 2D `--live-state-influence`（opt-in）

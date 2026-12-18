@@ -12,9 +12,11 @@
 > 回归见 `test_input_guard_3d.cpp`。
 > **2026-12-17 活载完整状态影响线**：`example_3d_grillage.exe <dat> --live-state-influence`
 > 额外写出 `<stem>_live_state.txt`，逐车道/梁端给同一组单位集中力下的 N/My/Vz
-> 影响线及梯形权重、车道系数；不带该参数时默认 summary 产物和数值路径不变。
-> 该显式产物用于 BridgeStudio 构造同一加载布置的并发线性应力状态，不等同于
-> 多车道联合布载。回归见 `test_live_state_3d.cpp`。
+> 影响线、梯形权重、车道系数和各车道节点链 `nodes=...`；支持一个模型内多条
+> 显式 `*LANE_3D`，每条车道分别输出，不在内核内自动汇总。不带该参数时默认
+> summary 产物和数值路径不变。该显式产物用于 BridgeStudio 构造同一加载布置的
+> 并发线性应力状态；多车道联合由上层按显式车道集合求和，不等同于实际车轮轮位。
+> 回归见 `test_live_state_3d.cpp`。
 > **2026-12-17 2D 活载完整状态影响线**：`example_influence.exe <dat>
 > --live-state-influence` 额外写出 `<stem>_live_state.txt`，逐车道、逐 2D BEAM
 > 两端输出同一组位置单位集中力下的 N/My/Vz 影响线与梯形权重/冲击系数；

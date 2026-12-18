@@ -83,6 +83,32 @@ int main() {
            * data.lanes[0].factor;
     check(close(scalarEnv, direct),
           "同一加载布置对混合线性泛函的标量响应与完整向量投影一致");
+
+    // 多条 *LANE_3D 各自保留独立元数据与完整影响线；内核不把多车道
+    // 偷换成 lane_count 横向系数，也不自动合成联合加载状态。
+    Model3D m2 = m;
+    Model3D::Lane3D lane2 = lane;
+    lane2.q = -4000.0; lane2.p = -30000.0;
+    lane2.impact = 1.3; lane2.eccentricity = 1.2;
+    m2.lanes.push_back(lane2);
+    const LiveBeamStateData3D data2 = compute3DLiveBeamStateInfluences(m2);
+    bool lanePairsOk = data2.influences.size() == 4;
+    for (int li = 0; li < 2; ++li) {
+        bool end1 = false, end2 = false;
+        for (const auto& row : data2.influences) {
+            if (row.lane != li) continue;
+            if (row.elem == 1 && row.end == 1) end1 = true;
+            if (row.elem == 1 && row.end == 2) end2 = true;
+        }
+        lanePairsOk = lanePairsOk && end1 && end2;
+    }
+    check(data2.lanes.size() == 2 && lanePairsOk,
+          "2 条显式 Lane3D 各自输出 1 单元两端完整状态影响线");
+    check(data2.lanes.size() == 2
+          && data2.lanes[1].index == 1
+          && close(data2.lanes[1].q, -4000.0)
+          && close(data2.lanes[1].factor, 1.3 * 0.9 * 2.0 * 1.2),
+          "多车道元数据按各自车道而非共享横向系数保存");
     (void)imp;
     if (failures) return 1;
     std::cout << "ALL PASS — live N/My/Vz state influences\n";

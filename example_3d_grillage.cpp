@@ -186,6 +186,12 @@ int main(int argc, char** argv) {
                     sf << (v[i] == 0.0 ? 0.0 : v[i]);
                 }
             };
+            auto writeInts = [&](const std::vector<int>& v) {
+                for (std::size_t i = 0; i < v.size(); ++i) {
+                    if (i) sf << ',';
+                    sf << v[i];
+                }
+            };
             for (const auto& lane : states.lanes) {
                 sf << "L" << lane.index << " npos=" << lane.nodes.size()
                    << " q=" << lane.q << " p=" << lane.p
@@ -194,6 +200,10 @@ int main(int argc, char** argv) {
                    << " eccentricity=" << lane.eccentricity
                    << " factor=" << lane.factor << " weights=";
                 writeVec(lane.weights);
+                // 车道节点链随结果一并输出，供 BridgeStudio 校验显式多车道
+                // 的横向位置没有在中途被重排或替换为横向分布系数。
+                sf << " nodes=";
+                writeInts(lane.nodes);
                 sf << "\n";
             }
             for (const auto& row : states.influences) {
