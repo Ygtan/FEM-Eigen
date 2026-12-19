@@ -1565,6 +1565,9 @@ void test3DPrestressLossSection() {
     check("LOSSREF 引用不存在编号 → 报错",
           badDat("*PRESTRESS_LOSS\n" + lossLine + "\n*STAGE\n"
                  "1 ACTIVE=1 PRESTRESS=1:P=1000000:E=-0.5:LOSSREF=9") ? 1.0 : 0.0, 1.0);
+    check("3D 暂不支持 STAGEEVOL=1 → 报错",
+          badDat("*PRESTRESS_LOSS\n" + lossLine + " STAGEEVOL=1\n*STAGE\n"
+                 + stageLine) ? 1.0 : 0.0, 1.0);
     check("写了 LOSSREF 却没定义表 → 报错",
           badDat("*STAGE\n" + stageLine) ? 1.0 : 0.0, 1.0);
     const std::string badLoss =

@@ -292,6 +292,7 @@ w  = 8·Pe·F/L²
 | `C_T0` `C_TS` `C_T` | σl6 龄期（C2D=1 必填） | d | 加载龄期 t0 / 收缩开始龄期 ts / 计算龄期 t，须 t>t0≥ts |
 | `POST` | 张拉方式 | — | `1`（默认）后张法；`0` 先张法 |
 | `FINAL` | 最终有效预应力 opt-in | — | 默认 `0`：`σpe` 只扣 σl1/σl2/σl4（先张扣 σl2）；`FINAL=1`：再把 σl3/σl5/σl6 从 `σpe` 扣除，`RATIO=最终σpe/σcon`，扣后 ≤0 显式报错 |
+| `STAGEEVOL` | 2D 阶段龄期演化 opt-in | — | 默认 `0`；仅 2D 施工阶段束可用，要求 `FINAL=1`、`C2D=1`、阶段 `TIME>0` 且不倒退；按首次张拉阶段 `TIME=t0` 与后续阶段 `TIME=t` 重算 σl6，并以 `ΔPe` 更新已张拉束；非阶段 `*PRESTRESS` 与 3D 显式拒绝 |
 
 张拉方式决定有效预应力的组成：后张法 `σpe = σcon − σl1 − σl2 − σl4`，
 先张法 `σpe = σcon − σl2`。
@@ -300,6 +301,15 @@ w  = 8·Pe·F/L²
 不进入 `σpe`/`Pe`；显式 `FINAL=1` 时 `σpe = 传力锚固σpe − σl3 − σl5 − σl6`，
 `RATIO = σpe/σcon`，等效荷载 `Pe=P·RATIO` 使用最终有效比；若最终 σpe≤0
 显式报错。该键只改变 opt-in 结果，默认 22 键行与既有 `.dat`/冻结证据逐位不变。
+`STAGEEVOL=1` 是仅用于 **2D 施工阶段束** 的 opt-in 龄期演化：要求
+`FINAL=1`、`C2D=1`，且模型全部施工阶段都写 `TIME>0`、按阶段号不倒退。
+本束首次张拉阶段以该阶段 `TIME` 作为 `t0`（`t=t0` 时 σl6=0，仍计 σl3/σl5）；
+后续阶段以当前阶段 `TIME` 作为 `t`，复用同一 `computePrestressLosses()` 的
+附录 C 公式重算 `εcs(t,t0)/φ(t,t0)` 与最终有效比，并由 `solveModel2DStages()`
+对已张拉束施加 `ΔPe=P·(ratio_new−ratio_old)` 的增量等效荷载（轴力、端弯矩与
+曲线 F 均按同一 EQUIV 公式）。非阶段 `*PRESTRESS` 引用该表、3D 引用该表、
+阶段 `TIME` 缺失/非正/倒退、演化期间改变已张拉束两端轴向约束，均显式报错。
+`STAGEEVOL=0` 不写键，旧路径与数值逐位不变。
 
 `LOSS` 与 `LOSSREF` **必须且只能指定一个**：`LOSS=<系数>` 是"总损失打包给
 一个数"的简化写法（`Pe = P·LOSS`），`LOSSREF=<编号>` 才是分项计算。
@@ -771,6 +781,8 @@ M_T = ∫ E_eff·α·T(z)·(H/2 − z)·b(z) dz
 - `*STAGE_PRESTRESS`：指定阶段预应力，解析时强制 `METHOD=EQUIV`（忽略传入的 `METHOD`）。`LOSS` 与 `LOSSREF` **必须且只能给一个**：
   - 只给 `LOSS`（默认/历史路径）：有效预加力 `Pe=P·LOSS`，`LOSS` 是**总**损失系数，不是 `*PRESTRESS_LOSS` 的分项损失；
   - 给 `LOSSREF=<*PRESTRESS_LOSS 表号>`（第二十五次 opt-in）：内核用与 3D 共用的 `computePrestressLosses()` 算得分项明细与 `σpe/σcon`，有效预加力为 `Pe=P·(σpe/σcon)`。σl2 `L2ANTI/L2REPX`、σl6 `C2D/C_SKIP/EPS0/PHI0/C_RH/C_H/C_T0/C_TS/C_T` 经**同一张表**自动映射，不另立 2D 公式；表号不存在、`LOSS` 与 `LOSSREF` 同时出现均显式拒绝。
+
+  若引用的损失表显式写 `STAGEEVOL=1`，阶段束按阶段 `TIME` 演化龄期损失：首次张拉阶段以本阶段 `TIME` 为 `t0`（σl6=0），后续阶段重算 σl6 并对已张拉束施加 `ΔPe` 增量等效荷载；要求所有阶段 `TIME>0`、不倒退且 `FINAL=1`、`C2D=1`。该路径暂不支持已张拉束在后续阶段改变两端轴向约束，也不建立真实钢束单元，仍是 EQUIV 近似。
 
   阶段等效荷载按增量法留在后续阶段（永存预应力），成桥态为各阶段累加。阶段束按输入顺序从 1 编号（与 3D 一致），阶段损失明细行首即 `STAGE<n> P<id>`。
 - `*STAGE_BOUNDARY`：指定阶段新增支座约束。

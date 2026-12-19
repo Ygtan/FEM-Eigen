@@ -490,6 +490,74 @@ DenseVec elementExternalEquivalentLoad(const Model2D& m, const Model2D::Element&
     return fe;
 }
 
+// 2D 阶段龄期演化（STAGEEVOL=1）专用：按与 processPrestress 相同的 EQUIV
+// 公式，把 Pe（或后续阶段的增量 ΔPe）落到 mc.loads / mc.elemLoads。只在新路径
+// 调用，默认 processPrestress 的逐位行为不变。
+bool axialConstrained2D(const Model2D& m, int node) {
+    for (const auto& c : m.constraints)
+        if (c.node == node && c.dof == 1) return true;
+    return false;
+}
+
+void applyEquivPrestressLoads2D(Model2D& m, const Model2D::Prestress& ps, double Pe) {
+    if (ps.elems.empty())
+        throw std::runtime_error("*STAGE_PRESTRESS 的 ELEM 列表为空");
+    std::vector<int> beamNodes;
+    int prevEnd = 0;
+    for (std::size_t i = 0; i < ps.elems.size(); ++i) {
+        const Model2D::Element* found = nullptr;
+        for (const auto& e : m.elements)
+            if (e.id == ps.elems[i]) { found = &e; break; }
+        if (!found)
+            throw std::runtime_error("*STAGE_PRESTRESS 引用了不存在或未激活的单元: "
+                                     + std::to_string(ps.elems[i]));
+        if (found->type != "BEAM")
+            throw std::runtime_error("*STAGE_PRESTRESS 目前只支持施加到 BEAM 单元");
+        if (i == 0) {
+            beamNodes = {found->conn[0], found->conn[1]};
+        } else {
+            if (found->conn[0] != prevEnd)
+                throw std::runtime_error("*STAGE_PRESTRESS 的 ELEM 必须按节点顺序连续");
+            beamNodes.push_back(found->conn[1]);
+        }
+        prevEnd = found->conn[1];
+    }
+    auto nodeAt = [&](int id) -> Eigen::Vector2d {
+        auto it = m.nodes.find(id);
+        if (it == m.nodes.end())
+            throw std::runtime_error("*STAGE_PRESTRESS 引用了不存在的节点: "
+                                     + std::to_string(id));
+        return it->second;
+    };
+    const Eigen::Vector2d pstart = nodeAt(beamNodes.front());
+    const Eigen::Vector2d pend = nodeAt(beamNodes.back());
+    const double L = (pend - pstart).norm();
+    if (!(L > 0.0))
+        throw std::runtime_error("*STAGE_PRESTRESS 梁组长度为零");
+    if (Pe == 0.0) return;
+    if (ps.F != 0.0) {
+        const double w = 8.0 * Pe * ps.F / (L * L);
+        for (int elem : ps.elems)
+            m.elemLoads.push_back({elem, "LY", w, w});
+    }
+    if (ps.E1 != 0.0)
+        m.loads.push_back({beamNodes.front(), 3, Pe * ps.E1});
+    if (ps.E2 != 0.0)
+        m.loads.push_back({beamNodes.back(), 3, -Pe * ps.E2});
+    const bool startFixed = axialConstrained2D(m, beamNodes.front());
+    const bool endFixed = axialConstrained2D(m, beamNodes.back());
+    if (startFixed && endFixed)
+        throw std::runtime_error("*STAGE_PRESTRESS EQUIV：两端 dof1 均固定时无法用外荷载模拟弹性缩短，请调整支座约束");
+    if (startFixed && !endFixed)
+        m.loads.push_back({beamNodes.back(), 1, -Pe});
+    else if (!startFixed && endFixed)
+        m.loads.push_back({beamNodes.front(), 1, Pe});
+    else {
+        m.loads.push_back({beamNodes.front(), 1, Pe});
+        m.loads.push_back({beamNodes.back(), 1, -Pe});
+    }
+}
+
 void processPrestress(Model2D& m) {
     // 每次重建：readModel2D 与阶段求解都会调用本函数，不能累加出重复明细。
     m.prestressLossDetails.clear();
@@ -540,6 +608,9 @@ void processPrestress(Model2D& m) {
             if (lit == m.prestressLosses.end())
                 throw std::runtime_error("*PRESTRESS LOSSREF 引用了不存在的 *PRESTRESS_LOSS: "
                                          + std::to_string(ps.lossRef));
+            if (lit->second.stageEvolve != 0)
+                throw std::runtime_error(
+                    "*PRESTRESS 的 LOSSREF 表启用了 STAGEEVOL=1，该开关仅支持 *STAGE_PRESTRESS 施工阶段束");
             loss = effectivePrestressRatio(lit->second);
             sigmaCon = lit->second.sigmaCon;
             // 分项明细：与上面的有效比同一次公式（computePrestressLosses），
@@ -3091,6 +3162,33 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
     // 未记录（例如阶段未给 TIME）的单元按 0 处理，即"从龄期 0 开始持荷"。
     std::map<int, double> loadAge;
 
+    struct EvolvedPrestress2D {
+        Model2D::Prestress ps;
+        PrestressLossInput lossInput;
+        double ratio = 0.0;
+        double tensionTime = 0.0;
+        int startNode = 0;
+        int endNode = 0;
+        bool startAxialFixed = false;
+        bool endAxialFixed = false;
+    };
+    std::vector<EvolvedPrestress2D> evolvedPrestresses;
+    bool stageEvolution = false;
+    for (const auto& st : stages) {
+        for (const auto& ps : st.prestresses) {
+            if (ps.lossRef <= 0) continue;
+            const auto it = m.prestressLosses.find(ps.lossRef);
+            if (it == m.prestressLosses.end())
+                throw std::runtime_error("*STAGE_PRESTRESS LOSSREF 引用了不存在的 *PRESTRESS_LOSS: "
+                                         + std::to_string(ps.lossRef));
+            if (it->second.stageEvolve != 0) {
+                if (it->second.finalEffective == 0 || it->second.c2d == 0)
+                    throw std::runtime_error("STAGEEVOL=1 需要 FINAL=1 且 C2D=1");
+                stageEvolution = true;
+            }
+        }
+    }
+
     for (const auto& st : stages) {
         for (int id : st.activate) {
             bool found = false;
@@ -3140,7 +3238,10 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         cumulativeElemLoads.insert(cumulativeElemLoads.end(), st.elemLoads.begin(), st.elemLoads.end());
         mc.loads = cumulativeLoads;
         mc.elemLoads = cumulativeElemLoads;
-        mc.prestresses = st.prestresses;
+        if (stageEvolution)
+            mc.prestresses.clear();
+        else
+            mc.prestresses = st.prestresses;
         // 本阶段是否走"按时变曲线逐阶段 AEMM"路径。
         bool creepByAge = false;
         if (st.time > 0.0 && (m.creepModel != "CURVE" || !m.creepCurve.points.empty())) {
@@ -3284,8 +3385,85 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
             }
         }
 
-        if (!mc.prestresses.empty())
+        if (stageEvolution) {
+            if (!(st.time > 0.0))
+                throw std::runtime_error("STAGEEVOL=1 需要所有施工阶段设置 TIME>0");
+            if (prevStageTime > 0.0 && st.time < prevStageTime - 1e-12)
+                throw std::runtime_error("STAGEEVOL=1 阶段 TIME 不能倒退");
+            mc.prestressLossDetails.clear();
+            mc.prestressForces.clear();
+            // 已张拉束：重新按本阶段龄期算 σl6，以 ΔPe 施加增量等效荷载。
+            for (auto& ev : evolvedPrestresses) {
+                if (st.time < ev.tensionTime - 1e-12)
+                    throw std::runtime_error("STAGEEVOL=1 阶段 TIME 不能倒退");
+                if (axialConstrained2D(mc, ev.startNode) != ev.startAxialFixed
+                    || axialConstrained2D(mc, ev.endNode) != ev.endAxialFixed)
+                    throw std::runtime_error(
+                        "STAGEEVOL=1 暂不支持已张拉束在演化期间改变两端轴向约束");
+                const PrestressLossResult d = computePrestressLossesAtAge(
+                    ev.lossInput, ev.tensionTime, st.time);
+                const double newRatio = d.sigmaPe / ev.lossInput.sigmaCon;
+                if (!(newRatio > 0.0 && newRatio <= 1.0))
+                    throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
+                const double dPe = ev.ps.P * (newRatio - ev.ratio);
+                if (std::abs(dPe) > 1e-12)
+                    applyEquivPrestressLoads2D(mc, ev.ps, dPe);
+                ev.ratio = newRatio;
+            }
+            // 本阶段新张拉束：以本阶段 TIME 作为 t0，t0=t 时 σl6=0。
+            for (const auto& ps : st.prestresses) {
+                double ratio = ps.loss;
+                double sigmaCon = 0.0;
+                bool haveDetail = false;
+                PrestressLossResult detail;
+                if (ps.lossRef > 0) {
+                    const auto it = m.prestressLosses.find(ps.lossRef);
+                    if (it == m.prestressLosses.end())
+                        throw std::runtime_error("*STAGE_PRESTRESS LOSSREF 引用了不存在的 *PRESTRESS_LOSS: "
+                                                 + std::to_string(ps.lossRef));
+                    const PrestressLossInput& li = it->second;
+                    if (!(li.sigmaCon > 0.0))
+                        throw std::runtime_error("*PRESTRESS_LOSS 的 SIGMA_CON 必须 >0");
+                    sigmaCon = li.sigmaCon;
+                    if (li.stageEvolve != 0) {
+                        if (ps.elems.empty())
+                            throw std::runtime_error("*STAGE_PRESTRESS 的 ELEM 列表为空");
+                        detail = computePrestressLossesAtAge(li, st.time, st.time);
+                        ratio = detail.sigmaPe / li.sigmaCon;
+                        EvolvedPrestress2D ev;
+                        ev.ps = ps;
+                        ev.lossInput = li;
+                        ev.ratio = ratio;
+                        ev.tensionTime = st.time;
+                        for (const auto& e : mc.elements) {
+                            if (e.id == ps.elems.front()) ev.startNode = e.conn[0];
+                            if (e.id == ps.elems.back()) ev.endNode = e.conn[1];
+                        }
+                        ev.startAxialFixed = axialConstrained2D(mc, ev.startNode);
+                        ev.endAxialFixed = axialConstrained2D(mc, ev.endNode);
+                        evolvedPrestresses.push_back(ev);
+                    } else {
+                        detail = computePrestressLosses(li);
+                        ratio = detail.sigmaPe / li.sigmaCon;
+                    }
+                    haveDetail = true;
+                }
+                if (!(ratio > 0.0 && ratio <= 1.0))
+                    throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
+                const double Pe = ps.P * ratio;
+                applyEquivPrestressLoads2D(mc, ps, Pe);
+                if (haveDetail) {
+                    mc.prestressLossDetails.push_back({ps.id, detail, sigmaCon});
+                    mc.prestressForces.push_back(
+                        PrestressStageForce2D{ps.id, ps.P, ratio, Pe, sigmaCon});
+                } else {
+                    mc.prestressForces.push_back(
+                        PrestressStageForce2D{ps.id, ps.P, ratio, Pe, 0.0});
+                }
+            }
+        } else if (!mc.prestresses.empty()) {
             processPrestress(mc);
+        }
 
         if (st.time > 0.0)
             prevStageTime = st.time;

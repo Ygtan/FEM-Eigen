@@ -95,6 +95,10 @@ struct PrestressLossInput {
     // opt-in（默认 0，旧路径逐位不变）：FINAL=1 时把后期损失 σl3/σl5/σl6
     // 从传力锚固应力中扣除，sigmaPe 与 effectivePrestressRatio 改报最终有效量。
     int finalEffective = 0;
+    // opt-in（默认 0）：仅用于 2D 施工阶段束。STAGEEVOL=1 时按 C2D=1 的附录 C
+    // 龄期公式在各后续阶段重新计算 σl6，并用增量等效荷载更新已张拉束的 Pe；
+    // 要求 FINAL=1、C2D=1，且各阶段 TIME>0（本束张拉龄期 = 首次张拉阶段 TIME）。
+    int stageEvolve = 0;
 };
 
 struct PrestressLossResult {
@@ -251,6 +255,38 @@ inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) 
     return r;
 }
 
+// 2D 施工阶段龄期演化用的损失计算：STAGEEVOL=1 时用当前阶段 TIME 作为计算龄期
+// t、首次张拉阶段 TIME 作为 t0，重算附录 C 的 εcs(t,t0)/φ(t,t0)。默认 0 直接
+// 调用原 computePrestressLosses（不改口径）。t==t0 时 σl6(t0,t0)=0，仅保留
+// 传力锚固与松弛/温差损失。
+inline PrestressLossResult computePrestressLossesAtAge(
+    PrestressLossInput in, double t0, double t) {
+    if (in.stageEvolve == 0)
+        return computePrestressLosses(in);
+    if (in.finalEffective == 0)
+        throw std::runtime_error("STAGEEVOL=1 需要 FINAL=1（最终有效预应力口径）");
+    if (in.c2d == 0)
+        throw std::runtime_error("STAGEEVOL=1 需要 C2D=1（附录 C 龄期口径）");
+    if (in.cSkip != 0)
+        throw std::runtime_error("STAGEEVOL=1 不能与 C_SKIP=1 同时启用");
+    if (!(t0 > 0.0) || !(t > 0.0))
+        throw std::runtime_error("STAGEEVOL=1 需要施工阶段 TIME > 0（龄期，d）");
+    if (t < t0 - 1e-12)
+        throw std::runtime_error("STAGEEVOL=1 阶段 TIME 不能小于本束张拉龄期");
+    if (t <= t0 + 1e-12) {
+        PrestressLossInput z = in;
+        z.c2d = 0;
+        z.epsCs = 0.0;
+        z.phi = 0.0;
+        PrestressLossResult r = computePrestressLosses(z);
+        r.cSource = 1;
+        return r;
+    }
+    in.cT0 = t0;
+    in.cT = t;
+    return computePrestressLosses(in);
+}
+
 // 有效预应力比 σpe/σcon（供 *PRESTRESS 的 LOSSREF 用，等价于 1 - Σσl/σcon）。
 inline double effectivePrestressRatio(const PrestressLossInput& in) {
     if (in.sigmaCon <= 0.0)
@@ -326,6 +362,8 @@ inline std::pair<int, PrestressLossInput> parsePrestressLossLine(const std::stri
     g("C_T", li.cT);
     auto itFinal = p.find("FINAL");
     if (itFinal != p.end()) li.finalEffective = (std::stoi(itFinal->second) != 0);
+    auto itEvol = p.find("STAGEEVOL");
+    if (itEvol != p.end()) li.stageEvolve = (std::stoi(itEvol->second) != 0);
     return {id, li};
 }
 

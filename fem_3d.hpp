@@ -3774,6 +3774,10 @@ inline void resolvePrestressLosses3D(Model3D& m) {
                 throw std::runtime_error(ptag + " 的 LOSSREF="
                     + std::to_string(ps.lossRef) + " 引用了不存在的 *PRESTRESS_LOSS 编号");
             const PrestressLossInput& li = it->second;
+            if (li.stageEvolve != 0)
+                throw std::runtime_error(
+                    ptag + " 引用的 *PRESTRESS_LOSS 表启用了 STAGEEVOL=1；"
+                    "该阶段龄期演化目前仅支持 2D 施工阶段束，3D 尚未启用");
             if (li.sigmaCon <= 0.0)
                 throw std::runtime_error("*PRESTRESS_LOSS 编号 "
                     + std::to_string(ps.lossRef) + " 的 SIGMA_CON 必须 > 0");

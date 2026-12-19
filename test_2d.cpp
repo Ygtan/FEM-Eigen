@@ -1186,6 +1186,131 @@ void testPrestressLosses() {
           0.035 * in.sigmaCon, 1e-9);
 }
 
+void testStagePrestressAgeEvolution() {
+    std::printf("\n[2D 阶段预应力龄期演化] STAGEEVOL=1\n");
+    auto throws = [](const auto& fn) {
+        try { fn(); return false; }
+        catch (const std::exception&) { return true; }
+    };
+
+    PrestressLossInput in;
+    in.sigmaCon = 1395.0e6;
+    in.Ep = 1.95e11;
+    in.Ec = 3.45e10;
+    in.fpk = 1860.0e6;
+    in.tendonLength = 30.0;
+    in.psi = 0.0;               // 关闭松弛，保留干净的 σl6 龄期锚点
+    in.zeta = 0.3;
+    in.sigmaPc6 = 8.0e6;
+    in.rho = 0.005;
+    in.rhoPs = 1.0;
+    in.c2d = 1;
+    in.finalEffective = 1;
+    in.stageEvolve = 1;
+    in.eps0 = 0.529e-3;
+    in.phi0 = 2.0;
+    in.cRh = 55.0;
+    in.cH = 100.0;
+    in.cT0 = 7.0;
+    in.cTs = 3.0;
+    in.cT = 100.0;
+
+    const PrestressLossResult r0 = computePrestressLossesAtAge(in, 7.0, 7.0);
+    check("STAGEEVOL t=t0 时 σl6=0", r0.sigmaL6, 0.0, 1e-12);
+    check("STAGEEVOL t=t0 时 σpe=σcon-σl5", r0.sigmaPe,
+          in.sigmaCon - r0.sigmaL5, 1e-9);
+    check("STAGEEVOL t=t0 标记为附录 C 口径",
+          static_cast<double>(r0.cSource), 1.0, 0.0);
+
+    const double alphaEp = in.Ep / in.Ec;
+    const double denS = 350.0 * (in.cH / 100.0) * (in.cH / 100.0);
+    const double betaS = std::sqrt((100.0 - 3.0) / (denS + 100.0 - 3.0));
+    const double betaS0 = std::sqrt((7.0 - 3.0) / (denS + 7.0 - 3.0));
+    const double epsDev = in.eps0 * (betaS - betaS0);
+    double betaH = 150.0 * (1.0 + std::pow(1.2 * 55.0 / 100.0, 18.0)) * 1.0 + 250.0;
+    if (betaH > 1500.0) betaH = 1500.0;
+    const double phiDev = in.phi0 * std::pow(93.0 / (betaH + 93.0), 0.3);
+    const double sL6 = 0.9 * (in.Ep * epsDev + alphaEp * in.sigmaPc6 * phiDev)
+                     / (1.0 + 15.0 * in.rho * in.rhoPs);
+    const PrestressLossResult r100 = computePrestressLossesAtAge(in, 7.0, 100.0);
+    check("STAGEEVOL t0=7→t=100 σl6 附录 C 闭式", r100.sigmaL6, sL6, 1e-9);
+    check("STAGEEVOL t0=7→t=100 最终 σpe 闭式", r100.sigmaPe,
+          in.sigmaCon - r100.sigmaL5 - sL6, 1e-9);
+    check("STAGEEVOL 最终有效比随龄期下降",
+          r100.sigmaPe / in.sigmaCon, effectivePrestressRatio(in), 1e-12);
+
+    PrestressLossInput noFinal = in; noFinal.finalEffective = 0;
+    check("STAGEEVOL 缺 FINAL=1 显式报错",
+          throws([&] { computePrestressLossesAtAge(noFinal, 7.0, 100.0); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+    PrestressLossInput noC2d = in; noC2d.c2d = 0;
+    check("STAGEEVOL 缺 C2D=1 显式报错",
+          throws([&] { computePrestressLossesAtAge(noC2d, 7.0, 100.0); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+    PrestressLossInput skip = in; skip.cSkip = 1;
+    check("STAGEEVOL 与 C_SKIP=1 冲突显式报错",
+          throws([&] { computePrestressLossesAtAge(skip, 7.0, 100.0); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("STAGEEVOL 非正龄期显式报错",
+          throws([&] { computePrestressLossesAtAge(in, 0.0, 100.0); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("STAGEEVOL t<t0 显式报错",
+          throws([&] { computePrestressLossesAtAge(in, 7.0, 6.0); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+
+    Model2D m = straightBeam(30.0, 4, 3.45e10, 1.0, 1.0);
+    m.constraints = {{1, 1, 0.0}, {1, 2, 0.0}, {5, 2, 0.0}};
+    m.prestressLosses[1] = in;
+    Model2D::Prestress ps;
+    ps.id = 1;
+    ps.elems = {1, 2, 3, 4};
+    ps.P = 1.0e6;
+    ps.lossRef = 1;
+    ps.method = "EQUIV";
+    Model2D::Stage s1;
+    s1.id = 1;
+    s1.activate = {1, 2, 3, 4};
+    s1.time = 7.0;
+    s1.prestresses = {ps};
+    Model2D::Stage s2;
+    s2.id = 2;
+    s2.time = 100.0;
+    m.stages = {s1, s2};
+
+    const auto sr = solveModel2DStages(m);
+    check("STAGEEVOL 阶段1 轴力为 t0 即时值",
+          sr[0].forces[0].N1, -1.0e6, 1e-9);
+    check("STAGEEVOL 阶段1 明细 σl6=0",
+          sr[0].prestressLossDetails.empty() ? -1.0 :
+              std::get<1>(sr[0].prestressLossDetails[0]).sigmaL6, 0.0, 1e-12);
+    check("STAGEEVOL 阶段2 轴力按 t=100 演化",
+          sr[1].forces[0].N1, -1.0e6 * r100.sigmaPe / in.sigmaCon, 1e-9);
+    check("STAGEEVOL 阶段2 后续单元轴力一致",
+          sr[1].forces[3].N1, -1.0e6 * r100.sigmaPe / in.sigmaCon, 1e-9);
+
+    // 原始模型绕过 BridgeStudio：第一段 TIME=100 且尚无束，第二段 TIME=7 张拉，
+    // 也必须被全局不倒退检查拦截。
+    Model2D mback = m;
+    Model2D::Stage b1 = s1;
+    b1.prestresses.clear();
+    b1.time = 100.0;
+    Model2D::Stage b2 = s1;
+    b2.id = 2;
+    b2.time = 7.0;
+    Model2D::Stage b3 = s2;
+    b3.id = 3;
+    b3.time = 50.0;
+    mback.stages = {b1, b2, b3};
+    check("STAGEEVOL 原始输入 TIME 全局倒退显式报错",
+          throws([&] { solveModel2DStages(mback); }) ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 已张拉束在后续阶段改变两端轴向约束时，当前增量等效荷载口径不再成立。
+    Model2D mcon = m;
+    mcon.stages[1].addedConstraints.push_back({5, 1, 0.0});
+    check("STAGEEVOL 演化期间改变轴向约束显式报错",
+          throws([&] { solveModel2DStages(mcon); }) ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 void testCodeLoadLibrary() {
     std::printf("\n[规范荷载库] JTG D60-2015\n");
     check("车道均布 qk=10.5kN/m", jtgD60LaneLoadQk(), 10500.0, 1e-12);
@@ -1233,6 +1358,7 @@ int main() {
         testSectionIntegration();
         testSectionNonlinear();
         testPrestressLosses();
+        testStagePrestressAgeEvolution();
         testCodeLoadLibrary();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());

@@ -2156,3 +2156,28 @@ f.M2 = fphys(5);    // 右端弯矩
 - 验证：`test_2d` 141/141（新增 FINAL=1 最终应力 1.036041e9 Pa / 有效比
   0.74268174 闭式检查）；BridgeStudio `verify_prestress_loss_2d.py` 331/331、
   `verify_stage_prestress.py` 102/102 与 2D/3D 真跑对拍通过。
+
+## 第五十次：2D 施工阶段龄期演化 STAGEEVOL=1（opt-in，2026-12-19）
+
+- `prestress_loss.hpp::PrestressLossInput` 新增 `stageEvolve`，
+  `parsePrestressLossLine` 解析 `STAGEEVOL=0/1`（默认 0，既有行不变）。
+  新增 `computePrestressLossesAtAge(in, t0, t)`：默认 `STAGEEVOL=0` 直接调用
+  原公式；`STAGEEVOL=1` 要求 `FINAL=1`、`C2D=1`、`C_SKIP=0`、`t0>0/t>0` 且
+  `t≥t0`，以 `C_T0=t0`、`C_T=t` 复用 `computePrestressLosses()` 的附录 C
+  公式重算 εcs/φ 与 σl6。`t=t0` 时 σl6=0（`C_SOURCE=1`），保留 σl3/σl5 与
+  传力锚固损失。
+- `fem_2d.cpp::solveModel2DStages` 在检测到阶段束引用 `STAGEEVOL=1` 表时
+  启用新路径：保存已张拉束及其张拉龄期 `t0`；后续阶段按当前 `TIME` 重算最终
+  有效比，并施加 `ΔPe=P·(ratio_new−ratio_old)` 的轴向、端弯矩与曲线 F 增量
+  等效荷载。新张拉阶段仍按 `t0=t` 记录即时明细。全部阶段要求 `TIME>0`、全局
+  不倒退；已张拉束演化期间若两端轴向约束状态变化则显式拒绝，避免增量等效
+  荷载在体系转换后失真。默认 `STAGEEVOL=0` 路径与数值逐位不变。
+- `fem_3d.hpp::resolvePrestressLosses3D` 遇 `STAGEEVOL=1` 显式报错，声明 3D
+  暂未启用；非阶段 `*PRESTRESS` 引用该表也明确拒绝。
+- 验证：`test_2d` 141 → **158/158**（新增 t=t0 零 σl6、t0=7→t=100 附录 C
+  闭式、有效比 0.944836521、阶段轴力 −1000→−944.837 kN、缺参/冲突/负龄期/
+  全局时间倒退/轴向约束变更拒绝）；`test_3d` 128 → **129/129**（手写
+  `.dat` 的 `STAGEEVOL=1` 拒绝）。BridgeStudio `verify_prestress_loss_2d.py`
+  331 → **345/345**、`verify_stage_prestress.py` 102 → **103/103** 与
+  `verify_stage_tension_2d.py` 60/60 等既有真实求解回归保持通过。边界：仅
+  2D 施工阶段 EQUIV，不建立真实钢束单元，不构成规范承载力或裂缝合格判定。

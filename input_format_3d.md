@@ -455,6 +455,9 @@ STAGE2 P1 Pe=1.275e+07
   σl3/σl5/σl6，`RATIO=最终σpe/σcon`，等效荷载 `Pe=P·RATIO` 使用最终有效比；
   若扣后 `σpe≤0` 显式报错。`FINAL` 与 `C2D`/`C_SKIP` 可组合：前者只决定
   是否把已算出的后期损失计入有效应力。
+  `STAGEEVOL=1` 是 2D 阶段束专用 opt-in 龄期演化键；3D 尚未启用，手写
+  `.dat` 或共用解析器读到该键时由 `resolvePrestressLosses3D()` 明确报错，
+  不静默忽略，也不冒充实现 3D 逐阶段时变损失。
 - 只有 `LOSSREF` 路径才在结果里多写一段（12 位有效数字）：
 
 ```text
