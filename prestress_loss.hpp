@@ -92,6 +92,9 @@ struct PrestressLossInput {
     double cT0 = 0.0;     // 加载 / 传力锚固龄期 t0（d）
     double cTs = 0.0;     // 收缩开始龄期 ts（d），设计取 3~7d
     double cT = 0.0;      // 计算考虑龄期 t（d）
+    // opt-in（默认 0，旧路径逐位不变）：FINAL=1 时把后期损失 σl3/σl5/σl6
+    // 从传力锚固应力中扣除，sigmaPe 与 effectivePrestressRatio 改报最终有效量。
+    int finalEffective = 0;
 };
 
 struct PrestressLossResult {
@@ -101,7 +104,7 @@ struct PrestressLossResult {
     double sigmaL4 = 0.0;   // 弹性压缩
     double sigmaL5 = 0.0;   // 松弛
     double sigmaL6 = 0.0;   // 收缩徐变
-    double sigmaPe = 0.0;   // 传力锚固应力（后张法：σcon - σl1 - σl2 - σl4）
+    double sigmaPe = 0.0;   // 传力锚固应力；FINAL=1 时为扣除 σl3/σl5/σl6 的最终有效应力
     // 附录 G 反摩擦中间量（仅 l2Anti=1 填写，默认 0，旧路径不填）：
     double lf = 0.0;          // 反向摩擦影响长度 lf (m)
     double deltaSigmaD = 0.0; // Δσd = σl1(l)/l (Pa/m)，锚固端摩擦梯度
@@ -180,6 +183,14 @@ inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) 
         // 6.2.6-1：预应力钢丝、钢绞线
         r.sigmaL5 = in.psi * in.zeta * (0.52 * r.sigmaPe / in.fpk - 0.26) * r.sigmaPe;
     }
+    // FINAL=1（opt-in）：后期损失 σl3/σl5/σl6 也进入最终有效应力；默认 0 不执行。
+    auto applyFinalEffective = [&]() {
+        if (in.finalEffective == 0) return;
+        r.sigmaPe = r.sigmaPe - r.sigmaL3 - r.sigmaL5 - r.sigmaL6;
+        if (!(r.sigmaPe > 0.0))
+            throw std::runtime_error(
+                "FINAL=1：扣除 σl1~σl6 后有效预应力 <= 0，请核对 σcon 与分项损失");
+    };
     // σl6 收缩徐变（6.2.7-1）：默认用户直给；opt-in 显式 SKIP 或附录 C 表值龄期。
     // cSkip 与 c2d 语义互斥，避免「显式声明不参与」与「启用表值计算」混淆。
     if (in.cSkip != 0 && in.c2d != 0)
@@ -187,6 +198,7 @@ inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) 
     if (in.cSkip != 0) {
         r.sigmaL6 = 0.0;
         r.cSource = 2;
+        applyFinalEffective();
         return r;                       // 显式声明不参与，不进 σpe，也不报错
     }
     if (in.c2d == 0) {
@@ -194,6 +206,7 @@ inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) 
         r.sigmaL6 = 0.9 * (in.Ep * in.epsCs + alphaEp * in.sigmaPc6 * in.phi)
                   / (1.0 + 15.0 * in.rho * in.rhoPs);
         r.cSource = 0;
+        applyFinalEffective();
         return r;
     }
     // c2d=1：JTG 3362-2018 附录 C 显式表值龄期口径。
@@ -234,6 +247,7 @@ inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) 
     r.cSource = 1;
     r.sigmaL6 = 0.9 * (in.Ep * r.epsCsDev + alphaEp * in.sigmaPc6 * r.phiDev)
               / (1.0 + 15.0 * in.rho * in.rhoPs);
+    applyFinalEffective();
     return r;
 }
 
@@ -310,6 +324,8 @@ inline std::pair<int, PrestressLossInput> parsePrestressLossLine(const std::stri
     g("C_T0", li.cT0);
     g("C_TS", li.cTs);
     g("C_T", li.cT);
+    auto itFinal = p.find("FINAL");
+    if (itFinal != p.end()) li.finalEffective = (std::stoi(itFinal->second) != 0);
     return {id, li};
 }
 

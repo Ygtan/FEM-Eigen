@@ -1158,6 +1158,13 @@ void testPrestressLosses() {
     check("σl6 收缩徐变", r.sigmaL6, sL6, 1e-9);
     check("传力锚固应力 σpe", r.sigmaPe, sPe, 1e-9);
     check("有效预应力比 σpe/σcon", effectivePrestressRatio(in), sPe / in.sigmaCon, 1e-9);
+    PrestressLossInput fin = in;
+    fin.finalEffective = 1;
+    const PrestressLossResult rFin = computePrestressLosses(fin);
+    const double sPeFin = sPe - sL3 - sL5 - sL6;
+    check("FINAL=1 最终有效预应力", rFin.sigmaPe, sPeFin, 1e-9);
+    check("FINAL=1 有效预应力比", effectivePrestressRatio(fin),
+          sPeFin / in.sigmaCon, 1e-9);
 
     // 先张法（6.2.6-1）：σpe = σcon - σl2（无管道摩擦，扣锚具变形/回缩）
     PrestressLossInput pre = in;

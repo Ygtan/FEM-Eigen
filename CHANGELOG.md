@@ -2141,3 +2141,18 @@ f.M2 = fphys(5);    // 右端弯矩
   仅 κ0 自平衡、默认口径冻结证据、龄期倒退/无 κ0/负龄期三负例、
   源码契约。全量 `ctest` 48/48，其中 benchmark 43 项。
 - 能力矩阵不因本项升格；B2c 是单元级 opt-in 力学能力验证。
+
+## 第四十九次：FINAL=1 最终有效预应力（opt-in，2026-12-19）
+
+- `prestress_loss.hpp::PrestressLossInput` 新增 `finalEffective`，
+  `parsePrestressLossLine` 解析 `FINAL=0/1`（默认 0，行内其余键不变）。
+- `computePrestressLosses()` 在 `FINAL=1` 时把后期损失 σl3/σl5/σl6 从
+  传力锚固应力扣除：`sigmaPe = (σcon−σl1−σl2−σl4 或先张 σcon−σl2) − σl3 − σl5 − σl6`，
+  `effectivePrestressRatio()` / `RATIO` 同步改报最终有效比；扣后 ≤0 显式抛错。
+  `FINAL=0` 的六项明细、SPE/RATIO、`.dat` 与冻结证据逐位不变。
+- 2D `example_mixed`/`example_stage` 与 3D `example_3d_grillage` 共用
+  `parsePrestressLossLine`/`computePrestressLosses`，LOSSREF 的 `Pe=P·RATIO`
+  自动采用最终有效比；本轮不改变默认路径，不实现逐阶段时变损失。
+- 验证：`test_2d` 141/141（新增 FINAL=1 最终应力 1.036041e9 Pa / 有效比
+  0.74268174 闭式检查）；BridgeStudio `verify_prestress_loss_2d.py` 331/331、
+  `verify_stage_prestress.py` 102/102 与 2D/3D 真跑对拍通过。
