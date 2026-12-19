@@ -1565,9 +1565,6 @@ void test3DPrestressLossSection() {
     check("LOSSREF 引用不存在编号 → 报错",
           badDat("*PRESTRESS_LOSS\n" + lossLine + "\n*STAGE\n"
                  "1 ACTIVE=1 PRESTRESS=1:P=1000000:E=-0.5:LOSSREF=9") ? 1.0 : 0.0, 1.0);
-    check("3D 暂不支持 STAGEEVOL=1 → 报错",
-          badDat("*PRESTRESS_LOSS\n" + lossLine + " STAGEEVOL=1\n*STAGE\n"
-                 + stageLine) ? 1.0 : 0.0, 1.0);
     check("写了 LOSSREF 却没定义表 → 报错",
           badDat("*STAGE\n" + stageLine) ? 1.0 : 0.0, 1.0);
     const std::string badLoss =
@@ -1595,6 +1592,89 @@ void test3DPrestressLossSection() {
         check("resolve 后 Pe = P·ratio",
               sr[0].prestressForces[0].second, 1.0e6 * ratio, 1e-12);
     }
+
+    // ---- 判据 6：3D STAGEEVOL=1 阶段龄期演化（与 2D 同源附录 C）----
+    const std::string evLoss =
+        "1 SIGMA_CON=1395e6 EP=1.95e11 EC=3.45e10 FPK=1860e6 MU=0 K=0 THETA=0 "
+        "X=0 DELTA_L=0 L=30 T1=0 T2=0 SIGMA_PC4=0 SIGMA_PC6=8e6 PSI=0 ZETA=0.3 "
+        "ECS=0 PHI=0 RHO=0.005 RHOPS=1 POST=1 C2D=1 EPS0=0.529e-3 PHI0=2.0 "
+        "C_RH=55 C_H=100 C_T0=7 C_TS=3 C_T=100 FINAL=1 STAGEEVOL=1";
+    auto badSolve = [&](const std::string& body) {
+        const std::string p = "_tmp_loss3d_stageev_bad.dat";
+        writeDat(body, p);
+        bool threw = false;
+        try {
+            Model3D mm = readModel3D(p);
+            (void)solveModel3DStages(mm);
+        } catch (const std::exception&) { threw = true; }
+        std::remove(p.c_str());
+        return threw;
+    };
+    const double alphaEp = 1.95e11 / 3.45e10;
+    const double betaS = std::sqrt(97.0 / (350.0 + 97.0));
+    const double betaS0 = std::sqrt(4.0 / (350.0 + 4.0));
+    double betaH = 150.0 * (1.0 + std::pow(1.2 * 55.0 / 100.0, 18.0)) + 250.0;
+    if (betaH > 1500.0) betaH = 1500.0;
+    const double phiDev = 2.0 * std::pow(93.0 / (betaH + 93.0), 0.3);
+    const double sl6ev = 0.9 * (1.95e11 * 0.529e-3 * (betaS - betaS0)
+                                + alphaEp * 8e6 * phiDev)
+                       / (1.0 + 15.0 * 0.005);
+    const double ratioEv = 1.0 - sl6ev / 1395e6;
+    {
+        const std::string p = "_tmp_loss3d_stageev.dat";
+        writeDat("*PRESTRESS_LOSS\n" + evLoss + "\n*STAGE\n"
+                 "1 TIME=7 ACTIVE=1 PRESTRESS=1:P=1000000:E=0:LOSSREF=1\n"
+                 "2 TIME=100", p);
+        Model3D m = readModel3D(p);
+        std::remove(p.c_str());
+        check("3D STAGEEVOL 解析标记（不等同静态比值）",
+              m.stages[0].prestresses[0].stageEvolveConfigured ? 1.0 : 0.0,
+              1.0, 0.0);
+        const auto sr = solveModel3DStages(m);
+        check("3D STAGEEVOL 阶段1 Pe=P（t0 即时）",
+              sr[0].prestressForces[0].second, 1.0e6, 1e-12);
+        check("3D STAGEEVOL 阶段1 明细 σl6=0",
+              sr[0].prestressLossDetails.empty() ? -1.0 :
+                  std::get<1>(sr[0].prestressLossDetails[0]).sigmaL6,
+              0.0, 1e-12);
+        const auto fin = compute3DFinalStageBeamForces(m, sr);
+        double nfin = 0.0;
+        for (const auto& row : fin)
+            if (row.elem == 1 && row.end == 1) nfin = row.N;
+        check("3D STAGEEVOL 成桥轴力按 t=100 演化",
+              nfin, -1.0e6 * ratioEv, 1e-9);
+    }
+    check("3D STAGEEVOL 缺 FINAL=1 → 报错",
+          badDat("*PRESTRESS_LOSS\n"
+                 + [] {
+                       std::string s =
+                           "1 SIGMA_CON=1395e6 EP=1.95e11 EC=3.45e10 FPK=1860e6 "
+                           "MU=0 K=0 THETA=0 X=0 DELTA_L=0 L=30 T1=0 T2=0 "
+                           "SIGMA_PC4=0 SIGMA_PC6=8e6 PSI=0 ZETA=0.3 ECS=0 PHI=0 "
+                           "RHO=0.005 RHOPS=1 POST=1 C2D=1 EPS0=0.529e-3 PHI0=2.0 "
+                           "C_RH=55 C_H=100 C_T0=7 C_TS=3 C_T=100 STAGEEVOL=1";
+                       return s;
+                   }()
+                 + "\n*STAGE\n1 TIME=7 ACTIVE=1 PRESTRESS=1:P=1000000:E=0:LOSSREF=1\n2 TIME=100")
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("3D STAGEEVOL 缺 C2D=1 → 报错",
+          badDat("*PRESTRESS_LOSS\n1 SIGMA_CON=1395e6 EP=1.95e11 EC=3.45e10 "
+                 "FPK=1860e6 L=30 FINAL=1 STAGEEVOL=1\n*STAGE\n"
+                 "1 TIME=7 ACTIVE=1 PRESTRESS=1:P=1000000:E=0:LOSSREF=1") ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("3D STAGEEVOL 与 C_SKIP=1 冲突 → 报错",
+          badDat("*PRESTRESS_LOSS\n" + evLoss + " C_SKIP=1\n*STAGE\n"
+                 "1 TIME=7 ACTIVE=1 PRESTRESS=1:P=1000000:E=0:LOSSREF=1") ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("3D STAGEEVOL 原始输入 TIME 全局倒退 → 报错",
+          badSolve("*PRESTRESS_LOSS\n" + evLoss + "\n*STAGE\n"
+                   "1 TIME=100 ACTIVE=1\n"
+                   "2 TIME=7 PRESTRESS=1:P=1000000:E=0:LOSSREF=1\n"
+                   "3 TIME=50") ? 1.0 : 0.0, 1.0, 0.0);
+    check("3D STAGEEVOL 阶段 TIME=0 → 报错",
+          badSolve("*PRESTRESS_LOSS\n" + evLoss + "\n*STAGE\n"
+                   "1 TIME=0 ACTIVE=1 PRESTRESS=1:P=1000000:E=0:LOSSREF=1\n"
+                   "2 TIME=100") ? 1.0 : 0.0, 1.0, 0.0);
 }
 
 int main() {

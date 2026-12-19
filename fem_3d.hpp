@@ -451,6 +451,9 @@ struct Model3D {
         int lossRef = 0;             // >0：引用 m.prestressLosses[lossRef]
         PrestressLossResult lossDetail;   // 分项明细（LOSSREF 路径才有）
         bool hasLossDetail = false;
+        // STAGEEVOL=1（opt-in）：resolvePrestressLosses3D 只校验配置并标记；
+        // 真正的有效比在阶段求解时按本束张拉龄期 t0 与当前阶段 TIME=t 算。
+        bool stageEvolveConfigured = false;
     };
 
     struct Stage3D {
@@ -1931,6 +1934,36 @@ inline Eigen::VectorXd beam3DLocalEndForces(const Model3D& m, const DofMap3D& dm
                                             const Element3D& e,
                                             const std::vector<double>& U);
 
+// STAGEEVOL=1（3D，opt-in）：已张拉阶段束的龄期演化状态。线性与非线性
+// 阶段求解共用同一记录；仅由 stagePrestressAgeEvolution3D() 启用。
+struct EvolvedStagePrestress3D {
+    Model3D::Prestress3D ps;
+    PrestressLossInput lossInput;
+    double ratio = 0.0;
+    double tensionTime = 0.0;
+};
+
+// 预检所有阶段束引用的损失表：任一 STAGEEVOL=1 即开启三维龄期演化，并要求
+// FINAL=1、C2D=1、C_SKIP=0。表引用缺失留给 resolvePrestressLosses3D 报错。
+inline bool stagePrestressAgeEvolution3D(const Model3D& m) {
+    bool used = false;
+    for (const auto& st : m.stages) {
+        for (const auto& ps : st.prestresses) {
+            if (ps.lossRef <= 0) continue;
+            const auto it = m.prestressLosses.find(ps.lossRef);
+            if (it == m.prestressLosses.end()) continue;
+            const PrestressLossInput& li = it->second;
+            if (li.stageEvolve == 0) continue;
+            if (li.finalEffective == 0 || li.c2d == 0)
+                throw std::runtime_error("STAGEEVOL=1 需要 FINAL=1 且 C2D=1");
+            if (li.cSkip != 0)
+                throw std::runtime_error("STAGEEVOL=1 不能与 C_SKIP=1 同时启用");
+            used = true;
+        }
+    }
+    return used;
+}
+
 inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                                                      int tensionRounds = 6,
                                                      double tensionTol = 1e-4) {
@@ -1939,6 +1972,8 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             "三维阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
     std::vector<char> active(m.elements.size(), 0);
     std::vector<StageResult3D> out;
+    const bool stageEvolution = stagePrestressAgeEvolution3D(m);
+    std::vector<EvolvedStagePrestress3D> evolvedPrestresses;
 
     // 累积位移按**节点**存：各阶段的自由度编号不同（见 StageResult3D::dm），
     // 但"节点 n 沿 x 的位移"这个物理量跨阶段连续。索的弦长必须用累积变形后
@@ -2153,20 +2188,11 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             double tz = 0.0;                 // 锚固切线竖向力（i、j 端都 +tz）
             std::vector<std::pair<int, double>> distFz;  // 均布竖向荷载节点化
         };
-        std::vector<PsEquiv> psLoads;
-        for (const auto& ps : st.prestresses) {
-            const std::string ptag = stag + " 的 PRESTRESS= 束 " + std::to_string(ps.id);
-            if (ps.lossRef > 0 && !ps.hasLossDetail)
-                throw std::runtime_error(ptag
-                    + " 指定了 LOSSREF 却没解析分项损失：请用 readModel3D 读入 .dat，"
-                      "或直接构造模型时先调用 resolvePrestressLosses3D(m)");
+        auto buildPsEquiv = [&](const Model3D::Prestress3D& ps, double Pe,
+                                const std::string& ptag) -> PsEquiv {
             if (ps.elems.empty())
                 throw std::runtime_error(ptag + " 没有 ELEM 列表");
-            if (ps.P <= 0.0)
-                throw std::runtime_error(ptag + " 的张拉力必须为正");
-            if (ps.loss <= 0.0 || ps.loss > 1.0)
-                throw std::runtime_error(ptag + " 的 LOSS 必须在 (0,1]");
-            // 链校验：都是 BEAM、都在本阶段激活、首尾相接成一条开链。
+            // 链校验：都是 BEAM/BEAM7、都在本阶段激活、首尾相接成一条开链。
             std::map<int, int> deg;
             for (int eid : ps.elems) {
                 const Element3D* e = elemIn(eid);
@@ -2188,7 +2214,6 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             if (L <= 1e-12)
                 throw std::runtime_error(ptag + " 的锚固端节点重合");
             const double ax = dv.x() / L, ay = dv.y() / L, az = dv.z() / L;
-            const double Pe = ps.P * ps.loss;
             PsEquiv q;
             q.ni = head; q.nj = tail;
             q.fx = Pe * ax; q.fy = Pe * ay; q.fz = Pe * az;
@@ -2248,7 +2273,80 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                     q.distFz.push_back({chain[k], qz * half});
                 }
             }
-            psLoads.push_back(q);
+            return q;
+        };
+
+        if (stageEvolution) {
+            if (!(st.time > 0.0))
+                throw std::runtime_error("STAGEEVOL=1 需要所有三维施工阶段设置 TIME>0");
+            if (prevStageTime > 0.0 && st.time < prevStageTime - 1e-12)
+                throw std::runtime_error("STAGEEVOL=1 三维阶段 TIME 不能倒退");
+        }
+
+        // 本阶段新张拉束先按“首次张拉阶段 TIME=t0”算出即时有效比；
+        // 非 STAGEEVOL 表保持 resolvePrestressLosses3D 的既有结果。
+        auto stepPrestresses = st.prestresses;
+        for (auto& ps : stepPrestresses) {
+            if (ps.lossRef <= 0) continue;
+            const auto it = m.prestressLosses.find(ps.lossRef);
+            if (it == m.prestressLosses.end() || it->second.stageEvolve == 0) continue;
+            if (!ps.stageEvolveConfigured)
+                throw std::runtime_error(stag + " 的 PRESTRESS= 束 " + std::to_string(ps.id)
+                    + " 指定了 STAGEEVOL=1 却未解析：请先调用 resolvePrestressLosses3D(m)");
+            const PrestressLossInput& li = it->second;
+            if (!(li.sigmaCon > 0.0))
+                throw std::runtime_error("*PRESTRESS_LOSS 的 SIGMA_CON 必须 >0");
+            const PrestressLossResult d = computePrestressLossesAtAge(li, st.time, st.time);
+            const double ratio = d.sigmaPe / li.sigmaCon;
+            if (!(ratio > 0.0 && ratio <= 1.0))
+                throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
+            ps.loss = ratio;
+            ps.lossDetail = d;
+            ps.hasLossDetail = true;
+            ps.stageEvolveConfigured = true;
+        }
+
+        std::vector<PsEquiv> psLoads;
+        // 已张拉束：按当前阶段 TIME 重算最终有效比，以 ΔPe 施加增量等效荷载。
+        for (auto& ev : evolvedPrestresses) {
+            if (st.time < ev.tensionTime - 1e-12)
+                throw std::runtime_error("STAGEEVOL=1 三维阶段 TIME 不能倒退");
+            const PrestressLossResult d = computePrestressLossesAtAge(
+                ev.lossInput, ev.tensionTime, st.time);
+            const double newRatio = d.sigmaPe / ev.lossInput.sigmaCon;
+            if (!(newRatio > 0.0 && newRatio <= 1.0))
+                throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
+            const double dPe = ev.ps.P * (newRatio - ev.ratio);
+            if (std::abs(dPe) > 1e-12)
+                psLoads.push_back(buildPsEquiv(
+                    ev.ps, dPe, stag + " 已张拉束龄期演化"));
+            ev.ratio = newRatio;
+        }
+        for (const auto& ps : stepPrestresses) {
+            const std::string ptag = stag + " 的 PRESTRESS= 束 " + std::to_string(ps.id);
+            if (ps.lossRef > 0 && !ps.hasLossDetail)
+                throw std::runtime_error(ptag
+                    + " 指定了 LOSSREF 却没解析分项损失：请用 readModel3D 读入 .dat，"
+                      "或直接构造模型时先调用 resolvePrestressLosses3D(m)");
+            if (ps.elems.empty())
+                throw std::runtime_error(ptag + " 没有 ELEM 列表");
+            if (ps.P <= 0.0)
+                throw std::runtime_error(ptag + " 的张拉力必须为正");
+            if (ps.loss <= 0.0 || ps.loss > 1.0)
+                throw std::runtime_error(ptag + " 的 LOSS 必须在 (0,1]");
+            const double Pe = ps.P * ps.loss;
+            psLoads.push_back(buildPsEquiv(ps, Pe, ptag));
+            if (ps.lossRef > 0) {
+                const auto it = m.prestressLosses.find(ps.lossRef);
+                if (it != m.prestressLosses.end() && it->second.stageEvolve != 0) {
+                    EvolvedStagePrestress3D ev;
+                    ev.ps = ps;
+                    ev.lossInput = it->second;
+                    ev.ratio = ps.loss;
+                    ev.tensionTime = st.time;
+                    evolvedPrestresses.push_back(ev);
+                }
+            }
         }
 
         // ---- 求解；有目标索力时在阶段内迭代 ----
@@ -2396,7 +2494,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             }
             sr.cables.push_back(cs);
         }
-        for (const auto& ps : st.prestresses) {
+        for (const auto& ps : stepPrestresses) {
             sr.prestressForces.push_back({ps.id, ps.P * ps.loss});
             if (ps.hasLossDetail) {
                 const auto it = m.prestressLosses.find(ps.lossRef);
@@ -3764,7 +3862,7 @@ inline bool crEvalToken(const std::string& tok, const std::string& var,
 inline void resolvePrestressLosses3D(Model3D& m) {
     for (auto& st : m.stages) {
         for (auto& ps : st.prestresses) {
-            if (ps.lossRef <= 0 || ps.hasLossDetail) continue;
+            if (ps.lossRef <= 0 || ps.hasLossDetail || ps.stageEvolveConfigured) continue;
             const std::string ptag = "*STAGE 阶段 " + std::to_string(st.id)
                                    + " 的 PRESTRESS 束 " + std::to_string(ps.id);
             if (ps.lossGiven)
@@ -3774,13 +3872,23 @@ inline void resolvePrestressLosses3D(Model3D& m) {
                 throw std::runtime_error(ptag + " 的 LOSSREF="
                     + std::to_string(ps.lossRef) + " 引用了不存在的 *PRESTRESS_LOSS 编号");
             const PrestressLossInput& li = it->second;
-            if (li.stageEvolve != 0)
-                throw std::runtime_error(
-                    ptag + " 引用的 *PRESTRESS_LOSS 表启用了 STAGEEVOL=1；"
-                    "该阶段龄期演化目前仅支持 2D 施工阶段束，3D 尚未启用");
             if (li.sigmaCon <= 0.0)
                 throw std::runtime_error("*PRESTRESS_LOSS 编号 "
                     + std::to_string(ps.lossRef) + " 的 SIGMA_CON 必须 > 0");
+            if (li.stageEvolve != 0) {
+                if (li.finalEffective == 0 || li.c2d == 0)
+                    throw std::runtime_error(
+                        "STAGEEVOL=1 需要 FINAL=1 且 C2D=1（阶段束 "
+                        + std::to_string(ps.id) + "）");
+                if (li.cSkip != 0)
+                    throw std::runtime_error("STAGEEVOL=1 不能与 C_SKIP=1 同时启用");
+                // 有效比必须等到各阶段 TIME 才能确定（t0=首次张拉阶段）。
+                // 这里只标记已解析，阶段求解器会按 computePrestressLossesAtAge 算。
+                ps.loss = 1.0;
+                ps.hasLossDetail = false;
+                ps.stageEvolveConfigured = true;
+                continue;
+            }
             const PrestressLossResult d = computePrestressLosses(li);
             const double ratio = d.sigmaPe / li.sigmaCon;
             if (!(ratio > 0.0 && ratio <= 1.0))

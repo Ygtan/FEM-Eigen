@@ -455,9 +455,15 @@ STAGE2 P1 Pe=1.275e+07
   σl3/σl5/σl6，`RATIO=最终σpe/σcon`，等效荷载 `Pe=P·RATIO` 使用最终有效比；
   若扣后 `σpe≤0` 显式报错。`FINAL` 与 `C2D`/`C_SKIP` 可组合：前者只决定
   是否把已算出的后期损失计入有效应力。
-  `STAGEEVOL=1` 是 2D 阶段束专用 opt-in 龄期演化键；3D 尚未启用，手写
-  `.dat` 或共用解析器读到该键时由 `resolvePrestressLosses3D()` 明确报错，
-  不静默忽略，也不冒充实现 3D 逐阶段时变损失。
+  显式 `STAGEEVOL=1`（与 `FINAL=1`、`C2D=1` 同用）时，3D 阶段束按阶段
+  `TIME` 演化 σl6：首次张拉阶段以本阶段 `TIME=t0` 计入即时损失（σl6=0），
+  后续阶段以当前 `TIME=t` 调用同一 `computePrestressLossesAtAge()` 重算
+  最终有效比，并施加 `ΔPe=P·(ratio_new−ratio_old)` 的增量等效荷载。线性
+  `solveModel3DStages()` 把 ΔPe 作为本阶段增量荷载累加到累计位移；非线性
+  `solveModel3DStagesNonlinear()` 把 ΔPe 留在全量平衡的 `psKeep` 中，使
+  总预加力始终等于当前 `Pe(t)`。要求所有阶段 `TIME>0`、有限且按阶段号不
+  倒退，`C_SKIP=0`；不满足或损失表缺 `FINAL=1`/`C2D=1` 均显式报错。默认
+  `STAGEEVOL=0` 不写键，旧路径与数值逐位不变。
 - 只有 `LOSSREF` 路径才在结果里多写一段（12 位有效数字）：
 
 ```text

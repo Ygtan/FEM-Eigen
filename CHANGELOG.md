@@ -2181,3 +2181,30 @@ f.M2 = fphys(5);    // 右端弯矩
   331 → **345/345**、`verify_stage_prestress.py` 102 → **103/103** 与
   `verify_stage_tension_2d.py` 60/60 等既有真实求解回归保持通过。边界：仅
   2D 施工阶段 EQUIV，不建立真实钢束单元，不构成规范承载力或裂缝合格判定。
+
+## 第五十一次：3D 施工阶段龄期演化 STAGEEVOL=1（opt-in，2026-12-19）
+
+- `fem_3d.hpp::resolvePrestressLosses3D` 不再拒绝 3D 阶段束引用
+  `STAGEEVOL=1`：读入时校验 `FINAL=1`、`C2D=1`、`C_SKIP=0`、`SIGMA_CON>0`，
+  置 `stageEvolveConfigured` 标志；有效比不在读入期用静态 `C_T` 算，而在阶段
+  求解时按本束首次张拉阶段 `TIME=t0` 与当前阶段 `TIME=t` 调用同一个
+  `computePrestressLossesAtAge()`。
+- 新增三维阶段共用记录 `EvolvedStagePrestress3D` 与预检
+  `stagePrestressAgeEvolution3D()`；线性 `solveModel3DStages()` 在后续每阶段
+  对已张拉束施加 `ΔPe=P·(ratio_new−ratio_old)` 的增量等效荷载（轴力、偏心
+  弯矩、曲线筋 S 的锚固竖向力与节点化均布力同源），累计位移自然得到最新
+  `Pe(t)`；新张拉阶段按 `t0=t` 记录即时 Pe 与 σl6=0 明细。所有阶段要求
+  `TIME>0`、有限、按阶段号不倒退；默认 `STAGEEVOL=0` 路径、结果和黄金哈希
+  逐位不变。
+- `fem_3d_nl.hpp::solveModel3DStagesNonlinear()` 同步支持：全量平衡的
+  `psKeep` 保留初始 `Pe(t0)` 并逐阶段追加 ΔPe，合计始终等于当前 `Pe(t)`；
+  重构 `prestressEquivalentLoadsAtPe()` 供初始力与增量力共用（旧入口保留
+  兼容包装），`TIME` 不满足时同样显式拒绝。
+- 验证：`test_3d` 129 → **137/137**（3D 阶段 t0=7→t=100 轴力
+  −1000→−944.837 kN、阶段1 σl6=0、Pe=P、缺 FINAL/C2D、C_SKIP 冲突、
+  TIME=0 与原始输入全局倒退拒绝）；`test_3d_nl` 95 → **99/99**（共转
+  非线性阶段位移按 t0/t 演化、两阶段收敛与 TIME 倒退拒绝）。BridgeStudio
+  `verify_stage_prestress.py` 103 → **114/114**、
+  `verify_stage_tension_3d.py` 128 → **143/143**、
+  `verify_model_doc.py` 56/56 等 3D 链回归保持通过。边界：仍为等效荷载近似，
+  不建立真实钢束单元，不构成规范承载力或裂缝合格判定。

@@ -2688,19 +2688,15 @@ inline CompletionStateResult3D solveCompletionState3D(Model3D m,
 // 直线束 = 两端轴力 Pe·c 与偏心弯矩 Pe·e·(ẑ×c)；
 // 曲线束再加两端同向竖向力 4Pe·s/L 和均布 q=−8Pe·s/L² 的节点化。
 // 非线性阶段每次都重算全量平衡，这些荷载必须在张拉之后一直保留。
-inline std::vector<std::tuple<int, int, double>> prestressEquivalentLoads(
+inline std::vector<std::tuple<int, int, double>> prestressEquivalentLoadsAtPe(
         const Model3D& m, const std::vector<Element3D>& active,
-        const Model3D::Prestress3D& ps, const std::string& ptag) {
+        const Model3D::Prestress3D& ps, double Pe, const std::string& ptag) {
     auto elemIn = [&](int id) -> const Element3D* {
         for (const auto& e : active) if (e.id == id) return &e;
         return nullptr;
     };
     if (ps.elems.empty())
         throw std::runtime_error(ptag + " 没有 ELEM 列表");
-    if (ps.P <= 0.0)
-        throw std::runtime_error(ptag + " 的张拉力必须为正");
-    if (ps.loss <= 0.0 || ps.loss > 1.0)
-        throw std::runtime_error(ptag + " 的 LOSS 必须在 (0,1]");
     std::map<int, int> deg;
     for (int eid : ps.elems) {
         const Element3D* e = elemIn(eid);
@@ -2721,7 +2717,6 @@ inline std::vector<std::tuple<int, int, double>> prestressEquivalentLoads(
     if (L <= 1e-12)
         throw std::runtime_error(ptag + " 的锚固端节点重合");
     const double ax = dv.x() / L, ay = dv.y() / L, az = dv.z() / L;
-    const double Pe = ps.P * ps.loss;
     std::vector<std::tuple<int, int, double>> loads;
     const double mx = Pe * ps.e * (-ay);
     const double my = Pe * ps.e * ax;
@@ -2778,6 +2773,16 @@ inline std::vector<std::tuple<int, int, double>> prestressEquivalentLoads(
         loads.push_back({chain[k], 3, qz * half});
     }
     return loads;
+}
+
+inline std::vector<std::tuple<int, int, double>> prestressEquivalentLoads(
+        const Model3D& m, const std::vector<Element3D>& active,
+        const Model3D::Prestress3D& ps, const std::string& ptag) {
+    if (ps.P <= 0.0)
+        throw std::runtime_error(ptag + " 的张拉力必须为正");
+    if (ps.loss <= 0.0 || ps.loss > 1.0)
+        throw std::runtime_error(ptag + " 的 LOSS 必须在 (0,1]");
+    return prestressEquivalentLoadsAtPe(m, active, ps, ps.P * ps.loss, ptag);
 }
 
 // 非线性施工阶段。每个阶段是当前已激活结构上的**全量平衡**，不是线性内核的
@@ -2905,6 +2910,8 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
     // 原 constant。默认空 = 不触发、既有算例逐位不变。
     std::map<int, double> ceB;
     std::vector<NLStageResult3D> out;
+    const bool stageEvolution = stagePrestressAgeEvolution3D(m);
+    std::vector<EvolvedStagePrestress3D> evolvedPrestresses;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevCreepTime)
@@ -3032,10 +3039,61 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                 throw std::runtime_error("非线性阶段 L0= 指向未激活的索 " + std::to_string(eid));
         }
         const std::string stag = "*STAGE " + std::to_string(st.id);
-        for (const auto& ps : st.prestresses) {
+        if (stageEvolution) {
+            if (!(st.time > 0.0))
+                throw std::runtime_error("STAGEEVOL=1 需要所有三维施工阶段设置 TIME>0");
+            if (prevCreepTime > 0.0 && st.time < prevCreepTime - 1e-12)
+                throw std::runtime_error("STAGEEVOL=1 三维阶段 TIME 不能倒退");
+        }
+        auto stepPrestresses = st.prestresses;
+        for (auto& ps : stepPrestresses) {
+            if (ps.lossRef <= 0) continue;
+            const auto it = m.prestressLosses.find(ps.lossRef);
+            if (it == m.prestressLosses.end() || it->second.stageEvolve == 0) continue;
+            if (!ps.stageEvolveConfigured)
+                throw std::runtime_error(stag + " 的 PRESTRESS= 束 " + std::to_string(ps.id)
+                    + " 指定了 STAGEEVOL=1 却未解析：请先调用 resolvePrestressLosses3D(m)");
+            const PrestressLossInput& li = it->second;
+            if (!(li.sigmaCon > 0.0))
+                throw std::runtime_error("*PRESTRESS_LOSS 的 SIGMA_CON 必须 >0");
+            const PrestressLossResult d = computePrestressLossesAtAge(li, st.time, st.time);
+            const double ratio = d.sigmaPe / li.sigmaCon;
+            if (!(ratio > 0.0 && ratio <= 1.0))
+                throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
+            ps.loss = ratio;
+            ps.lossDetail = d;
+            ps.hasLossDetail = true;
+            ps.stageEvolveConfigured = true;
+        }
+        for (auto& ev : evolvedPrestresses) {
+            if (st.time < ev.tensionTime - 1e-12)
+                throw std::runtime_error("STAGEEVOL=1 三维阶段 TIME 不能倒退");
+            const PrestressLossResult d = computePrestressLossesAtAge(
+                ev.lossInput, ev.tensionTime, st.time);
+            const double newRatio = d.sigmaPe / ev.lossInput.sigmaCon;
+            if (!(newRatio > 0.0 && newRatio <= 1.0))
+                throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
+            const double dPe = ev.ps.P * (newRatio - ev.ratio);
+            if (std::abs(dPe) > 1e-12)
+                psKeep[++psSeq] = prestressEquivalentLoadsAtPe(
+                    m, mc.elements, ev.ps, dPe, stag + " 已张拉束龄期演化");
+            ev.ratio = newRatio;
+        }
+        for (const auto& ps : stepPrestresses) {
             // 束号按阶段内顺序从 1 编，跨阶段会撞号。全量平衡用独立序号，两阶段各张一束才都留得住。
             psKeep[++psSeq] = prestressEquivalentLoads(
                 m, mc.elements, ps, stag + " 的 PRESTRESS= 束 " + std::to_string(ps.id));
+            if (ps.lossRef > 0) {
+                const auto it = m.prestressLosses.find(ps.lossRef);
+                if (it != m.prestressLosses.end() && it->second.stageEvolve != 0) {
+                    EvolvedStagePrestress3D ev;
+                    ev.ps = ps;
+                    ev.lossInput = it->second;
+                    ev.ratio = ps.loss;
+                    ev.tensionTime = st.time;
+                    evolvedPrestresses.push_back(ev);
+                }
+            }
         }
         for (const auto& [id, lds] : psKeep) {
             (void)id;

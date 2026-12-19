@@ -1201,6 +1201,49 @@ void testNonlinearStagePrestress() {
     check("下一阶段仍保留预加力", uz2, want, 1e-5);
     std::printf("  uz1=%.6f mm  uz2=%.6f mm  闭式=%.6f mm\n",
                 uz1 * 1e3, uz2 * 1e3, want * 1e3);
+
+    // 三维非线性阶段 STAGEEVOL=1：全量平衡保留当前总 Pe，不重复加初值。
+    Model3D aged = axial;
+    PrestressLossInput eli;
+    eli.sigmaCon = 1395e6; eli.Ep = 1.95e11; eli.Ec = 3.45e10; eli.fpk = 1860e6;
+    eli.tendonLength = 30.0; eli.psi = 0.0; eli.zeta = 0.3;
+    eli.sigmaPc6 = 8e6; eli.rho = 0.005; eli.rhoPs = 1.0;
+    eli.c2d = 1; eli.finalEffective = 1; eli.stageEvolve = 1;
+    eli.eps0 = 0.529e-3; eli.phi0 = 2.0; eli.cRh = 55.0; eli.cH = 100.0;
+    eli.cT0 = 7.0; eli.cTs = 3.0; eli.cT = 100.0;
+    aged.prestressLosses[1] = eli;
+    Model3D::Prestress3D aps;
+    aps.id = 1; aps.elems = {1}; aps.P = Pe; aps.e = 0.0; aps.loss = 1.0; aps.lossRef = 1;
+    Model3D::Stage3D a1, a2;
+    a1.id = 1; a1.activate = {1}; a1.time = 7.0; a1.prestresses = {aps};
+    a2.id = 2; a2.time = 100.0;
+    aged.stages = {a1, a2};
+    resolvePrestressLosses3D(aged);
+    const auto rev = solveModel3DStagesNonlinear(aged, nl);
+    const double r100 = 0.9448365205744942;
+    check("三维非线性 STAGEEVOL 两阶段均收敛",
+          rev.size() == 2 && rev[0].converged && rev[1].converged ? 1.0 : 0.0,
+          1.0, 0.0);
+    if (rev.size() == 2) {
+        const double u1 = rev[0].u[rev[0].dm.safeDof(2, 0)];
+        const double u2 = rev[1].u[rev[1].dm.safeDof(2, 0)];
+        check("三维非线性 STAGEEVOL 阶段1 位移为 t0 即时值",
+              u1, -Pe * 10.0 / (E * A), 1e-6);
+        check("三维非线性 STAGEEVOL 阶段2 位移按 t=100 演化",
+              u2, -Pe * r100 * 10.0 / (E * A), 1e-5);
+    }
+    Model3D agedBad = aged;
+    Model3D::Stage3D b1 = a1;
+    b1.prestresses.clear(); b1.time = 100.0;
+    Model3D::Stage3D b2 = a1;
+    b2.id = 2; b2.time = 7.0;
+    Model3D::Stage3D b3 = a2;
+    b3.id = 3; b3.time = 50.0;
+    agedBad.stages = {b1, b2, b3};
+    bool badTimeThrew = false;
+    try { (void)solveModel3DStagesNonlinear(agedBad, nl); }
+    catch (const std::exception&) { badTimeThrew = true; }
+    check("三维非线性 STAGEEVOL TIME 全局倒退报错", badTimeThrew ? 1.0 : 0.0, 1.0, 0.0);
 }
 
 void testNonlinearTemperatureProfile() {
