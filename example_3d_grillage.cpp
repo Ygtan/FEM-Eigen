@@ -146,6 +146,36 @@ int main(int argc, char** argv) {
         }
     }
 
+    // STAGEEVOL=1（opt-in）：阶段末已张拉束当前状态历史。只在内核确实有
+    // 演化状态时写出，默认模型 summary 逐字节不变。行首稳定键 T<t0> P<id>，
+    // 与 stage prestress force/loss 的 (本阶段, 束号) 即时张拉记录区分。
+    {
+        bool any = false;
+        for (const auto& sr : stages)
+            if (!sr.prestressStates.empty()) { any = true; break; }
+        if (any) {
+            out << "stage prestress state\n";
+            const std::streamsize oldPrec = out.precision();
+            out << std::setprecision(12);
+            for (const auto& sr : stages) {
+                for (const auto& s : sr.prestressStates) {
+                    out << "STAGE" << s.stage
+                        << " T" << s.tensionStage << " P" << s.id
+                        << " SIGMA_CON=" << s.sigmaCon
+                        << " T0=" << s.t0
+                        << " T=" << s.t
+                        << " P=" << s.P
+                        << " LOSS=" << s.ratio
+                        << " PE=" << s.Pe
+                        << " SPE=" << s.detail.sigmaPe
+                        << " SL6=" << s.detail.sigmaL6
+                        << "\n";
+                }
+            }
+            out.precision(oldPrec);
+        }
+    }
+
     if (!m.influences.empty()) {
         auto live = compute3DStageLiveEnvelope(m, m.influences.front());
         out << "stage live envelope\n";

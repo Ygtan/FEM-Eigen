@@ -1231,6 +1231,10 @@ void testNonlinearStagePrestress() {
               u1, -Pe * 10.0 / (E * A), 1e-6);
         check("三维非线性 STAGEEVOL 阶段2 位移按 t=100 演化",
               u2, -Pe * r100 * 10.0 / (E * A), 1e-5);
+        check("三维非线性 STAGEEVOL 阶段2 状态历史 Pe/σl6",
+              rev[1].prestressStates.size() == 1
+                  ? rev[1].prestressStates[0].Pe : -1.0,
+              Pe * r100, 1e-9);
     }
     Model3D agedBad = aged;
     Model3D::Stage3D b1 = a1;

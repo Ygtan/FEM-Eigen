@@ -3167,6 +3167,8 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         PrestressLossInput lossInput;
         double ratio = 0.0;
         double tensionTime = 0.0;
+        int tensionStage = 0;
+        PrestressLossResult currentDetail;
         int startNode = 0;
         int endNode = 0;
         bool startAxialFixed = false;
@@ -3385,6 +3387,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
             }
         }
 
+        std::vector<StagePrestressState> stagePrestressStates;
         if (stageEvolution) {
             if (!(st.time > 0.0))
                 throw std::runtime_error("STAGEEVOL=1 需要所有施工阶段设置 TIME>0");
@@ -3408,6 +3411,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 const double dPe = ev.ps.P * (newRatio - ev.ratio);
                 if (std::abs(dPe) > 1e-12)
                     applyEquivPrestressLoads2D(mc, ev.ps, dPe);
+                ev.currentDetail = d;
                 ev.ratio = newRatio;
             }
             // 本阶段新张拉束：以本阶段 TIME 作为 t0，t0=t 时 σl6=0。
@@ -3435,6 +3439,8 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                         ev.lossInput = li;
                         ev.ratio = ratio;
                         ev.tensionTime = st.time;
+                        ev.tensionStage = st.id;
+                        ev.currentDetail = detail;
                         for (const auto& e : mc.elements) {
                             if (e.id == ps.elems.front()) ev.startNode = e.conn[0];
                             if (e.id == ps.elems.back()) ev.endNode = e.conn[1];
@@ -3460,6 +3466,21 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                     mc.prestressForces.push_back(
                         PrestressStageForce2D{ps.id, ps.P, ratio, Pe, 0.0});
                 }
+            }
+            stagePrestressStates.reserve(evolvedPrestresses.size());
+            for (const auto& ev : evolvedPrestresses) {
+                StagePrestressState s;
+                s.stage = st.id;
+                s.tensionStage = ev.tensionStage;
+                s.id = ev.ps.id;
+                s.sigmaCon = ev.lossInput.sigmaCon;
+                s.t0 = ev.tensionTime;
+                s.t = st.time;
+                s.P = ev.ps.P;
+                s.ratio = ev.ratio;
+                s.Pe = ev.ps.P * ev.ratio;
+                s.detail = ev.currentDetail;
+                stagePrestressStates.push_back(s);
             }
         } else if (!mc.prestresses.empty()) {
             processPrestress(mc);
@@ -3494,6 +3515,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         hasPrevU = true;
         StageResult sr;
         sr.stage = st.id;
+        sr.prestressStates = std::move(stagePrestressStates);
         sr.U = r.U;
         sr.R = r.R;
         sr.forces = elementForces2D(mc, r.U);

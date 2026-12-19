@@ -99,6 +99,23 @@ int main(int argc, char** argv) {
                         << " " << f.T << " " << f.My << " " << f.Mz << "\n";
                 }
             }
+            // STAGEEVOL=1（opt-in）：本阶段已张拉演化束的当前状态；默认空，
+            // 既有 _nlstage.txt 逐字节不变。
+            if (!s.prestressStates.empty()) {
+                out << "[PRESTRESSSTATE]\n";
+                const std::streamsize oldPrec = out.precision();
+                out << std::setprecision(12);
+                for (const auto& ps : s.prestressStates) {
+                    out << "STAGE" << ps.stage
+                        << " T" << ps.tensionStage << " P" << ps.id
+                        << " SIGMA_CON=" << ps.sigmaCon
+                        << " T0=" << ps.t0 << " T=" << ps.t
+                        << " P=" << ps.P << " LOSS=" << ps.ratio
+                        << " PE=" << ps.Pe << " SPE=" << ps.detail.sigmaPe
+                        << " SL6=" << ps.detail.sigmaL6 << "\n";
+                }
+                out.precision(oldPrec);
+            }
             // 内层 Newton 过程：每阶段一段。与 [LENGTH] 的外层迭代不是一层；
             // 本算例的 TENSION= 调索另由 CableLengthResult3D 处理，不在结果
             // 文件里重复堆中间求解。阶段位移是全量平衡，不能跨阶段累加。

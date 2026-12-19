@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
         bool feedback = false;
         bool stageLossDetail = false;
         bool stagePrestressForce = false;
+        bool stagePrestressState = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--solver" && i + 1 < argc) solver = parseSolver(argv[++i]);
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
             else if (a == "--feedback") feedback = true;
             else if (a == "--stage-loss-detail") stageLossDetail = true;
             else if (a == "--stage-prestress-force") stagePrestressForce = true;
+            else if (a == "--stage-prestress-state") stagePrestressState = true;
             else path = a;
         }
 
@@ -195,6 +197,15 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("无法写入阶段有效预加力明细: " + forcePath);
                 forceOut << formatStagePrestressForceSection2D(stages);
                 std::cout << "已写入阶段有效预加力明细: " << forcePath << "\n";
+            }
+            // STAGEEVOL=1 opt-in：逐阶段当前有效状态历史，独立文件。
+            if (stagePrestressState) {
+                const std::string statePath = baseName(path) + ".stage.state.txt";
+                std::ofstream stateOut(statePath);
+                if (!stateOut)
+                    throw std::runtime_error("无法写入阶段预应力演化状态: " + statePath);
+                stateOut << formatStagePrestressStateSection2D(stages);
+                std::cout << "已写入阶段预应力演化状态: " << statePath << "\n";
             }
             for (const auto& sr : stages) {
                 double maxAbs = 0.0;

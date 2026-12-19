@@ -125,6 +125,22 @@ struct PrestressLossResult {
     int cSource = 0;          // 0=用户直给 ECS/PHI（旧路径）, 1=附录 C 表值龄期, 2=显式 SKIP
 };
 
+// STAGEEVOL=1（2D/3D）逐阶段状态：在阶段 s 末，对每束已张拉且参与龄期
+// 演化的预应力束记录其张拉阶段/束号、t0、当前 t 与当前有效状态。
+// 由内核阶段求解器填充，输出层只读，不重算。
+struct StagePrestressState {
+    int stage = 0;          // 当前施工阶段号
+    int tensionStage = 0;   // 首次张拉阶段号（稳定束键 T<tensionStage> P<id>）
+    int id = 0;             // 张拉阶段内的束序号
+    double sigmaCon = 0.0;  // 张拉控制应力 (Pa)
+    double t0 = 0.0;        // 首次张拉龄期 (d)
+    double t = 0.0;         // 当前阶段龄期 (d)
+    double P = 0.0;         // 张拉控制力 (N)
+    double ratio = 0.0;     // 当前有效比 σpe/σcon
+    double Pe = 0.0;        // 当前有效预加力 P·ratio (N)
+    PrestressLossResult detail; // 当前龄期的分项损失（同一次公式）
+};
+
 inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) {
     if (in.tendonLength <= 0.0)
         throw std::runtime_error("预应力筋长度 l 必须 > 0");

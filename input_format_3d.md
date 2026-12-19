@@ -487,6 +487,12 @@ STAGE1 P1 SIGMA_CON=1395000000 SL1=87790888.5885 SL2=87965271.1028 SL3=40000000 
   也不把沿程表接回 `σpe` / `Pe`。
   `stage prestress force` 段保持原来的 6 位有效数字、逐位不变。只给 `LOSS=`
   的束**不产生**这个段——内核没算过分项，就不拿一堆 0 冒充「各项损失为 0」。
+- 启用 `STAGEEVOL=1` 时，`<stem>_summary.txt` 另写 `stage prestress state`
+  段（仅在存在演化状态行时出现，默认模型逐字节不变）；每行给出当前阶段、
+  稳定束键 `T<t0阶段> P<id>`、`SIGMA_CON/T0/T/P/LOSS/PE/SPE/SL6`，使后续
+  阶段每束的实际 `Pe(t)` 可逐阶段审计，而不是只靠成桥轴力反推。线性
+  `StageResult3D::prestressStates` 与非线性 `NLStageResult3D::prestressStates`
+  同源；`example_3d_stage_nl` 在 `[PRESTRESSSTATE]` 子段输出同一行格式。
 - 边界与 2D 相同：σl2 默认按直线筋 `ΣΔl/l·Ep`；opt-in `L2ANTI=1` 按附录 G
   反摩擦，代表截面仍只取张拉端 `x=0`，`L2REPX≠0` 显式拒绝；
   `εcs` / `φ` 需按附录 C 查表输入，程序不按龄期自动发展；分项损失不含

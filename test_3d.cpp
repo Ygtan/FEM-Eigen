@@ -1637,6 +1637,17 @@ void test3DPrestressLossSection() {
               sr[0].prestressLossDetails.empty() ? -1.0 :
                   std::get<1>(sr[0].prestressLossDetails[0]).sigmaL6,
               0.0, 1e-12);
+        check("3D STAGEEVOL 两阶段均输出当前状态历史",
+              sr[0].prestressStates.size() == 1 && sr[1].prestressStates.size() == 1
+                  ? 1.0 : 0.0, 1.0, 0.0);
+        check("3D STAGEEVOL 阶段2 状态 Pe/σl6 随龄期演化",
+              !sr[1].prestressStates.empty()
+                  ? sr[1].prestressStates[0].Pe : -1.0,
+              1.0e6 * ratioEv, 1e-9);
+        check("3D STAGEEVOL 阶段2 状态 σl6",
+              !sr[1].prestressStates.empty()
+                  ? sr[1].prestressStates[0].detail.sigmaL6 : -1.0,
+              sl6ev, 1e-9);
         const auto fin = compute3DFinalStageBeamForces(m, sr);
         double nfin = 0.0;
         for (const auto& row : fin)

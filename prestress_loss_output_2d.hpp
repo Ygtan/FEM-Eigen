@@ -199,4 +199,46 @@ inline std::string formatStagePrestressForceSection2D(
     return ss.str();
 }
 
+// STAGEEVOL=1（opt-in）：2D 各施工阶段末“已张拉束当前状态”历史段。
+// 与 [PRESTRESSFORCE2D] / [PRESTRESSLOSS2D] 不同：后两者只报本阶段新张拉束的
+// 即时明细，本段在后续阶段持续报出同一束按 t0/t 演化后的当前 Pe、有效比与
+// σpe/σl6。行首 T<tensionStage> P<id> 是跨阶段稳定束键，不随阶段内序号撞号。
+inline std::string formatStagePrestressStateSection2D(
+        const std::vector<StageResult>& stages) {
+    std::ostringstream ss;
+    ss << "[PRESTRESSSTATE2D]\n";
+    std::size_t nRows = 0;
+    for (const auto& sr : stages)
+        nRows += sr.prestressStates.size();
+    if (nRows == 0) {
+        ss << "ERROR=no_stage_evolve_state\n";
+        ss << "NOTE=本次没有启用 STAGEEVOL=1 的阶段龄期演化束；内核没有逐阶段"
+              "状态可报，不输出零值或把张拉即时明细重复冒充演化历史。\n";
+        return ss.str();
+    }
+    ss << "NSTATE=" << nRows << " BASIS=2d_stage\n";
+    ss << "NOTE=2D 施工阶段 STAGEEVOL=1 预应力龄期演化状态（只读结果段）；"
+          "行首 STAGE<n> 为当前阶段，T<t0阶段> P<出线束号> 为首次张拉阶段的稳定束键；"
+          "T0 为首次张拉阶段龄期（d），T 为当前阶段龄期（d），P 为张拉控制力（N），"
+          "LOSS 为当前有效比 σpe/σcon，PE=P*LOSS，SPE 与 SL6 为当前龄期分项结果（Pa）。"
+          "各值均来自内核阶段求解同一次计算，不重新求解；本段不构成规范承载力或裂缝判定。\n";
+    ss << std::setprecision(12);
+    for (const auto& sr : stages) {
+        for (const auto& s : sr.prestressStates) {
+            ss << "STAGE" << s.stage
+               << " T" << s.tensionStage << " P" << s.id
+               << " SIGMA_CON=" << s.sigmaCon
+               << " T0=" << s.t0
+               << " T=" << s.t
+               << " P=" << s.P
+               << " LOSS=" << s.ratio
+               << " PE=" << s.Pe
+               << " SPE=" << s.detail.sigmaPe
+               << " SL6=" << s.detail.sigmaL6
+               << "\n";
+        }
+    }
+    return ss.str();
+}
+
 } // namespace fem

@@ -1287,6 +1287,23 @@ void testStagePrestressAgeEvolution() {
           sr[1].forces[0].N1, -1.0e6 * r100.sigmaPe / in.sigmaCon, 1e-9);
     check("STAGEEVOL 阶段2 后续单元轴力一致",
           sr[1].forces[3].N1, -1.0e6 * r100.sigmaPe / in.sigmaCon, 1e-9);
+    check("STAGEEVOL 两阶段均输出当前状态历史",
+          sr[0].prestressStates.size() == 1 && sr[1].prestressStates.size() == 1
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("STAGEEVOL 阶段2 状态 Pe",
+          sr[1].prestressStates.empty() ? -1.0
+              : sr[1].prestressStates[0].Pe,
+          1.0e6 * r100.sigmaPe / in.sigmaCon, 1e-9);
+    check("STAGEEVOL 阶段2 状态 t0/t 与稳定束键",
+          !sr[1].prestressStates.empty()
+              && sr[1].prestressStates[0].tensionStage == 1
+              && std::abs(sr[1].prestressStates[0].t0 - 7.0) < 1e-12
+              && std::abs(sr[1].prestressStates[0].t - 100.0) < 1e-12
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("STAGEEVOL 阶段2 状态 σl6 与龄期闭式一致",
+          sr[1].prestressStates.empty() ? -1.0
+              : sr[1].prestressStates[0].detail.sigmaL6,
+          sL6, 1e-9);
 
     // 原始模型绕过 BridgeStudio：第一段 TIME=100 且尚无束，第二段 TIME=7 张拉，
     // 也必须被全局不倒退检查拦截。

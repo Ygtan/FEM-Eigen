@@ -1195,6 +1195,9 @@ struct StageResult {
     // 字段口径与 3D `stage prestress force` 段同源（Pe = P·loss）；
     // 只由 *STAGE_PRESTRESS 的 LOSS= 或 LOSSREF= 路径填充，只读、不参与求解。
     std::vector<PrestressStageForce2D> prestressForces;
+    // STAGEEVOL=1（opt-in）：本阶段末每束已张拉演化束的当前状态（t0/t/Pe/σl6）。
+    // 默认路径为空，不改既有输出。
+    std::vector<StagePrestressState> prestressStates;
 };
 
 std::vector<StageResult> solveModel2DStages(const Model2D& m,

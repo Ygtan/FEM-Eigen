@@ -2208,3 +2208,27 @@ f.M2 = fphys(5);    // 右端弯矩
   `verify_stage_tension_3d.py` 128 → **143/143**、
   `verify_model_doc.py` 56/56 等 3D 链回归保持通过。边界：仍为等效荷载近似，
   不建立真实钢束单元，不构成规范承载力或裂缝合格判定。
+
+## 第五十二次：STAGEEVOL=1 逐阶段当前状态留痕（2D/3D，2026-12-19）
+
+- `prestress_loss.hpp` 新增共用 `StagePrestressState`（当前阶段、首次张拉
+  阶段/束号、σcon、t0、t、P、ratio、Pe 与当前 `PrestressLossResult`）。
+  2D `StageResult`、3D `StageResult3D` 与非线性 `NLStageResult3D` 均新增
+  `prestressStates`，只在 `STAGEEVOL=1` 路径填充，默认为空，不改旧数值/哈希。
+- 2D/3D 线性和非线性阶段求解器在每阶段末记录全部已张拉演化束的当前状态：
+  新张拉阶段以 t0=t 的即时分项状态入表，后续阶段按当前 t 记录重算后的
+  Pe/σpe/σl6；稳定束键为 `T<首次张拉阶段> P<阶段内束号>`，不会与后续阶段
+  新张拉束序号撞号。
+- 输出：`example_stage.exe --stage-prestress-state` 写
+  `<stem>.stage.state.txt`（`[PRESTRESSSTATE2D]`，`NSTATE=... BASIS=2d_stage`，
+  12 位有效数字）；`example_3d_grillage.exe` summary 在存在状态行时追加
+  `stage prestress state` 段；`example_3d_stage_nl` 在每阶段追加
+  `[PRESTRESSSTATE]` 子段。均为 STAGEEVOL opt-in 派生输出，不影响默认路径。
+- 验证：`test_2d` 158 → **162/162**（两阶段状态、Pe、t0/t/稳定键、σl6 闭式）；
+  `test_3d` 137 → **140/140**（两阶段状态、阶段2 Pe/σl6）；`test_3d_nl`
+  99 → **100/100**（共转非线性状态 Pe/σl6）。BridgeStudio 侧新增
+  `prestress_stage_state.py` 只读解析/表格，2D/3D 报告与工作台接线；
+  `verify_prestress_loss_2d.py` 345 → **355/355**、
+  `verify_stage_prestress.py` 114 → **118/118**、
+  `verify_stage_tension_3d.py` 143 → **145/145**。边界：状态表是已算出结果
+  的只读展示，不重算损失，不构成规范承载力或裂缝合格判定。

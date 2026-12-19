@@ -947,6 +947,44 @@ STAGE2 P1 SIGMA_CON=0 P=600000 LOSS=0.95 PE=570000
 `--stage-loss-detail` 的两个开关互不依赖、互不覆盖；既有 `.result` /
 `_stages.txt` / `.stage.loss.txt` 逐位不变。
 
+**2D 阶段预应力龄期演化状态（第四十二批 opt-in）**：当模型启用
+`STAGEEVOL=1` 时，`example_stage.exe <file>.dat --stage-prestress-state`
+另写 `<file>.stage.state.txt`；默认不传该开关不写文件。
+
+```text
+[PRESTRESSSTATE2D]
+NSTATE=2 BASIS=2d_stage
+NOTE=2D 施工阶段 STAGEEVOL=1 预应力龄期演化状态（只读结果段）；...
+STAGE1 T1 P1 SIGMA_CON=1395000000 T0=7 T=7 P=1000000 LOSS=1 PE=1000000 SPE=1395000000 SL6=0
+STAGE2 T1 P1 SIGMA_CON=1395000000 T0=7 T=100 P=1000000 LOSS=0.944836520574 PE=944836.520574 SPE=1318046946.2 SL6=76953053.7986
+```
+
+行首 `STAGE<n>` 是当前阶段，`T<t0阶段> P<出线束号>` 是首次张拉时的稳定
+束键（后续阶段不重复编号为 T2），`T0` 为首次张拉龄期、`T` 为当前阶段龄期，
+`LOSS` 为当前有效比、`PE=P·LOSS`、`SPE`/`SL6` 为当前龄期分项结果。本段只由
+阶段求解器已算出的 `StageResult::prestressStates` 写出，不重新求解；没有
+演化束时写 `ERROR=no_stage_evolve_state`，不造零值。它补充的是逐阶段当前
+状态，不替代 `[PRESTRESSFORCE2D]` 的张拉阶段即时记录。
+
+**2D 阶段预应力龄期演化状态（第四十二批 opt-in）**：当模型启用
+`STAGEEVOL=1` 时，`example_stage.exe <file>.dat --stage-prestress-state`
+另写 `<file>.stage.state.txt`；默认不传该开关不写文件。
+
+```text
+[PRESTRESSSTATE2D]
+NSTATE=2 BASIS=2d_stage
+NOTE=2D 施工阶段 STAGEEVOL=1 预应力龄期演化状态（只读结果段）；...
+STAGE1 T1 P1 SIGMA_CON=1395000000 T0=7 T=7 P=1000000 LOSS=1 PE=1000000 SPE=1395000000 SL6=0
+STAGE2 T1 P1 SIGMA_CON=1395000000 T0=7 T=100 P=1000000 LOSS=0.944836520574 PE=944836.520574 SPE=1318046946.2 SL6=76953053.7986
+```
+
+行首 `STAGE<n>` 是当前阶段，`T<t0阶段> P<出线束号>` 是首次张拉时的稳定
+束键（后续阶段不重复编号为 T2），`T0` 为首次张拉龄期、`T` 为当前阶段龄期，
+`LOSS` 为当前有效比、`PE=P·LOSS`、`SPE`/`SL6` 为当前龄期分项结果。本段只由
+阶段求解器已算出的 `StageResult::prestressStates` 写出，不重新求解；没有
+演化束时写 `ERROR=no_stage_evolve_state`，不造零值。它补充的是逐阶段当前
+状态，不替代 `[PRESTRESSFORCE2D]` 的张拉阶段即时记录。
+
 倒拆分析现在按施工逆序移除荷载、反向激活/钝化单元，并以非线性求解器继承上一倒拆步位移和 cable/strut 状态。线性模型下可得到倒拆状态；非线性模型下为增量反演近似。
 
 ---

@@ -1888,6 +1888,8 @@ struct StageResult3D {
     // 只给 LOSS= 或不写损失时为空——那时内核根本没做分项计算，输出段也
     // 不出现，不拿一堆 0 冒充「各项损失为 0」。
     std::vector<std::tuple<int, PrestressLossResult, double>> prestressLossDetails;
+    // STAGEEVOL=1（opt-in）：本阶段末每束已张拉演化束的当前状态。默认空。
+    std::vector<StagePrestressState> prestressStates;
     // 本阶段施加的徐变等效杆端力（局部坐标，12 分量）。
     // 位移里已经含徐变变形，再按 K·Δu 取内力会把同一批应力算第二遍。
     // 报告用的截面内力要扣掉这一项：静定、均匀 Δφ 时应力增量应为 0。
@@ -1941,6 +1943,8 @@ struct EvolvedStagePrestress3D {
     PrestressLossInput lossInput;
     double ratio = 0.0;
     double tensionTime = 0.0;
+    int tensionStage = 0;
+    PrestressLossResult currentDetail;
 };
 
 // 预检所有阶段束引用的损失表：任一 STAGEEVOL=1 即开启三维龄期演化，并要求
@@ -2276,6 +2280,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             return q;
         };
 
+        std::vector<StagePrestressState> stagePrestressStates;
         if (stageEvolution) {
             if (!(st.time > 0.0))
                 throw std::runtime_error("STAGEEVOL=1 需要所有三维施工阶段设置 TIME>0");
@@ -2320,6 +2325,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             if (std::abs(dPe) > 1e-12)
                 psLoads.push_back(buildPsEquiv(
                     ev.ps, dPe, stag + " 已张拉束龄期演化"));
+            ev.currentDetail = d;
             ev.ratio = newRatio;
         }
         for (const auto& ps : stepPrestresses) {
@@ -2344,8 +2350,27 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                     ev.lossInput = it->second;
                     ev.ratio = ps.loss;
                     ev.tensionTime = st.time;
+                    ev.tensionStage = st.id;
+                    ev.currentDetail = ps.lossDetail;
                     evolvedPrestresses.push_back(ev);
                 }
+            }
+        }
+        if (stageEvolution) {
+            stagePrestressStates.reserve(evolvedPrestresses.size());
+            for (const auto& ev : evolvedPrestresses) {
+                StagePrestressState s;
+                s.stage = st.id;
+                s.tensionStage = ev.tensionStage;
+                s.id = ev.ps.id;
+                s.sigmaCon = ev.lossInput.sigmaCon;
+                s.t0 = ev.tensionTime;
+                s.t = st.time;
+                s.P = ev.ps.P;
+                s.ratio = ev.ratio;
+                s.Pe = ev.ps.P * ev.ratio;
+                s.detail = ev.currentDetail;
+                stagePrestressStates.push_back(s);
             }
         }
 
@@ -2475,6 +2500,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         sr.dm = dm;
         sr.U = U;
         sr.tempProfiles = mc.tempProfiles;
+        sr.prestressStates = std::move(stagePrestressStates);
         for (const auto& e : mc.elements) {
             if (e.type != "CABLE") continue;
             CableStageState3D cs;

@@ -2808,6 +2808,8 @@ struct NLStageResult3D {
     Model3D model;
     std::map<int, double> cableForce;
     std::map<int, double> cableL0;
+    // STAGEEVOL=1（opt-in）：本阶段末每束已张拉演化束的当前状态。默认空。
+    std::vector<StagePrestressState> prestressStates;
     // 键是单元号，值是 i 端、j 端。只含本阶段激活的梁。
     std::map<int, std::pair<BeamEnd3D, BeamEnd3D>> beamEnds;
     // 仅最后一个含索阶段：切线刚度上的活载梁端包络。无索模型不填，避免和线弹性包络重复。
@@ -3039,6 +3041,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                 throw std::runtime_error("非线性阶段 L0= 指向未激活的索 " + std::to_string(eid));
         }
         const std::string stag = "*STAGE " + std::to_string(st.id);
+        std::vector<StagePrestressState> stagePrestressStates;
         if (stageEvolution) {
             if (!(st.time > 0.0))
                 throw std::runtime_error("STAGEEVOL=1 需要所有三维施工阶段设置 TIME>0");
@@ -3077,6 +3080,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             if (std::abs(dPe) > 1e-12)
                 psKeep[++psSeq] = prestressEquivalentLoadsAtPe(
                     m, mc.elements, ev.ps, dPe, stag + " 已张拉束龄期演化");
+            ev.currentDetail = d;
             ev.ratio = newRatio;
         }
         for (const auto& ps : stepPrestresses) {
@@ -3091,8 +3095,27 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                     ev.lossInput = it->second;
                     ev.ratio = ps.loss;
                     ev.tensionTime = st.time;
+                    ev.tensionStage = st.id;
+                    ev.currentDetail = ps.lossDetail;
                     evolvedPrestresses.push_back(ev);
                 }
+            }
+        }
+        if (stageEvolution) {
+            stagePrestressStates.reserve(evolvedPrestresses.size());
+            for (const auto& ev : evolvedPrestresses) {
+                StagePrestressState s;
+                s.stage = st.id;
+                s.tensionStage = ev.tensionStage;
+                s.id = ev.ps.id;
+                s.sigmaCon = ev.lossInput.sigmaCon;
+                s.t0 = ev.tensionTime;
+                s.t = st.time;
+                s.P = ev.ps.P;
+                s.ratio = ev.ratio;
+                s.Pe = ev.ps.P * ev.ratio;
+                s.detail = ev.currentDetail;
+                stagePrestressStates.push_back(s);
             }
         }
         for (const auto& [id, lds] : psKeep) {
@@ -3195,6 +3218,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             mc, nl, (lastStage && hasCable && !m.lanes.empty()) ? &tangent : nullptr);
         NLStageResult3D row;
         row.id = st.id;
+        row.prestressStates = std::move(stagePrestressStates);
         row.newton = r.trace;
         row.converged = tuned && r.converged;
         row.dm = buildDofMap3D(mc);
