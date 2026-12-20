@@ -26,10 +26,17 @@
 > 可按 ELEM 梁链逐节点给偏心（m，向下为正），非空时覆盖 E1/E2/F；只支持
 > `METHOD=TENDON`，点数须为单元数+1。默认不写 PROFILE 时旧路径逐位不变。
 > 回归见 `test_tendon_profile_2d.cpp`。
+> **2026-12-20 3D 阶段束逐节点偏心**：`*STAGE ... PRESTRESS=<elems>:P=<P>:PROFILE=e0,e1,...`
+> 为三维施工阶段等效预张拉增加逐节点竖向偏心（m，形心上方为正，与 E/S 互斥，
+> 点数 = 单元数 + 1）。相邻节点按直线筋段施加 `±Pe·u` 与 `r×±Pe·u`，支持
+> 变高梁、梁节点抛物线采样与非共线折线链；常量 PROFILE 在直梁链上退化为旧
+> `E=`。三维线性与非线性正装共用 `prestressProfileEquivalentLoads3D()`，
+> 生命周期放张/重新激活与 `STAGEEVOL=1` 增量沿用同一组逐节点荷载；旧 `E/S`
+> 输出逐位不变。回归见 `test_3d.cpp` / `test_3d_nl.cpp`。
 
 - 单元：一维/二维/三维桁架（杆）、二维平面应力三角形（CST）、三维四面体（T4）、二维欧拉梁、
   只受拉索（CABLE）、只受压杆（STRUT）。
-- 三维梁格：三维桁架/梁、混合自由度、施工阶段（含阶段调索 `TENSION=` / `L0=`）、预应力、徐变收缩、影响线/面、多车道活载和包络。
+- 三维梁格：三维桁架/梁、混合自由度、施工阶段（含阶段调索 `TENSION=` / `L0=`）、预应力（含阶段束逐节点 `PROFILE=`）、徐变收缩、影响线/面、多车道活载和包络。
 - 三维输入格式：`input_format_3d.md`。
 - 自动测试脚本：`run_tests.ps1`。
 - 多自由度组装：每个节点可带 1~3 个自由度，自动映射到全局自由度编号。
@@ -51,6 +58,7 @@
 - 施工阶段正装分析：`*STAGE`、`*STAGE_LOAD`、`*STAGE_ELEMENT_LOAD`，支持单元激活/钝化；
   阶段预应力 `*STAGE_PRESTRESS`，支座激活/钝化 `*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`；
   阶段预应力生命周期 `PRESTRESS_OFF=` / `PRESTRESS_ON=`（固定有效系数与 `STAGEEVOL=1` 龄期演化阶段束的放张/重新激活，2D/3D 线性与非线性正装均支持，opt-in；放张期间保留理论龄期状态但不施加结构增量，重新激活按当前龄期有效力恢复）；
+  三维阶段束逐节点偏心 `PROFILE=`（线性/非线性等效荷载；常量偏心退化为旧 `E=`，变高/折线按相邻节点直线筋段施加）；
   阶段徐变收缩 `*STAGE_CREEP` / `*STAGE_SHRINKAGE`；
   阶段温度梯度 `*STAGE_TEMP_PROFILE`；
   施工临时荷载卸载 `*STAGE_UNLOAD`。

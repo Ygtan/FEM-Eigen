@@ -1683,6 +1683,292 @@ void test3DStagePrestressLifecycle() {
     }
 }
 
+void test3DStagePrestressProfile() {
+    std::printf("\n[29] 3D 阶段束逐节点 PROFILE 等效荷载\n");
+    auto throws = [](const auto& fn) {
+        try { fn(); return false; }
+        catch (const std::exception&) { return true; }
+    };
+    const double Pe = 1.0e6, e0 = 0.2, e1 = -0.3;
+    auto cantilever = []() {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+        Element3D b;
+        b.id = 1; b.type = "BEAM";
+        b.E = 2.0e11; b.A = 0.01; b.Iy = b.Iz = 0.01;
+        b.J = 1e-4; b.G = 8.0e10; b.n1 = 1; b.n2 = 2;
+        m.elements.push_back(b);
+        for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+        return m;
+    };
+    // 独立按线段端点力 Pe·u 与偏心 r×Pe·u 组装手工节点荷载，作为 oracle。
+    const Vec3 p0(0.0, 0.0, e0), p1(10.0, 0.0, e1);
+    const Vec3 dv = p1 - p0;
+    const double len = dv.norm();
+    const Vec3 u = dv / len;
+    const Vec3 f = u * Pe;
+    const Vec3 r0(0.0, 0.0, e0), r1(0.0, 0.0, e1);
+    const Vec3 m0 = r0.cross(f), m1 = r1.cross(-f);
+
+    Model3D prof = cantilever();
+    Model3D::Stage3D sp;
+    sp.id = 1; sp.activate = {1};
+    Model3D::Prestress3D psp;
+    psp.elems = {1}; psp.P = Pe; psp.loss = 1.0; psp.profile = {e0, e1};
+    sp.prestresses.push_back(psp);
+    prof.stages = {sp};
+
+    Model3D man = cantilever();
+    Model3D::Stage3D sm;
+    sm.id = 1; sm.activate = {1};
+    sm.loads = {
+        {1, 1, f.x()}, {1, 2, f.y()}, {1, 3, f.z()},
+        {1, 4, m0.x()}, {1, 5, m0.y()}, {1, 6, m0.z()},
+        {2, 1, -f.x()}, {2, 2, -f.y()}, {2, 3, -f.z()},
+        {2, 4, m1.x()}, {2, 5, m1.y()}, {2, 6, m1.z()},
+    };
+    man.stages = {sm};
+    const auto rp = solveModel3DStages(prof);
+    const auto rm = solveModel3DStages(man);
+    double du = 0.0;
+    for (std::size_t i = 0; i < rp[0].U.size() && i < rm[0].U.size(); ++i)
+        du = std::max(du, std::abs(rp[0].U[i] - rm[0].U[i]));
+    check("PROFILE 单单元两端偏心位移与手工节点荷载一致", du, 0.0, 1e-10);
+    const auto fp = compute3DFinalStageBeamForces(prof, rp);
+    const auto fm = compute3DFinalStageBeamForces(man, rm);
+    double df = 0.0;
+    for (std::size_t i = 0; i < fp.size() && i < fm.size(); ++i)
+        df = std::max({df, std::abs(fp[i].N - fm[i].N),
+                       std::abs(fp[i].Vy - fm[i].Vy),
+                       std::abs(fp[i].Vz - fm[i].Vz),
+                       std::abs(fp[i].T - fm[i].T),
+                       std::abs(fp[i].My - fm[i].My),
+                       std::abs(fp[i].Mz - fm[i].Mz)});
+    check("PROFILE 单单元两端偏心梁端力与手工节点荷载一致", df, 0.0, 1e-7);
+
+    // 常量 PROFILE 必须与旧 E= 路径逐位同口径。
+    Model3D legacy = prestressBeam(true, -0.5);
+    Model3D::Stage3D sl;
+    sl.id = 1; sl.activate = {1};
+    Model3D::Prestress3D psl;
+    psl.elems = {1}; psl.P = Pe; psl.e = -0.5; psl.loss = 1.0;
+    sl.prestresses.push_back(psl);
+    legacy.stages = {sl};
+    Model3D cp = prestressBeam(true, 0.0);
+    Model3D::Stage3D sc;
+    sc.id = 1; sc.activate = {1};
+    Model3D::Prestress3D psc;
+    psc.elems = {1}; psc.P = Pe; psc.loss = 1.0;
+    psc.profile = {-0.5, -0.5};
+    sc.prestresses.push_back(psc);
+    cp.stages = {sc};
+    const auto rle = solveModel3DStages(legacy);
+    const auto rc = solveModel3DStages(cp);
+    double dconst = 0.0;
+    for (std::size_t i = 0; i < rle[0].U.size() && i < rc[0].U.size(); ++i)
+        dconst = std::max(dconst, std::abs(rle[0].U[i] - rc[0].U[i]));
+    check("常量 PROFILE 与旧 E= 位移一致", dconst, 0.0, 1e-12);
+
+    // 单单元 EN 方向反号：PROFILE 必须按 n1->n2 读取，不能被 x 升序误反转。
+    {
+        Model3D rev;
+        rev.nodes[1] = Vec3(10.0, 0.0, 0.0);
+        rev.nodes[2] = Vec3(0.0, 0.0, 0.0);
+        Element3D rb;
+        rb.id = 1; rb.type = "BEAM";
+        rb.E = 2.0e11; rb.A = 0.01; rb.Iy = rb.Iz = 0.01;
+        rb.J = 1e-4; rb.G = 8.0e10; rb.n1 = 1; rb.n2 = 2;
+        rev.elements.push_back(rb);
+        for (int d = 1; d <= 6; ++d) rev.constraints.push_back({2, d, 0.0, 0.0});
+        Model3D::Stage3D sr;
+        sr.id = 1; sr.activate = {1};
+        Model3D::Prestress3D psr;
+        psr.elems = {1}; psr.P = Pe; psr.loss = 1.0;
+        psr.profile = {e1, e0};   // n1(x=10)->e1，n2(x=0)->e0
+        sr.prestresses.push_back(psr);
+        rev.stages = {sr};
+        const auto rr = solveModel3DStages(rev);
+        double drev = 0.0;
+        for (int k = 0; k < 6; ++k)
+            drev = std::max(drev, std::abs(
+                rr[0].U[rr[0].dm.safeDof(1, k)]
+                - rp[0].U[rp[0].dm.safeDof(2, k)]));
+        check("单单元反向 EN 的 PROFILE 按 n1->n2 与正向模型一致",
+              drev, 0.0, 1e-10);
+    }
+
+    // 多单元非共线链：逐段节点力/力矩累加，不要求梁链共线。
+    auto bent = []() {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(4.0, 0.4, 0.3);
+        m.nodes[3] = Vec3(10.0, 1.0, 0.8);
+        Element3D b1, b2;
+        b1.id = 1; b1.type = "BEAM"; b1.E = 2.0e11; b1.A = 0.01;
+        b1.Iy = b1.Iz = 0.01; b1.J = 1e-4; b1.G = 8.0e10; b1.n1 = 1; b1.n2 = 2;
+        b2 = b1; b2.id = 2; b2.n1 = 3; b2.n2 = 2;   // 第二单元反向连接
+        m.elements = {b1, b2};
+        for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+        return m;
+    };
+    const std::vector<double> eprof{0.15, -0.25, 0.05};
+    const std::array<int, 3> echain{1, 2, 3};
+    Model3D bprof = bent();
+    Model3D::Stage3D bsp; bsp.id = 1; bsp.activate = {1, 2};
+    Model3D::Prestress3D bps; bps.elems = {1, 2}; bps.P = Pe;
+    bps.loss = 1.0; bps.profile = eprof;
+    bsp.prestresses.push_back(bps);
+    bprof.stages = {bsp};
+    std::map<int, std::array<double, 6>> bacc;
+    auto badd = [&](int nd, const Vec3& fv, const Vec3& mv) {
+        auto& a = bacc[nd];
+        a[0] += fv.x(); a[1] += fv.y(); a[2] += fv.z();
+        a[3] += mv.x(); a[4] += mv.y(); a[5] += mv.z();
+    };
+    for (std::size_t k = 0; k < 2; ++k) {
+        const Vec3 bp = bprof.nodes.at(echain[k]) + Vec3(0, 0, eprof[k]);
+        const Vec3 bq = bprof.nodes.at(echain[k + 1]) + Vec3(0, 0, eprof[k + 1]);
+        const Vec3 d = bq - bp;
+        const Vec3 fv = d / d.norm() * Pe;
+        const Vec3 r0(0, 0, eprof[k]), r1(0, 0, eprof[k + 1]);
+        badd(echain[k], fv, r0.cross(fv));
+        badd(echain[k + 1], -fv, r1.cross(-fv));
+    }
+    Model3D bman = bent();
+    Model3D::Stage3D bsm; bsm.id = 1; bsm.activate = {1, 2};
+    for (const auto& [nd, vals] : bacc)
+        for (int d = 0; d < 6; ++d)
+            if (std::abs(vals[static_cast<std::size_t>(d)]) > 1e-18)
+                bsm.loads.push_back({nd, d + 1, vals[static_cast<std::size_t>(d)]});
+    bman.stages = {bsm};
+    const auto rbp = solveModel3DStages(bprof);
+    const auto rbm = solveModel3DStages(bman);
+    double dbent = 0.0;
+    for (std::size_t i = 0; i < rbp[0].U.size() && i < rbm[0].U.size(); ++i)
+        dbent = std::max(dbent, std::abs(rbp[0].U[i] - rbm[0].U[i]));
+    check("非共线多单元 PROFILE 位移与逐段手算节点荷载一致",
+          dbent, 0.0, 1e-9);
+    const auto bfp = compute3DFinalStageBeamForces(bprof, rbp);
+    const auto bfm = compute3DFinalStageBeamForces(bman, rbm);
+    double dbf = 0.0;
+    for (std::size_t i = 0; i < bfp.size() && i < bfm.size(); ++i)
+        dbf = std::max({dbf, std::abs(bfp[i].N - bfm[i].N),
+                        std::abs(bfp[i].Vy - bfm[i].Vy),
+                        std::abs(bfp[i].Vz - bfm[i].Vz),
+                        std::abs(bfp[i].T - bfm[i].T),
+                        std::abs(bfp[i].My - bfm[i].My),
+                        std::abs(bfp[i].Mz - bfm[i].Mz)});
+    check("非共线多单元 PROFILE 梁端力与手算节点荷载一致",
+          dbf, 0.0, 1e-6);
+
+    // 生命周期对 PROFILE 束同样按 ±Pe 精确卸载/恢复。
+    {
+        Model3D plife = prof;
+        Model3D::Stage3D rel, on;
+        rel.id = 2; rel.prestressRelease = {{1, 1}};
+        on.id = 3; on.prestressReactivate = {{1, 1}};
+        plife.stages.push_back(rel);
+        plife.stages.push_back(on);
+        const auto rl = solveModel3DStages(plife);
+        double drel = 0.0, drec = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            const int u1 = rl[0].dm.safeDof(2, k);
+            // 线性阶段 U 是阶段增量：放张增量应为 −U1（累计归零），
+            // 重新激活增量应恢复为 +U1。
+            drel = std::max(drel, std::abs(rl[0].U[u1] + rl[1].U[u1]));
+            drec = std::max(drec, std::abs(rl[2].U[u1] - rl[0].U[u1]));
+        }
+        check("PROFILE 生命周期放张归零、重新激活恢复",
+              rl.size() == 3 ? std::max(drel, drec) : 99.0, 0.0, 1e-12);
+    }
+
+    // 输入解析与负例。
+    const std::string path = "_tmp_stage_profile3d.dat";
+    {
+        std::ofstream f(path);
+        f << "*NODE\n1 0 0 0\n2 10 0 0\n*ET\n1 BEAM\n*MP\n1 E=2e11\n"
+          << "*R\n1 A=0.01 IY=0.01 IZ=0.01 J=1e-4 G=8e10\n"
+          << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*BOUNDARY\n1 1-6 0\n"
+          << "*STAGE\n1 ACTIVE=1 PRESTRESS=1:P=1000000:PROFILE=0.2,-0.3\n*END\n";
+    }
+    Model3D parsed = readModel3D(path);
+    std::remove(path.c_str());
+    check(".dat 解析 PRESTRESS PROFILE 逐节点偏心",
+          parsed.stages.size() == 1 && parsed.stages[0].prestresses.size() == 1
+              && parsed.stages[0].prestresses[0].profile.size() == 2
+              && std::abs(parsed.stages[0].prestresses[0].profile[0] - 0.2) < 1e-12
+              && std::abs(parsed.stages[0].prestresses[0].profile[1] + 0.3) < 1e-12
+              ? 1.0 : 0.0, 1.0, 0.0);
+    auto writePsDat = [&](const std::string& psSpec, bool withLossTable = false) {
+        std::ofstream f(path);
+        f << "*NODE\n1 0 0 0\n2 10 0 0\n*ET\n1 BEAM\n*MP\n1 E=2e11\n"
+          << "*R\n1 A=0.01 IY=0.01 IZ=0.01 J=1e-4 G=8e10\n"
+          << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*BOUNDARY\n1 1-6 0\n";
+        if (withLossTable)
+            f << "*PRESTRESS_LOSS\n"
+              << "1 SIGMA_CON=1395e6 EP=1.95e11 EC=3.45e10 FPK=1860e6 "
+              << "MU=0.25 K=0.0015 THETA=0.2 X=10 DELTA_L=0.006 L=10 "
+              << "T1=15 T2=35 SIGMA_PC4=8e6 SIGMA_PC6=8e6 PSI=1.0 ZETA=0.3 "
+              << "ECS=2e-4 PHI=2.0 RHO=0.005 RHOPS=1.0 POST=1\n";
+        f << "*STAGE\n1 ACTIVE=1 PRESTRESS=" << psSpec << "\n*END\n";
+    };
+    writePsDat("1:P=1000000:PROFILE=0.2,-0.3:LOSS=0.85");
+    Model3D parsedLoss = readModel3D(path);
+    check(".dat PROFILE 与 LOSS= 可组合解析",
+          parsedLoss.stages.size() == 1
+              && parsedLoss.stages[0].prestresses.size() == 1
+              && std::abs(parsedLoss.stages[0].prestresses[0].loss - 0.85) < 1e-12
+              ? 1.0 : 0.0, 1.0, 0.0);
+    writePsDat("1:P=1000000:PROFILE=0.2,-0.3:LOSSREF=1", true);
+    Model3D parsedRef = readModel3D(path);
+    check(".dat PROFILE 与 LOSSREF= 可组合解析",
+          parsedRef.stages.size() == 1
+              && parsedRef.stages[0].prestresses.size() == 1
+              && parsedRef.stages[0].prestresses[0].lossRef == 1
+              ? 1.0 : 0.0, 1.0, 0.0);
+    const std::vector<std::string> badSpecs = {
+        "1:P=1000000:E=0:PROFILE=0.2,-0.3",
+        "1:P=1000000:S=0:PROFILE=0.2,-0.3",
+        "1:PROFILE=0.2,-0.3",
+        "1:P=1000000:PROFILE=0.2,-0.3:PROFILE=0.1,0.1",
+        "1:P=1000000:PROFILE=0.2,-0.3,",
+        "1:P=1000000:PROFILE=0.2,0.3,0.4",
+    };
+    bool badSpecsThrew = true;
+    for (const auto& spec : badSpecs) {
+        writePsDat(spec);
+        if (!throws([&] { Model3D bad = readModel3D(path); }))
+            badSpecsThrew = false;
+    }
+    check("PROFILE 冲突/缺 P/重复/空值/点数错误均在解析期拒绝",
+          badSpecsThrew ? 1.0 : 0.0, 1.0, 0.0);
+    std::remove(path.c_str());
+    {
+        std::ofstream f(path);
+        f << "*NODE\n1 0 0 0\n2 10 0 0\n*ET\n1 BEAM\n*MP\n1 E=2e11\n"
+          << "*R\n1 A=0.01 IY=0.01 IZ=0.01 J=1e-4 G=8e10\n"
+          << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*BOUNDARY\n1 1-6 0\n"
+          << "*STAGE\n1 ACTIVE=1 PRESTRESS=1:P=1000000:E=0:PROFILE=0.2,-0.3\n*END\n";
+    }
+    check("PROFILE 与 E/S 混用显式报错",
+          throws([&] { Model3D bad = readModel3D(path); }) ? 1.0 : 0.0, 1.0, 0.0);
+    std::remove(path.c_str());
+    Model3D badLen = prof;
+    badLen.stages[0].prestresses[0].profile = {0.2};
+    check("PROFILE 点数不等于链节点数显式报错",
+          throws([&] { (void)solveModel3DStages(badLen); }) ? 1.0 : 0.0, 1.0, 0.0);
+    Model3D dupElem = prof;
+    dupElem.stages[0].prestresses[0].elems = {1, 1};
+    dupElem.stages[0].prestresses[0].profile = {0.2, 0.0, -0.3};
+    check("PROFILE 重复 ELEM 显式报错",
+          throws([&] { (void)solveModel3DStages(dupElem); }) ? 1.0 : 0.0, 1.0, 0.0);
+    Model3D gapElem = bprof;
+    gapElem.stages[0].prestresses[0].elems = {1, 99};
+    check("PROFILE 不连续/未激活 ELEM 显式报错",
+          throws([&] { (void)solveModel3DStages(gapElem); }) ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 // ---- 3D 分项预应力损失（JTG 3362-2018 §6.2，2D/3D 共用公式）----
 void test3DPrestressLossSection() {
     std::printf("\n[27] 3D *PRESTRESS_LOSS / LOSSREF（分项损失）\n");
@@ -1938,6 +2224,7 @@ int main() {
         test3DStagePrestress();
         test3DStageCurvedPrestress();
         test3DStagePrestressLifecycle();
+        test3DStagePrestressProfile();
         test3DPrestressLossSection();
         test3DTemperatureProfile();
     } catch (const std::exception& e) {

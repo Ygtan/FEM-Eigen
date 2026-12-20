@@ -2,6 +2,28 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-20（3D 施工阶段束逐节点 PROFILE 等效荷载）
+
+### `PRESTRESS=<elems>:P=<P>:PROFILE=...`
+
+- 3D `Model3D::Prestress3D` 新增 `profile`（逐节点竖向偏心，m，形心上方为正）；
+  输入支持 `PRESTRESS=<elems>:P=<P>:PROFILE=e0,e1,...[:LOSS=...|:LOSSREF=...]`，
+  与 `E/S` 互斥、点数必须为单元数 + 1，并拒绝非有限值、重复/不连续链、
+  非梁/未激活单元与零长度筋段。旧位置模式与 `E/S` 关键字模式保持逐位不变。
+- 新增共用函数 `prestressProfileEquivalentLoads3D()`：相邻梁节点之间按直线筋段
+  施加端点力 `±Pe·u` 与关于梁节点的力矩 `r×±Pe·u`，中间节点累加前后两段。
+  三维线性 `solveModel3DStages()` 与非线性 `solveModel3DStagesNonlinear()` 共用
+  同一公式；支持变高梁、梁节点抛物线采样与非共线折线链，常量 PROFILE 在直梁
+  链上退化为旧 `E=`。生命周期放张/重新激活及 `STAGEEVOL=1` 龄期增量沿用同一
+  组 PROFILE 逐节点荷载。
+- 链方向：多单元链从首列出单元的自由端沿 ELEM 列表顺序；单单元链按 `EN`
+  的 `n1→n2` 读取，避免两端不等偏心首尾接反。文档同步至
+  `input_format_3d.md`「阶段预应力」与 `USER_MANUAL.md` §9.7。
+- 回归：`test_3d` **185/185**（单单元两端偏心对拍、非共线多单元逐段手算、
+  常量 PROFILE=旧 E=、生命周期归零/恢复、反向单 EN、解析与负例）、
+  `test_3d_nl` **122/122**（线性/非线性共用公式与三维非线性非共线多单元对拍）、
+  `test_2d` **196/196** 保持通过。
+
 ## 2026-12-18（3D 多车道完整状态影响线可追溯）
 
 ### `--live-state-influence` 输出车道节点链

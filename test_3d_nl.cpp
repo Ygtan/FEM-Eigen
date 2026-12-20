@@ -1291,6 +1291,128 @@ void testNonlinearStagePrestress() {
         check("三维非线性曲线束重新激活恢复上拱", uz3, uz1, 1e-5);
     }
 
+    // 非线性全量平衡的逐节点 PROFILE：与手工节点荷载、旧 E= 路径对拍。
+    auto cantilever = []() {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+        Element3D b;
+        b.id = 1; b.type = "BEAM"; b.E = 2.0e11; b.A = 0.01;
+        b.Iy = b.Iz = 0.01; b.J = 1e-4; b.G = 8.0e10; b.n1 = 1; b.n2 = 2;
+        m.elements.push_back(b);
+        for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+        return m;
+    };
+    const double e0 = 0.2, e1 = -0.3;
+    const Vec3 p0(0.0, 0.0, e0), p1(10.0, 0.0, e1);
+    const Vec3 dv = p1 - p0;
+    const Vec3 u = dv / dv.norm();
+    const Vec3 f = u * Pe;
+    const Vec3 r0(0.0, 0.0, e0), r1(0.0, 0.0, e1);
+    const Vec3 m0 = r0.cross(f), m1 = r1.cross(-f);
+    Model3D profM = cantilever();
+    Model3D::Stage3D sp;
+    sp.id = 1; sp.activate = {1};
+    Model3D::Prestress3D psp;
+    psp.elems = {1}; psp.P = Pe; psp.loss = 1.0; psp.profile = {e0, e1};
+    sp.prestresses.push_back(psp);
+    profM.stages = {sp};
+    Model3D manM = cantilever();
+    Model3D::Stage3D sm;
+    sm.id = 1; sm.activate = {1};
+    sm.loads = {
+        {1, 1, f.x()}, {1, 2, f.y()}, {1, 3, f.z()},
+        {1, 4, m0.x()}, {1, 5, m0.y()}, {1, 6, m0.z()},
+        {2, 1, -f.x()}, {2, 2, -f.y()}, {2, 3, -f.z()},
+        {2, 4, m1.x()}, {2, 5, m1.y()}, {2, 6, m1.z()},
+    };
+    manM.stages = {sm};
+    const auto rprof = solveModel3DStagesNonlinear(profM, nl);
+    const auto rman = solveModel3DStagesNonlinear(manM, nl);
+    double dprof = 0.0;
+    for (std::size_t k = 0; k < rprof[0].u.size() && k < rman[0].u.size(); ++k)
+        dprof = std::max(dprof, std::abs(rprof[0].u[k] - rman[0].u[k]));
+    check("三维非线性 PROFILE 位移与手工节点荷载一致",
+          rprof[0].converged && rman[0].converged ? dprof : 99.0, 0.0, 1e-9);
+
+    Model3D legM = cantilever();
+    Model3D::Stage3D sl;
+    sl.id = 1; sl.activate = {1};
+    Model3D::Prestress3D psl;
+    psl.elems = {1}; psl.P = Pe; psl.e = -0.5; psl.loss = 1.0;
+    sl.prestresses.push_back(psl);
+    legM.stages = {sl};
+    Model3D cpM = cantilever();
+    Model3D::Stage3D sc;
+    sc.id = 1; sc.activate = {1};
+    Model3D::Prestress3D psc;
+    psc.elems = {1}; psc.P = Pe; psc.loss = 1.0;
+    psc.profile = {-0.5, -0.5};
+    sc.prestresses.push_back(psc);
+    cpM.stages = {sc};
+    const auto rleg = solveModel3DStagesNonlinear(legM, nl);
+    const auto rcp = solveModel3DStagesNonlinear(cpM, nl);
+    double dconst = 0.0;
+    for (std::size_t k = 0; k < rleg[0].u.size() && k < rcp[0].u.size(); ++k)
+        dconst = std::max(dconst, std::abs(rleg[0].u[k] - rcp[0].u[k]));
+    check("三维非线性常量 PROFILE 与旧 E= 位移一致",
+          rleg[0].converged && rcp[0].converged ? dconst : 99.0, 0.0, 1e-11);
+
+    // 非线性全量平衡的多单元非共线 PROFILE：与逐段手算节点荷载一致。
+    auto bent = []() {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(4.0, 0.4, 0.3);
+        m.nodes[3] = Vec3(10.0, 1.0, 0.8);
+        Element3D b1, b2;
+        b1.id = 1; b1.type = "BEAM"; b1.E = 2.0e11; b1.A = 0.01;
+        b1.Iy = b1.Iz = 0.01; b1.J = 1e-4; b1.G = 8.0e10;
+        b1.n1 = 1; b1.n2 = 2;
+        b2 = b1; b2.id = 2; b2.n1 = 3; b2.n2 = 2;
+        m.elements = {b1, b2};
+        for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+        return m;
+    };
+    const std::vector<double> ep{0.15, -0.25, 0.05};
+    const std::array<int, 3> chain{1, 2, 3};
+    Model3D bp = bent();
+    Model3D::Stage3D sbp;
+    sbp.id = 1; sbp.activate = {1, 2};
+    Model3D::Prestress3D psp2;
+    psp2.elems = {1, 2}; psp2.P = Pe; psp2.loss = 1.0; psp2.profile = ep;
+    sbp.prestresses.push_back(psp2);
+    bp.stages = {sbp};
+    std::map<int, std::array<double, 6>> acc;
+    auto addBent = [&](int nd, const Vec3& fv, const Vec3& mv) {
+        auto& a = acc[nd];
+        a[0] += fv.x(); a[1] += fv.y(); a[2] += fv.z();
+        a[3] += mv.x(); a[4] += mv.y(); a[5] += mv.z();
+    };
+    for (std::size_t k = 0; k < 2; ++k) {
+        const Vec3 p = bp.nodes.at(chain[k]) + Vec3(0, 0, ep[k]);
+        const Vec3 q = bp.nodes.at(chain[k + 1]) + Vec3(0, 0, ep[k + 1]);
+        const Vec3 d = q - p;
+        const Vec3 fv = d / d.norm() * Pe;
+        const Vec3 r0(0, 0, ep[k]), r1(0, 0, ep[k + 1]);
+        addBent(chain[k], fv, r0.cross(fv));
+        addBent(chain[k + 1], -fv, r1.cross(-fv));
+    }
+    Model3D bm = bent();
+    Model3D::Stage3D sbm;
+    sbm.id = 1; sbm.activate = {1, 2};
+    for (const auto& [nd, vals] : acc)
+        for (int d = 0; d < 6; ++d)
+            if (std::abs(vals[static_cast<std::size_t>(d)]) > 1e-18)
+                sbm.loads.push_back({nd, d + 1, vals[static_cast<std::size_t>(d)]});
+    bm.stages = {sbm};
+    const auto rbp = solveModel3DStagesNonlinear(bp, nl);
+    const auto rbm = solveModel3DStagesNonlinear(bm, nl);
+    double dbent = 0.0;
+    for (std::size_t k = 0; k < rbp[0].u.size() && k < rbm[0].u.size(); ++k)
+        dbent = std::max(dbent, std::abs(rbp[0].u[k] - rbm[0].u[k]));
+    check("三维非线性非共线多单元 PROFILE 与手工节点荷载一致",
+          rbp[0].converged && rbm[0].converged ? dbent : 99.0, 0.0, 1e-8);
+
     auto nlThrow = [&](Model3D bad, const std::string& name) {
         bool threw = false;
         try { (void)solveModel3DStagesNonlinear(bad, nl); }

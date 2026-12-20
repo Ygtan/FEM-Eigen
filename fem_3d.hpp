@@ -446,6 +446,10 @@ struct Model3D {
         double P = 0.0;
         double e = 0.0;
         double s = 0.0;              // 矢高（m，向上为正；0 = 直线筋）
+        // 逐节点竖向偏心（m，向上为正，按 ELEM 链方向；空=用 e/s）。
+        // 多单元链：从首列出单元不与第二单元共用的自由端出发，沿 ELEM 列表
+        // 顺序逐节点；单单元：第 0 个值对应 EN 的 n1、最后对应 n2。
+        std::vector<double> profile;
         double loss = 1.0;
         bool lossGiven = false;      // 是否显式写过 LOSS=（用于与 LOSSREF 互斥）
         int lossRef = 0;             // >0：引用 m.prestressLosses[lossRef]
@@ -1973,6 +1977,120 @@ inline bool stagePrestressAgeEvolution3D(const Model3D& m) {
     return used;
 }
 
+// 逐节点竖向偏心 PROFILE 的等效节点荷载（线性/非线性阶段共用）。
+//
+// 线形语义：ELEM 严格按首尾连续的链顺序给出，PROFILE 的第 k 个值对应链第
+// k 个梁节点的竖向偏心（m，形心上方为正）。多单元链从首列出单元的自由端出发；
+// 单单元从 n1 到 n2（与单元自身方向一致）。每个相邻节点间的筋段按直线处理，
+// 端点力 Pe·u 与对梁节点的力矩 r×Pe·u 叠加；因此：
+//   * 常量 PROFILE=[e,e,...] 与旧 E= 的两端轴压+端弯矩完全一致；
+//   * 任意变高/折线（含抛物线采样）可表达，且不要求单元链共线；
+//   * 同一函数同时供线性增量求解与非线性全量平衡使用，符号口径一致。
+inline std::vector<std::tuple<int, int, double>> prestressProfileEquivalentLoads3D(
+        const Model3D& m, const std::vector<Element3D>& active,
+        const Model3D::Prestress3D& ps, double Pe, const std::string& ptag) {
+    if (ps.profile.empty())
+        throw std::runtime_error(ptag + " 没有 PROFILE");
+    if (ps.e != 0.0 || ps.s != 0.0)
+        throw std::runtime_error(ptag + " 的 PROFILE 与 E/S 互斥");
+    if (ps.elems.empty())
+        throw std::runtime_error(ptag + " 没有 ELEM 列表");
+    if (ps.profile.size() != ps.elems.size() + 1)
+        throw std::runtime_error(
+            ptag + " 的 PROFILE 点数必须等于 ELEM 链节点数（单元数+1）");
+    for (double v : ps.profile)
+        if (!std::isfinite(v))
+            throw std::runtime_error(ptag + " 的 PROFILE 含非有限偏心距");
+    // 不允许重复单元；否则链长度/节点映射没有唯一含义。
+    std::set<int> seenElem;
+    for (int eid : ps.elems)
+        if (!seenElem.insert(eid).second)
+            throw std::runtime_error(ptag + " 的 ELEM 有重复单元 " + std::to_string(eid));
+    auto elemIn = [&](int id) -> const Element3D* {
+        for (const auto& e : active) if (e.id == id) return &e;
+        return nullptr;
+    };
+    std::vector<const Element3D*> edges;
+    edges.reserve(ps.elems.size());
+    for (int eid : ps.elems) {
+        const Element3D* e = elemIn(eid);
+        if (!e)
+            throw std::runtime_error(ptag + " 引用了本阶段未激活的单元 "
+                                     + std::to_string(eid));
+        if (e->type != "BEAM" && e->type != "BEAM7")
+            throw std::runtime_error(ptag + " 只能施加到梁单元（单元 "
+                                     + std::to_string(eid) + " 不是梁）");
+        if (e->n1 == e->n2)
+            throw std::runtime_error(ptag + " 的单元 " + std::to_string(eid)
+                                     + " 两端节点相同，无法形成 PROFILE 链");
+        edges.push_back(e);
+    }
+    // ELEM 必须按链序给出；用前两条单元固定首端朝向，再逐条向后走。
+    int a = edges[0]->n1, b = edges[0]->n2;
+    if (edges.size() >= 2) {
+        const Element3D* e1 = edges[1];
+        const bool e1_at_b = (e1->n1 == b || e1->n2 == b);
+        const bool e1_at_a = (e1->n1 == a || e1->n2 == a);
+        if (!e1_at_b && e1_at_a) std::swap(a, b);
+        else if (!e1_at_b && !e1_at_a)
+            throw std::runtime_error(
+                ptag + " 的 ELEM 必须按连续链顺序给出（PROFILE 逐节点对应）");
+    }
+    std::vector<int> chain{a, b};
+    std::set<int> usedNodes{a, b};
+    for (std::size_t i = 1; i < edges.size(); ++i) {
+        const Element3D* e = edges[i];
+        const int prev = chain.back();
+        int next = 0;
+        if (e->n1 == prev) next = e->n2;
+        else if (e->n2 == prev) next = e->n1;
+        else
+            throw std::runtime_error(
+                ptag + " 的 ELEM 必须按连续链顺序给出（PROFILE 逐节点对应）");
+        if (!usedNodes.insert(next).second)
+            throw std::runtime_error(ptag + " 的 ELEM 链出现重复节点或闭环");
+        chain.push_back(next);
+    }
+    auto nodeAt = [&](int id) -> const Vec3& {
+        auto it = m.nodes.find(id);
+        if (it == m.nodes.end())
+            throw std::runtime_error(ptag + " 引用了不存在的节点 " + std::to_string(id));
+        return it->second;
+    };
+    std::map<int, std::array<double, 6>> acc;
+    auto addAt = [&](int node, const Vec3& f, const Vec3& mom) {
+        auto it = acc.find(node);
+        if (it == acc.end())
+            it = acc.emplace(node, std::array<double, 6>{}).first;
+        it->second[0] += f.x(); it->second[1] += f.y(); it->second[2] += f.z();
+        it->second[3] += mom.x(); it->second[4] += mom.y(); it->second[5] += mom.z();
+    };
+    for (std::size_t k = 0; k < edges.size(); ++k) {
+        const Vec3 bp = nodeAt(chain[k]);
+        const Vec3 bq = nodeAt(chain[k + 1]);
+        const Vec3 pt(bp.x(), bp.y(), bp.z() + ps.profile[k]);
+        const Vec3 qt(bq.x(), bq.y(), bq.z() + ps.profile[k + 1]);
+        const Vec3 d = qt - pt;
+        const double len = d.norm();
+        if (len <= 1e-12)
+            throw std::runtime_error(ptag + " 的 PROFILE 相邻节点重合或筋段长度为零");
+        const Vec3 u = d / len;
+        const Vec3 f = u * Pe;
+        const Vec3 r0(0.0, 0.0, ps.profile[k]);
+        const Vec3 r1(0.0, 0.0, ps.profile[k + 1]);
+        addAt(chain[k], f, r0.cross(f));
+        addAt(chain[k + 1], -f, r1.cross(-f));
+    }
+    std::vector<std::tuple<int, int, double>> out;
+    for (const auto& [node, vals] : acc) {
+        for (int dof = 0; dof < 6; ++dof) {
+            if (std::abs(vals[static_cast<std::size_t>(dof)]) > 1e-18)
+                out.push_back({node, dof + 1, vals[static_cast<std::size_t>(dof)]});
+        }
+    }
+    return out;
+}
+
 inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                                                      int tensionRounds = 6,
                                                      double tensionTol = 1e-4) {
@@ -2209,11 +2327,18 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             double mx = 0, my = 0, mz = 0;   // 偏心弯矩（i 端 +，j 端 −）
             double tz = 0.0;                 // 锚固切线竖向力（i、j 端都 +tz）
             std::vector<std::pair<int, double>> distFz;  // 均布竖向荷载节点化
+            std::vector<std::tuple<int, int, double>> extraLoads; // PROFILE 逐节点荷载
         };
         auto buildPsEquiv = [&](const Model3D::Prestress3D& ps, double Pe,
                                 const std::string& ptag) -> PsEquiv {
             if (ps.elems.empty())
                 throw std::runtime_error(ptag + " 没有 ELEM 列表");
+            if (!ps.profile.empty()) {
+                PsEquiv q;
+                q.extraLoads = prestressProfileEquivalentLoads3D(
+                    m, mc.elements, ps, Pe, ptag);
+                return q;
+            }
             // 链校验：都是 BEAM/BEAM7、都在本阶段激活、首尾相接成一条开链。
             std::map<int, int> deg;
             for (int eid : ps.elems) {
@@ -2495,24 +2620,28 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             // 不会落到无效 dof 上；曲线筋的均布节点化会作用到链的中间节点，
             // 那些节点只加竖向力（dof 3），梁节点必有该自由度。
             for (const auto& q : psLoads) {
-                mcs.loads.push_back({q.ni, 1,  q.fx});
-                mcs.loads.push_back({q.ni, 2,  q.fy});
-                mcs.loads.push_back({q.ni, 3,  q.fz});
-                mcs.loads.push_back({q.ni, 4,  q.mx});
-                mcs.loads.push_back({q.ni, 5,  q.my});
-                mcs.loads.push_back({q.ni, 6,  q.mz});
-                mcs.loads.push_back({q.nj, 1, -q.fx});
-                mcs.loads.push_back({q.nj, 2, -q.fy});
-                mcs.loads.push_back({q.nj, 3, -q.fz});
-                mcs.loads.push_back({q.nj, 4, -q.mx});
-                mcs.loads.push_back({q.nj, 5, -q.my});
-                mcs.loads.push_back({q.nj, 6, -q.mz});
-                if (q.tz != 0.0) {
-                    mcs.loads.push_back({q.ni, 3, q.tz});
-                    mcs.loads.push_back({q.nj, 3, q.tz});
+                if (q.ni != 0 && q.nj != 0) {
+                    mcs.loads.push_back({q.ni, 1,  q.fx});
+                    mcs.loads.push_back({q.ni, 2,  q.fy});
+                    mcs.loads.push_back({q.ni, 3,  q.fz});
+                    mcs.loads.push_back({q.ni, 4,  q.mx});
+                    mcs.loads.push_back({q.ni, 5,  q.my});
+                    mcs.loads.push_back({q.ni, 6,  q.mz});
+                    mcs.loads.push_back({q.nj, 1, -q.fx});
+                    mcs.loads.push_back({q.nj, 2, -q.fy});
+                    mcs.loads.push_back({q.nj, 3, -q.fz});
+                    mcs.loads.push_back({q.nj, 4, -q.mx});
+                    mcs.loads.push_back({q.nj, 5, -q.my});
+                    mcs.loads.push_back({q.nj, 6, -q.mz});
+                    if (q.tz != 0.0) {
+                        mcs.loads.push_back({q.ni, 3, q.tz});
+                        mcs.loads.push_back({q.nj, 3, q.tz});
+                    }
+                    for (const auto& [nd, f] : q.distFz)
+                        mcs.loads.push_back({nd, 3, f});
                 }
-                for (const auto& [nd, f] : q.distFz)
-                    mcs.loads.push_back({nd, 3, f});
+                for (const auto& [nd, dof, val] : q.extraLoads)
+                    mcs.loads.push_back({nd, dof, val});
             }
             // K0COUPLE 开启后徐变 relaxation 只由 Eeff(φκ) 承担；旧 DPHI 等效荷载
             // 必须关闭，否则同一份应力会被 χφ 与 Δφ 各松弛一次（双计）。
@@ -4611,6 +4740,7 @@ inline Model3D readModel3D(const std::string& path) {
                         //     PRESTRESS=<elems>:<P>:<e>[:<loss>]
                         //   关键字模式（曲线筋用；S 为矢高，S=0 亦退化为直线筋）：
                         //     PRESTRESS=<elems>:P=<P>:E=<e>[:S=<矢高>][:LOSS=<loss>|:LOSSREF=<编号>]
+                        //     PRESTRESS=<elems>:P=<P>:PROFILE=<e0,e1,...>[:LOSS=...|:LOSSREF=...]
                         //   LOSS= 与 LOSSREF= 互斥：前者把总损失打包成一个比值，
                         //   后者引用 *PRESTRESS_LOSS 表按 JTG 3362-2018 §6.2 分项算。
                         //   elems：a-b 范围或逗号列表（连续梁单元，首尾即锚固端）
@@ -4624,7 +4754,8 @@ inline Model3D readModel3D(const std::string& path) {
                             throw std::runtime_error(
                                 "三维 *STAGE 的 PRESTRESS= 需要写成 "
                                 "<单元列表>:<P>:<e>[:<loss>] 或 "
-                                "<单元列表>:P=...:E=...[:S=...][:LOSS=...]，收到「"
+                                "<单元列表>:P=...:(E=...[:S=...]|PROFILE=...)"
+                                "[:LOSS=...|:LOSSREF=...]，收到「"
                                 + body + "」");
                         const std::string elemsStr = body.substr(0, c1);
                         const std::string valStr = body.substr(c1 + 1);
@@ -4644,9 +4775,10 @@ inline Model3D readModel3D(const std::string& path) {
                             ps.loss = (parts.size() == 3) ? std::stod(parts[2]) : 1.0;
                             ps.lossGiven = (parts.size() == 3);
                         } else {
-                            // 关键字模式：P=...:E=...[:S=...][:LOSS=... | :LOSSREF=<编号>]
+                            // 关键字模式：P=...:(E=...[S=...] | PROFILE=...)[...]
                             std::stringstream vs(valStr); std::string tok;
-                            bool hasP = false, hasE = false, hasLossRef = false;
+                            bool hasP = false, hasE = false, hasS = false;
+                            bool hasProfile = false, hasLossRef = false;
                             while (std::getline(vs, tok, ':')) {
                                 if (tok.empty()) continue;
                                 const std::size_t eq = tok.find('=');
@@ -4661,18 +4793,46 @@ inline Model3D readModel3D(const std::string& path) {
                                     hasLossRef = true;
                                     continue;
                                 }
+                                if (key == "PROFILE") {
+                                    if (hasProfile)
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 PROFILE 只能给一次");
+                                    if (val.empty() || val.front() == ',' || val.back() == ',')
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 PROFILE 含空值");
+                                    std::stringstream pv(val);
+                                    std::string part;
+                                    while (std::getline(pv, part, ',')) {
+                                        if (part.empty())
+                                            throw std::runtime_error(
+                                                "三维 *STAGE 的 PRESTRESS= 的 PROFILE 含空值");
+                                        const double ev = std::stod(part);
+                                        if (!std::isfinite(ev))
+                                            throw std::runtime_error(
+                                                "三维 *STAGE 的 PRESTRESS= 的 PROFILE 含非有限偏心距");
+                                        ps.profile.push_back(ev);
+                                    }
+                                    if (ps.profile.empty())
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 PROFILE 不能为空");
+                                    hasProfile = true;
+                                    continue;
+                                }
                                 const double v = std::stod(val);
                                 if (key == "P")      { ps.P = v; hasP = true; }
                                 else if (key == "E") { ps.e = v; hasE = true; }
-                                else if (key == "S") { ps.s = v; }
+                                else if (key == "S") { ps.s = v; hasS = true; }
                                 else if (key == "LOSS") { ps.loss = v; ps.lossGiven = true; }
                                 else throw std::runtime_error(
                                     "三维 *STAGE 的 PRESTRESS= 未知关键字「" + key
-                                    + "」（支持 P/E/S/LOSS/LOSSREF）");
+                                    + "」（支持 P/E/S/PROFILE/LOSS/LOSSREF）");
                             }
-                            if (!hasP || !hasE)
+                            if (!hasP || (!hasE && !hasProfile))
                                 throw std::runtime_error(
-                                    "三维 *STAGE 的 PRESTRESS= 关键字模式必须含 P= 与 E=");
+                                    "三维 *STAGE 的 PRESTRESS= 关键字模式必须含 P= 与 E= 或 PROFILE=");
+                            if (hasProfile && (hasE || hasS))
+                                throw std::runtime_error(
+                                    "三维 *STAGE 的 PRESTRESS= 的 PROFILE 与 E/S 互斥");
                             if (ps.lossGiven && hasLossRef)
                                 throw std::runtime_error(
                                     "三维 *STAGE 的 PRESTRESS= 的 LOSS 与 LOSSREF "
@@ -4693,6 +4853,14 @@ inline Model3D readModel3D(const std::string& path) {
                                 ps.elems.push_back(std::stoi(tok));
                             }
                         }
+                        if (ps.elems.empty())
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 PRESTRESS= 缺少有效单元列表");
+                        if (!ps.profile.empty()
+                                && ps.profile.size() != ps.elems.size() + 1)
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 PRESTRESS= 的 PROFILE 点数必须等于"
+                                " ELEM 链节点数（单元数+1）");
                         st.prestresses.push_back(ps);
                     } else if (kv.rfind("PRESTRESS_OFF=",0)==0
                             || kv.rfind("PRESTRESS_ON=",0)==0) {

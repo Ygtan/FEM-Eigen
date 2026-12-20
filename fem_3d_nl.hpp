@@ -2691,6 +2691,8 @@ inline CompletionStateResult3D solveCompletionState3D(Model3D m,
 inline std::vector<std::tuple<int, int, double>> prestressEquivalentLoadsAtPe(
         const Model3D& m, const std::vector<Element3D>& active,
         const Model3D::Prestress3D& ps, double Pe, const std::string& ptag) {
+    if (!ps.profile.empty())
+        return prestressProfileEquivalentLoads3D(m, active, ps, Pe, ptag);
     auto elemIn = [&](int id) -> const Element3D* {
         for (const auto& e : active) if (e.id == id) return &e;
         return nullptr;
