@@ -1583,6 +1583,32 @@ Model2D readModel2D(const std::string& path) {
             if (it != p.end()) st.deactivate = detail::parseIntList(it->second);
             it = p.find("TIME");
             if (it != p.end()) st.time = std::stod(it->second);
+            auto parseLifecycleRefs = [&](const std::string& text, const char* key,
+                                          std::vector<std::pair<int, int>>& out) {
+                std::stringstream ls(text);
+                std::string tok;
+                while (std::getline(ls, tok, ',')) {
+                    if (tok.empty()) continue;
+                    const std::size_t c = tok.find(':');
+                    if (c == std::string::npos)
+                        throw std::runtime_error(std::string("*STAGE 的 ") + key
+                            + " 需要写成 <张拉阶段>:<束号>，收到「" + tok + "」");
+                    int ts = std::stoi(tok.substr(0, c));
+                    int tid = std::stoi(tok.substr(c + 1));
+                    if (ts <= 0 || tid <= 0)
+                        throw std::runtime_error(std::string("*STAGE 的 ") + key
+                            + " 阶段号与束号必须为正整数");
+                    const auto ref = std::make_pair(ts, tid);
+                    if (std::find(out.begin(), out.end(), ref) != out.end())
+                        throw std::runtime_error(std::string("*STAGE 的 ") + key
+                            + " 重复引用阶段束 " + tok);
+                    out.push_back(ref);
+                }
+            };
+            it = p.find("PRESTRESS_OFF");
+            if (it != p.end()) parseLifecycleRefs(it->second, "PRESTRESS_OFF", st.prestressRelease);
+            it = p.find("PRESTRESS_ON");
+            if (it != p.end()) parseLifecycleRefs(it->second, "PRESTRESS_ON", st.prestressReactivate);
             m.stages.push_back(st);
         } else if (section == "*STAGE_LOAD") {
             int stageId = 0;
@@ -3191,6 +3217,35 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         }
     }
 
+    bool anyLifecycle = false;
+    for (const auto& st : stages)
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+            anyLifecycle = true;
+            break;
+        }
+    if (anyLifecycle && stageEvolution)
+        throw std::runtime_error(
+            "2D STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
+    if (anyLifecycle && m.analysisType == "NONLINEAR")
+        throw std::runtime_error(
+            "2D 非线性施工阶段暂不支持预应力放张/重新激活；请使用线性阶段求解");
+    if (anyLifecycle) {
+        for (const auto& st : stages)
+            for (const auto& ps : st.prestresses)
+                if (ps.method == "TENDON" || !ps.profile.empty())
+                    throw std::runtime_error(
+                        "2D 阶段预应力放张/重新激活仅支持固定有效系数的 EQUIV 等效预张拉，"
+                        "不支持 TENDON 或 PROFILE 阶段束");
+    }
+    struct LifecyclePrestress2D {
+        Model2D::Prestress ps;
+        double Pe = 0.0;
+        bool active = true;
+        std::vector<Model2D::Load> loads;
+        std::vector<Model2D::ElemLoad> elemLoads;
+    };
+    std::map<std::pair<int, int>, LifecyclePrestress2D> lifecyclePrestresses;
+
     for (const auto& st : stages) {
         for (int id : st.activate) {
             bool found = false;
@@ -3240,10 +3295,79 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         cumulativeElemLoads.insert(cumulativeElemLoads.end(), st.elemLoads.begin(), st.elemLoads.end());
         mc.loads = cumulativeLoads;
         mc.elemLoads = cumulativeElemLoads;
+        // 阶段束生命周期：放张施加 -Pe、重新激活施加 +Pe（固定有效系数）。
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+            auto validateRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                    const char* key) {
+                for (std::size_t i = 0; i < refs.size(); ++i) {
+                    const auto& ref = refs[i];
+                    if (ref.first <= 0 || ref.second <= 0)
+                        throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                            + " 的 " + key + " 阶段号与束号必须为正整数");
+                    if (ref.first >= st.id)
+                        throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                            + " 的 " + key + " 只能引用更早阶段的束："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    if (std::find(refs.begin(), refs.begin() + i, ref) != refs.begin() + i)
+                        throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                            + " 的 " + key + " 重复引用阶段束 "
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                }
+            };
+            validateRefs(st.prestressRelease, "PRESTRESS_OFF");
+            validateRefs(st.prestressReactivate, "PRESTRESS_ON");
+            for (const auto& ref : st.prestressRelease)
+                if (std::find(st.prestressReactivate.begin(), st.prestressReactivate.end(), ref)
+                        != st.prestressReactivate.end())
+                    throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                        + " 不能在同一阶段同时放张和重新激活同一阶段束 "
+                        + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+            auto applyRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                 bool release) {
+                for (const auto& ref : refs) {
+                    auto it = lifecyclePrestresses.find(ref);
+                    if (it == lifecyclePrestresses.end())
+                        throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                            + " 的阶段束引用不存在：" + std::to_string(ref.first) + ":"
+                            + std::to_string(ref.second));
+                    if (release && !it->second.active)
+                        throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                            + " 放张的阶段束已处于放张状态：" + std::to_string(ref.first)
+                            + ":" + std::to_string(ref.second));
+                    if (!release && it->second.active)
+                        throw std::runtime_error(std::string("*STAGE ") + std::to_string(st.id)
+                            + " 重新激活的阶段束尚未放张：" + std::to_string(ref.first)
+                            + ":" + std::to_string(ref.second));
+                    for (int eid : it->second.ps.elems) {
+                        bool elemActive = false;
+                        for (const auto& e : mc.elements)
+                            if (e.id == eid) { elemActive = true; break; }
+                        if (!elemActive)
+                            throw std::runtime_error(
+                                std::string("*STAGE ") + std::to_string(st.id)
+                                + (release ? " 放张" : " 重新激活")
+                                + "阶段束引用的单元在本阶段未激活：" + std::to_string(eid));
+                    }
+                    const double sign = release ? -1.0 : 1.0;
+                    for (const auto& ld : it->second.loads)
+                        mc.loads.push_back({ld.node, ld.dof, sign * ld.value});
+                    for (const auto& el : it->second.elemLoads)
+                        mc.elemLoads.push_back({el.elem, el.dir, sign * el.q1, sign * el.q2});
+                    it->second.active = !release;
+                }
+            };
+            applyRefs(st.prestressRelease, true);
+            applyRefs(st.prestressReactivate, false);
+        }
         if (stageEvolution)
             mc.prestresses.clear();
-        else
+        else {
             mc.prestresses = st.prestresses;
+            // 与 .dat 读取口径一致：阶段束按输入顺序从 1 编号。程序化构造
+            // 默认 id=0，若不规范化，放张/重新激活引用 (阶段, 束号) 会对不上。
+            for (std::size_t k = 0; k < mc.prestresses.size(); ++k)
+                mc.prestresses[k].id = static_cast<int>(k) + 1;
+        }
         // 本阶段是否走"按时变曲线逐阶段 AEMM"路径。
         bool creepByAge = false;
         if (st.time > 0.0 && (m.creepModel != "CURVE" || !m.creepCurve.points.empty())) {
@@ -3484,6 +3608,26 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
             }
         } else if (!mc.prestresses.empty()) {
             processPrestress(mc);
+            if (!stageEvolution) {
+                for (std::size_t k = 0; k < st.prestresses.size(); ++k) {
+                    const int psId = static_cast<int>(k) + 1;
+                    const auto& ps = mc.prestresses[k];
+                    const double Pe = mc.prestressForces[k].Pe;
+                    Model2D scratch = mc;
+                    scratch.loads.clear();
+                    scratch.elemLoads.clear();
+                    scratch.prestresses.clear();
+                    applyEquivPrestressLoads2D(scratch, ps, Pe);
+                    LifecyclePrestress2D rec;
+                    rec.ps = ps;
+                    rec.ps.id = psId;
+                    rec.Pe = Pe;
+                    rec.active = true;
+                    rec.loads = scratch.loads;
+                    rec.elemLoads = scratch.elemLoads;
+                    lifecyclePrestresses[{st.id, psId}] = rec;
+                }
+            }
         }
 
         if (st.time > 0.0)
@@ -4224,6 +4368,11 @@ std::vector<StageResult> solveModel2DStagesBackward(const Model2D& m,
                                                            SolverType type) {
     if (m.stages.empty())
         throw std::runtime_error("模型没有定义施工阶段 *STAGE");
+    for (const auto& st : m.stages)
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty())
+            throw std::runtime_error(
+                "2D 倒拆暂不支持阶段预应力放张/重新激活（PRESTRESS_OFF/PRESTRESS_ON）；"
+                "请使用正装阶段求解");
     std::vector<Model2D::Stage> stages = m.stages;
     std::sort(stages.begin(), stages.end(),
               [](const Model2D::Stage& a, const Model2D::Stage& b) { return a.id < b.id; });

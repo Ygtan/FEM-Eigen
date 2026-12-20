@@ -300,6 +300,10 @@ struct Model2D {
         std::vector<TempProfileSpec> tempProfiles;
         std::vector<std::pair<int, int>> unloadNodeDofs;
         std::vector<int> unloadElems;
+        // 阶段预应力生命周期：(张拉阶段, 束号)。放张施加 -Pe 等效荷载，
+        // 重新激活施加 +Pe；仅支持固定有效系数的等效预张拉（非 STAGEEVOL）。
+        std::vector<std::pair<int, int>> prestressRelease;
+        std::vector<std::pair<int, int>> prestressReactivate;
     };
     std::vector<Stage> stages;
 

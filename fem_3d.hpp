@@ -475,6 +475,10 @@ struct Model3D {
         // 但阶段是增量法：等效荷载只在本阶段施加一次，产生的变形与内力通过
         // 累计位移跨阶段延续——这与索力"状态量、不累加"是同一套逻辑。
         std::vector<Prestress3D> prestresses;
+        // 阶段预应力生命周期：(张拉阶段, 束号)。放张施加 -Pe、重新激活施加 +Pe；
+        // 仅支持固定有效系数的等效预张拉（不能与 STAGEEVOL 混用）。
+        std::vector<std::pair<int, int>> prestressRelease;
+        std::vector<std::pair<int, int>> prestressReactivate;
         // 相对上一阶段已积累内力的徐变增量 Δφ。只作用在已有应力上，
         // 本阶段新荷载仍用弹性模量。静定结构的附加位移约为 Δφ 倍既有位移。
         double creepDphi = 0.0;
@@ -1978,6 +1982,21 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
     std::vector<StageResult3D> out;
     const bool stageEvolution = stagePrestressAgeEvolution3D(m);
     std::vector<EvolvedStagePrestress3D> evolvedPrestresses;
+    bool anyLifecycle = false;
+    for (const auto& st : m.stages)
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+            anyLifecycle = true;
+            break;
+        }
+    if (anyLifecycle && stageEvolution)
+        throw std::runtime_error(
+            "三维 STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
+    struct LifecyclePrestress3D {
+        Model3D::Prestress3D ps;
+        double Pe = 0.0;
+        bool active = true;
+    };
+    std::map<std::pair<int, int>, LifecyclePrestress3D> lifecyclePrestresses;
 
     // 累积位移按**节点**存：各阶段的自由度编号不同（见 StageResult3D::dm），
     // 但"节点 n 沿 x 的位移"这个物理量跨阶段连续。索的弦长必须用累积变形后
@@ -2291,6 +2310,10 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         // 本阶段新张拉束先按“首次张拉阶段 TIME=t0”算出即时有效比；
         // 非 STAGEEVOL 表保持 resolvePrestressLosses3D 的既有结果。
         auto stepPrestresses = st.prestresses;
+        // 与 .dat 读取口径一致：阶段束按输入顺序从 1 编号，保证程序化
+        // 构造与解析两条路径的 PRESTRESS_OFF/ON 引用及输出束号一致。
+        for (std::size_t k = 0; k < stepPrestresses.size(); ++k)
+            stepPrestresses[k].id = static_cast<int>(k) + 1;
         for (auto& ps : stepPrestresses) {
             if (ps.lossRef <= 0) continue;
             const auto it = m.prestressLosses.find(ps.lossRef);
@@ -2355,6 +2378,65 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                     evolvedPrestresses.push_back(ev);
                 }
             }
+        }
+        // 阶段束生命周期：固定有效系数束可在后续阶段放张（-Pe）或重新激活（+Pe）。
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+            auto validateRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                    const char* key) {
+                for (std::size_t i = 0; i < refs.size(); ++i) {
+                    const auto& ref = refs[i];
+                    if (ref.first <= 0 || ref.second <= 0)
+                        throw std::runtime_error(stag + " 的 " + key
+                            + " 阶段号与束号必须为正整数");
+                    if (ref.first >= st.id)
+                        throw std::runtime_error(stag + " 的 " + key
+                            + " 只能引用更早阶段的束：" + std::to_string(ref.first)
+                            + ":" + std::to_string(ref.second));
+                    if (std::find(refs.begin(), refs.begin() + i, ref) != refs.begin() + i)
+                        throw std::runtime_error(stag + " 的 " + key + " 重复引用阶段束 "
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                }
+            };
+            validateRefs(st.prestressRelease, "PRESTRESS_OFF");
+            validateRefs(st.prestressReactivate, "PRESTRESS_ON");
+            for (const auto& ref : st.prestressRelease)
+                if (std::find(st.prestressReactivate.begin(), st.prestressReactivate.end(), ref)
+                        != st.prestressReactivate.end())
+                    throw std::runtime_error(stag
+                        + " 不能在同一阶段同时放张和重新激活同一阶段束 "
+                        + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+            auto applyRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                 bool release) {
+                for (const auto& ref : refs) {
+                    auto it = lifecyclePrestresses.find(ref);
+                    if (it == lifecyclePrestresses.end())
+                        throw std::runtime_error(stag + " 的阶段束引用不存在："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    if (release && !it->second.active)
+                        throw std::runtime_error(stag + " 放张的阶段束已处于放张状态："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    if (!release && it->second.active)
+                        throw std::runtime_error(stag + " 重新激活的阶段束尚未放张："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    const double signedPe = release ? -it->second.Pe : it->second.Pe;
+                    psLoads.push_back(buildPsEquiv(
+                        it->second.ps, signedPe,
+                        stag + (release ? " 放张阶段束 " : " 重新激活阶段束 ")
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second)));
+                    it->second.active = !release;
+                }
+            };
+            applyRefs(st.prestressRelease, true);
+            applyRefs(st.prestressReactivate, false);
+        }
+        for (const auto& ps : stepPrestresses) {
+            bool isEvolved = false;
+            if (ps.lossRef > 0) {
+                const auto it = m.prestressLosses.find(ps.lossRef);
+                isEvolved = (it != m.prestressLosses.end() && it->second.stageEvolve != 0);
+            }
+            if (!isEvolved)
+                lifecyclePrestresses[{st.id, ps.id}] = {ps, ps.P * ps.loss, true};
         }
         if (stageEvolution) {
             stagePrestressStates.reserve(evolvedPrestresses.size());
@@ -2597,6 +2679,11 @@ struct StageCumulative3D {
 inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
     if (m.stages.empty())
         throw std::runtime_error("倒拆需要施工阶段 *STAGE");
+    for (const auto& st : m.stages)
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty())
+            throw std::runtime_error(
+                "三维倒拆暂不支持阶段预应力放张/重新激活（PRESTRESS_OFF/PRESTRESS_ON）；"
+                "请使用正装阶段求解");
     StageCumulative3D c;
     c.stages = m.stages;
     std::sort(c.stages.begin(), c.stages.end(),
@@ -4587,6 +4674,32 @@ inline Model3D readModel3D(const std::string& path) {
                             }
                         }
                         st.prestresses.push_back(ps);
+                    } else if (kv.rfind("PRESTRESS_OFF=",0)==0
+                            || kv.rfind("PRESTRESS_ON=",0)==0) {
+                        const bool isOff = (kv.rfind("PRESTRESS_OFF=",0)==0);
+                        const std::string key = isOff ? "PRESTRESS_OFF" : "PRESTRESS_ON";
+                        const std::string body = kv.substr(kv.find('=') + 1);
+                        std::stringstream ls(body);
+                        std::string pair;
+                        while (std::getline(ls, pair, ',')) {
+                            if (pair.empty()) continue;
+                            const std::size_t c = pair.find(':');
+                            if (c == std::string::npos)
+                                throw std::runtime_error(
+                                    "三维 *STAGE 的 " + key
+                                    + " 需要写成 <张拉阶段>:<束号>，收到「" + pair + "」");
+                            const int ts = std::stoi(pair.substr(0, c));
+                            const int tid = std::stoi(pair.substr(c + 1));
+                            if (ts <= 0 || tid <= 0)
+                                throw std::runtime_error(
+                                    "三维 *STAGE 的 " + key + " 阶段号与束号必须为正整数");
+                            auto& dst = isOff ? st.prestressRelease : st.prestressReactivate;
+                            const auto ref = std::make_pair(ts, tid);
+                            if (std::find(dst.begin(), dst.end(), ref) != dst.end())
+                                throw std::runtime_error(
+                                    "三维 *STAGE 的 " + key + " 重复引用阶段束 " + pair);
+                            dst.push_back(ref);
+                        }
                     }
                 }
                 m.stages.push_back(st);

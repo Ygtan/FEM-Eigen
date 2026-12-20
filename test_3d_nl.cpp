@@ -1248,6 +1248,23 @@ void testNonlinearStagePrestress() {
     try { (void)solveModel3DStagesNonlinear(agedBad, nl); }
     catch (const std::exception&) { badTimeThrew = true; }
     check("三维非线性 STAGEEVOL TIME 全局倒退报错", badTimeThrew ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 非线性正装/倒拆均未纳入放张/重新激活的活动状态语义，必须显式拒绝，
+    // 不能忽略 PRESTRESS_OFF/ON 后把束一直当作有效。
+    Model3D nlLife = axial;
+    Model3D::Stage3D l1; l1.id = 1; l1.activate = {1}; l1.prestresses = {ps};
+    Model3D::Stage3D l2; l2.id = 2; l2.prestressRelease = {{1, 1}};
+    nlLife.stages = {l1, l2};
+    bool nlForwardThrew = false;
+    try { (void)solveModel3DStagesNonlinear(nlLife, nl); }
+    catch (const std::exception&) { nlForwardThrew = true; }
+    check("三维非线性正装·放张/重新激活明确拒绝",
+          nlForwardThrew ? 1.0 : 0.0, 1.0, 0.0);
+    bool nlBackwardThrew = false;
+    try { (void)solveModel3DStagesBackwardNonlinear(nlLife, nl); }
+    catch (const std::exception&) { nlBackwardThrew = true; }
+    check("三维非线性倒拆·放张/重新激活明确拒绝",
+          nlBackwardThrew ? 1.0 : 0.0, 1.0, 0.0);
 }
 
 void testNonlinearTemperatureProfile() {

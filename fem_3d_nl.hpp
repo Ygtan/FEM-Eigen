@@ -2885,6 +2885,10 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
 inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         const Model3D& m, NonlinearOptions3D nl = {}) {
     validateShear3DModel(m);
+    for (const auto& st : m.stages)
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty())
+            throw std::runtime_error(
+                "三维非线性施工阶段暂不支持阶段预应力放张/重新激活；请使用线性阶段求解");
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");

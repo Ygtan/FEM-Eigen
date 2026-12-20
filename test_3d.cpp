@@ -1460,6 +1460,192 @@ void test3DStageCurvedPrestress() {
     }
 }
 
+void test3DStagePrestressLifecycle() {
+    std::printf("\n[28] 3D 施工阶段预应力放张/重新激活（PRESTRESS_OFF/ON）\n");
+    auto throws = [](const auto& fn) {
+        try { fn(); return false; }
+        catch (const std::exception&) { return true; }
+    };
+    auto closeTo = [](double a, double b, double tol) {
+        return std::abs(a - b) <= tol * std::max(1.0, std::abs(b));
+    };
+    auto forceOf = [](const std::vector<BeamEndForces3D>& fs, int elem, int end) {
+        for (const auto& f : fs)
+            if (f.elem == elem && f.end == end) return f;
+        return BeamEndForces3D{};
+    };
+
+    const double Pe = 1.0e6, e = -0.5;
+    // 悬臂梁直线束：张拉 → 放张 → 重新激活。程序化构造故意让 ps.id=0，
+    // 验证求解按阶段内顺序规范为 1，并使释放荷载精确抵消初始等效荷载。
+    {
+        Model3D m = prestressBeam(true, e);
+        Model3D::Stage3D s1; s1.id = 1; s1.activate = {1};
+        Model3D::Prestress3D ps; // id 保持默认 0
+        ps.elems = {1}; ps.P = Pe; ps.e = e; ps.loss = 1.0;
+        s1.prestresses.push_back(ps);
+        Model3D::Stage3D s2; s2.id = 2; s2.prestressRelease = {{1, 1}};
+        Model3D::Stage3D s3; s3.id = 3; s3.prestressReactivate = {{1, 1}};
+        m.stages = {s1, s2, s3};
+        const auto rs = solveModel3DStages(m);
+        check("3D 生命周期·三阶段均返回结果", static_cast<double>(rs.size()), 3.0, 0.0);
+        check("3D 生命周期·程序化束号按序规范为 1",
+              rs[0].prestressForces.size() == 1
+                  && rs[0].prestressForces[0].first == 1 ? 1.0 : 0.0, 1.0, 0.0);
+        const int uz = rs[0].dm.safeDof(2, 2);
+        const double u1 = rs[0].U[uz];
+        check("3D 生命周期·首阶段悬臂端下挠闭式",
+              u1, -Pe * 100.0 / (4.0 * 2e11 * 0.01), 1e-9);
+        check("3D 生命周期·放张增量精确反向", rs[1].U[uz], -u1, 1e-9);
+        check("3D 生命周期·重新激活增量恢复", rs[2].U[uz], u1, 1e-9);
+        const auto f1 = compute3DFinalStageBeamForces(m, {rs[0]});
+        const auto f2 = compute3DFinalStageBeamForces(m, {rs[0], rs[1]});
+        const auto f3 = compute3DFinalStageBeamForces(m, {rs[0], rs[1], rs[2]});
+        const auto a1 = forceOf(f1, 1, 1), a2 = forceOf(f2, 1, 1), a3 = forceOf(f3, 1, 1);
+        check("3D 生命周期·首阶段轴压", a1.N, -Pe, 1e-9);
+        check("3D 生命周期·放张后累计轴力为零", a2.N, 0.0, 1e-9);
+        check("3D 生命周期·放张后累计弯矩为零", a2.My, 0.0, 1e-9);
+        check("3D 生命周期·重新激活后轴压恢复", a3.N, -Pe, 1e-9);
+        check("3D 生命周期·重新激活后弯矩恢复", a3.My, a1.My, 1e-9);
+    }
+
+    // 曲线筋（直线链 + 矢高）：均布等效荷载同样可放张/重新激活。
+    {
+        const double sag = -0.3, L = 10.0;
+        Model3D m = curvedBeam();
+        Model3D::Stage3D s1; s1.id = 1; s1.activate = {1, 2};
+        Model3D::Prestress3D ps;
+        ps.elems = {1, 2}; ps.P = Pe; ps.e = 0.0; ps.s = sag; ps.loss = 1.0;
+        s1.prestresses.push_back(ps);
+        Model3D::Stage3D s2; s2.id = 2; s2.prestressRelease = {{1, 1}};
+        Model3D::Stage3D s3; s3.id = 3; s3.prestressReactivate = {{1, 1}};
+        m.stages = {s1, s2, s3};
+        const auto rs = solveModel3DStages(m);
+        const int uz = rs[0].dm.safeDof(2, 2);
+        const double want = -Pe * sag * L * L / (12.0 * 2e11 * 0.01);
+        check("3D 生命周期·曲线束首阶段上拱闭式", rs[0].U[uz], want, 1e-9);
+        check("3D 生命周期·曲线束放张增量反向", rs[1].U[uz], -want, 1e-9);
+        check("3D 生命周期·曲线束重新激活恢复", rs[2].U[uz], want, 1e-9);
+        const auto f2 = compute3DFinalStageBeamForces(m, {rs[0], rs[1]});
+        double maxF = 0.0;
+        for (const auto& f : f2)
+            maxF = std::max({maxF, std::abs(f.N), std::abs(f.Vy), std::abs(f.Vz),
+                             std::abs(f.T), std::abs(f.My), std::abs(f.Mz)});
+        check("3D 生命周期·曲线束放张后累计六分量归零", maxF, 0.0, 1e-8);
+        const auto f3 = compute3DFinalStageBeamForces(m, rs);
+        const auto z = forceOf(f2, 1, 1), a = forceOf(f3, 1, 1), b = forceOf(
+            compute3DFinalStageBeamForces(m, {rs[0]}), 1, 1);
+        check("3D 生命周期·曲线束重新激活恢复阶段内力",
+              closeTo(a.My, b.My, 1e-9) && closeTo(a.N, b.N, 1e-9) ? 1.0 : 0.0,
+              1.0, 0.0);
+        (void)z;
+    }
+
+    // .dat 往返解析并求解。
+    {
+        const std::string p = "_tmp_stage_ps_lifecycle.dat";
+        {
+            std::ofstream f(p);
+            f << "*NODE\n1 0 0 0\n2 10 0 0\n"
+              << "*ET\n1 BEAM\n*MP\n1 E=2e11\n"
+              << "*R\n1 A=0.01 IY=0.01 IZ=0.01 J=1e-4 G=8e10\n"
+              << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n"
+              << "*BOUNDARY\n1 1-6 0\n"
+              << "*STAGE\n"
+              << "1 ACTIVE=1 PRESTRESS=1:P=1000000:E=-0.5:LOSS=0.85\n"
+              << "2 PRESTRESS_OFF=1:1\n"
+              << "3 PRESTRESS_ON=1:1\n*END\n";
+        }
+        Model3D m = readModel3D(p);
+        std::remove(p.c_str());
+        check("3D 生命周期·.dat 解析引用",
+              m.stages.size() == 3
+                  && m.stages[1].prestressRelease.size() == 1
+                  && m.stages[1].prestressRelease[0] == std::make_pair(1, 1)
+                  && m.stages[2].prestressReactivate.size() == 1
+                  && m.stages[2].prestressReactivate[0] == std::make_pair(1, 1)
+                  ? 1.0 : 0.0, 1.0, 0.0);
+        const auto rs = solveModel3DStages(m);
+        const auto f1 = forceOf(compute3DFinalStageBeamForces(m, {rs[0]}), 1, 1);
+        const auto f2 = forceOf(compute3DFinalStageBeamForces(m, {rs[0], rs[1]}), 1, 1);
+        const auto f3 = forceOf(compute3DFinalStageBeamForces(m, rs), 1, 1);
+        check("3D 生命周期·.dat 往返放张/恢复轴力",
+              closeTo(f1.N, -0.85e6, 1e-9) && closeTo(f2.N, 0.0, 1e-9)
+                  && closeTo(f3.N, -0.85e6, 1e-9) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
+    auto twoStage = [&]() {
+        Model3D m = prestressBeam(true, e);
+        Model3D::Stage3D a; a.id = 1; a.activate = {1};
+        Model3D::Prestress3D ps; ps.elems = {1}; ps.P = Pe; ps.e = e; ps.loss = 1.0;
+        a.prestresses.push_back(ps);
+        Model3D::Stage3D b; b.id = 2;
+        m.stages = {a, b};
+        return m;
+    };
+    {
+        Model3D bad = twoStage(); bad.stages[1].prestressRelease = {{2, 1}};
+        check("3D 生命周期·未来/同阶段引用报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage(); bad.stages[1].prestressRelease = {{1, 2}};
+        check("3D 生命周期·不存在束号报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage(); bad.stages[1].prestressRelease = {{1, 1}, {1, 1}};
+        check("3D 生命周期·同阶段重复引用报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.stages[1].prestressReactivate = {{1, 1}};
+        check("3D 生命周期·同阶段放张与激活冲突报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.stages[1].deactivate = {1};
+        check("3D 生命周期·放张时束单元未激活报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        Model3D::Stage3D c; c.id = 3; c.prestressRelease = {{1, 1}};
+        bad.stages.push_back(c);
+        check("3D 生命周期·连续两次放张报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage(); bad.stages[1].prestressReactivate = {{1, 1}};
+        check("3D 生命周期·未放张就重新激活报错",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        PrestressLossInput li;
+        li.sigmaCon = 1395e6; li.Ep = 1.95e11; li.Ec = 3.45e10;
+        li.fpk = 1860e6; li.tendonLength = 10.0; li.finalEffective = 1;
+        li.c2d = 1; li.stageEvolve = 1; li.rho = 0.005; li.rhoPs = 1.0;
+        bad.prestressLosses[1] = li;
+        bad.stages[0].prestresses[0].lossRef = 1;
+        bad.stages[0].time = 7.0; bad.stages[1].time = 100.0;
+        check("3D 生命周期·与 STAGEEVOL=1 混用拒绝",
+              throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model3D bad = twoStage(); bad.stages[1].prestressRelease = {{1, 1}};
+        check("3D 生命周期·倒拆明确拒绝",
+              throws([&] { solveModel3DStagesBackward(bad); }) ? 1.0 : 0.0,
+              1.0, 0.0);
+    }
+}
+
 // ---- 3D 分项预应力损失（JTG 3362-2018 §6.2，2D/3D 共用公式）----
 void test3DPrestressLossSection() {
     std::printf("\n[27] 3D *PRESTRESS_LOSS / LOSSREF（分项损失）\n");
@@ -1714,6 +1900,7 @@ int main() {
         test3DStageCableTension();
         test3DStagePrestress();
         test3DStageCurvedPrestress();
+        test3DStagePrestressLifecycle();
         test3DPrestressLossSection();
         test3DTemperatureProfile();
     } catch (const std::exception& e) {

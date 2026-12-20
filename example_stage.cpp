@@ -213,8 +213,19 @@ int main(int argc, char** argv) {
                 std::cout << "STAGE " << sr.stage << " 最大绝对位移=" << maxAbs << "\n";
             }
             if (!backward) {
-                const double res = forwardBackwardStageResidual(model, solver);
-                std::cout << "正装-倒拆状态残差范数=" << res << "\n";
+                // 倒拆不消费阶段预应力放张/重新激活生命周期；带生命周期的
+                // 正装是有效求解，此时跳过仅作诊断的正装-倒拆残差，不能反过来
+                // 让诊断路径把已经完成的正装求解判失败。
+                bool hasLifecycle = false;
+                for (const auto& st : model.stages)
+                    if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+                        hasLifecycle = true;
+                        break;
+                    }
+                if (!hasLifecycle) {
+                    const double res = forwardBackwardStageResidual(model, solver);
+                    std::cout << "正装-倒拆状态残差范数=" << res << "\n";
+                }
             }
             if (!model.cambers.empty()) {
                 const auto cambers = computeCamber(model, solver);

@@ -50,6 +50,7 @@
   倒拆暂不支持阶段温度。
 - 施工阶段正装分析：`*STAGE`、`*STAGE_LOAD`、`*STAGE_ELEMENT_LOAD`，支持单元激活/钝化；
   阶段预应力 `*STAGE_PRESTRESS`，支座激活/钝化 `*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`；
+  阶段预应力生命周期 `PRESTRESS_OFF=` / `PRESTRESS_ON=`（固定有效系数阶段束放张/重新激活，opt-in）；
   阶段徐变收缩 `*STAGE_CREEP` / `*STAGE_SHRINKAGE`；
   阶段温度梯度 `*STAGE_TEMP_PROFILE`；
   施工临时荷载卸载 `*STAGE_UNLOAD`。

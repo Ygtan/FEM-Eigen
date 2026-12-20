@@ -1328,6 +1328,215 @@ void testStagePrestressAgeEvolution() {
           throws([&] { solveModel2DStages(mcon); }) ? 1.0 : 0.0, 1.0, 0.0);
 }
 
+void testStagePrestressLifecycle() {
+    std::printf("\n[2D 阶段预应力生命周期] PRESTRESS_OFF / PRESTRESS_ON\n");
+    auto throws = [](const auto& fn) {
+        try { fn(); return false; }
+        catch (const std::exception&) { return true; }
+    };
+
+    const double Ld = 10.0;
+    const double Pa = 1.0e6, Pb = 0.6e6;
+    const double ea = -0.35, eb = 0.20, lossB = 0.80;
+    auto baseBeam = [&]() {
+        Model2D m = straightBeam(Ld, 2, E, A, I);
+        m.constraints = {{1, 1, 0.0}, {1, 2, 0.0}, {3, 2, 0.0}};
+        return m;
+    };
+
+    // 两条程序化构造的阶段束故意保持默认 id=0：求解必须按阶段内出现顺序
+    // 规范为 1、2，否则 (1,2) 会覆盖到 (1,0) 或直接找不到。
+    Model2D::Prestress psA;
+    psA.elems = {1, 2}; psA.P = Pa; psA.E1 = ea; psA.E2 = ea;
+    psA.loss = 1.0; psA.method = "EQUIV";
+    Model2D::Prestress psB;
+    psB.elems = {1, 2}; psB.P = Pb; psB.E1 = eb; psB.E2 = eb;
+    psB.loss = lossB; psB.method = "EQUIV";
+    const double PeA = Pa, PeB = Pb * lossB;
+
+    Model2D m = baseBeam();
+    Model2D::Stage s1; s1.id = 1; s1.activate = {1, 2};
+    s1.prestresses = {psA, psB};
+    Model2D::Stage s2; s2.id = 2; s2.prestressRelease = {{1, 2}};
+    Model2D::Stage s3; s3.id = 3; s3.prestressReactivate = {{1, 2}};
+    m.stages = {s1, s2, s3};
+    const auto rs = solveModel2DStages(m);
+    check("生命周期·三阶段均返回阶段结果",
+          static_cast<double>(rs.size()), 3.0, 0.0);
+    check("生命周期·首阶段两根程序化束规范为 1/2",
+          rs[0].prestressForces.size() == 2
+              && rs[0].prestressForces[0].id == 1
+              && rs[0].prestressForces[1].id == 2
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("生命周期·首阶段两束轴压叠加", rs[0].forces[0].N1, -(PeA + PeB), 1e-9);
+    check("生命周期·放张第 2 束后仅剩第 1 束轴压", rs[1].forces[0].N1, -PeA, 1e-9);
+    check("生命周期·重新激活后轴压恢复两束", rs[2].forces[0].N1, -(PeA + PeB), 1e-9);
+    check("生命周期·放张阶段端弯矩不等于原状态",
+          std::abs(rs[1].forces[0].M1 - rs[0].forces[0].M1) > 1e3 ? 1.0 : 0.0,
+          1.0, 0.0);
+    double dU13 = 0.0, dF13 = 0.0, normU2 = 0.0, normF2 = 0.0;
+    for (std::size_t k = 0; k < rs[0].U.size() && k < rs[2].U.size(); ++k)
+        dU13 = std::max(dU13, std::abs(rs[0].U(k) - rs[2].U(k)));
+    for (std::size_t k = 0; k < rs[0].U.size(); ++k)
+        normU2 = std::max(normU2, std::abs(rs[1].U(k)));
+    dF13 = std::max(std::abs(rs[0].forces[0].M1 - rs[2].forces[0].M1),
+                    std::abs(rs[0].forces[0].M2 - rs[2].forces[0].M2));
+    normF2 = std::max(std::abs(rs[1].forces[0].M1), std::abs(rs[1].forces[0].M2));
+    check("生命周期·重新激活恢复首阶段位移", dU13, 0.0, 1e-12);
+    check("生命周期·重新激活恢复首阶段弯矩", dF13, 0.0, 1e-9);
+    check("生命周期·仅剩单束时位移与全束不同",
+          normU2 > 1e-9 ? 1.0 : 0.0, 1.0, 0.0);
+    check("生命周期·末阶段重新激活弯矩状态正确",
+          std::abs(rs[2].forces[0].M1 - rs[0].forces[0].M1) < 1e-6 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    // 放张全部束：位移、内力与无束基线完全一致。
+    Model2D mrel = baseBeam();
+    Model2D::Stage r1; r1.id = 1; r1.activate = {1, 2}; r1.prestresses = {psA, psB};
+    Model2D::Stage r2; r2.id = 2; r2.prestressRelease = {{1, 1}, {1, 2}};
+    mrel.stages = {r1, r2};
+    const auto rr = solveModel2DStages(mrel);
+    Model2D zero = baseBeam();
+    Model2D::Stage z1; z1.id = 1; z1.activate = {1, 2};
+    zero.stages = {z1};
+    const auto rz = solveModel2DStages(zero);
+    double dN = std::abs(rr[1].forces[0].N1), dM = std::abs(rr[1].forces[0].M1);
+    double dU = 0.0;
+    for (std::size_t k = 0; k < rr[1].U.size() && k < rz[0].U.size(); ++k)
+        dU = std::max(dU, std::abs(rr[1].U(k) - rz[0].U(k)));
+    check("生命周期·全部放张后恢复无预应力状态",
+          (dN < 1e-8 && dM < 1e-6 && dU < 1e-12) ? 1.0 : 0.0, 1.0, 0.0);
+
+    // .dat 往返：解析 PRESTRESS_OFF=/PRESTRESS_ON= 后与程序化模型同解。
+    {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto path = std::filesystem::temp_directory_path()
+                        / ("fem_stage_ps_lifecycle_" + std::to_string(stamp) + ".dat");
+        {
+            std::ofstream out(path);
+            out << "*NODE\n1 0 0\n2 5 0\n3 10 0\n"
+                << "*ET\n1 BEAM\n*MP\n1 E=" << E << " DENS=0\n"
+                << "*R\n1 A=" << A << " I=" << I << " WT=0.01 WB=0.01\n"
+                << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+                << "*BOUNDARY\n1 1-2 0\n3 2 0\n"
+                << "*STAGE\n"
+                << "1 ACTIVE=1,2\n"
+                << "2 PRESTRESS_OFF=1:1\n"
+                << "3 PRESTRESS_ON=1:1\n"
+                << "*STAGE_PRESTRESS\n"
+                << "1 ELEM=1,2 P=" << Pa << " F=0 E1=" << ea
+                << " E2=" << ea << " LOSS=1.0\n*END\n";
+        }
+        Model2D mp = readModel2D(path.string());
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        check("生命周期·.dat 解析放张/重新激活引用",
+              mp.stages.size() == 3
+                  && mp.stages[1].prestressRelease.size() == 1
+                  && mp.stages[1].prestressRelease[0] == std::make_pair(1, 1)
+                  && mp.stages[2].prestressReactivate.size() == 1
+                  && mp.stages[2].prestressReactivate[0] == std::make_pair(1, 1)
+                  ? 1.0 : 0.0, 1.0, 0.0);
+        const auto rp = solveModel2DStages(mp);
+        check("生命周期·.dat 往返首/放张/恢复轴力",
+              std::abs(rp[0].forces[0].N1 + Pa) < 1e-6
+                  && std::abs(rp[1].forces[0].N1) < 1e-6
+                  && std::abs(rp[2].forces[0].N1 + Pa) < 1e-6 ? 1.0 : 0.0,
+              1.0, 0.0);
+    }
+
+    auto lifecycleModel = [&]() {
+        Model2D mm = baseBeam();
+        Model2D::Stage a; a.id = 1; a.activate = {1, 2}; a.prestresses = {psA};
+        Model2D::Stage b; b.id = 2;
+        mm.stages = {a, b};
+        return mm;
+    };
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{2, 1}};
+        check("生命周期·引用未来/同阶段束报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 2}};
+        check("生命周期·引用不存在束号报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}, {1, 1}};
+        check("生命周期·同阶段重复放张报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.stages[1].prestressReactivate = {{1, 1}};
+        check("生命周期·同阶段同时放张与激活报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.stages[1].deactivate = {2};
+        check("生命周期·放张时束单元未激活报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        Model2D::Stage c; c.id = 3; c.prestressRelease = {{1, 1}};
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.stages.push_back(c);
+        check("生命周期·连续两次放张报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressReactivate = {{1, 1}};
+        check("生命周期·未放张就重新激活报错",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.analysisType = "NONLINEAR";
+        check("生命周期·2D 非线性阶段明确拒绝",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        bad.stages[0].prestresses[0].method = "TENDON";
+        bad.stages[0].prestresses[0].Ap = 1e-4;
+        bad.stages[0].prestresses[0].Ep = 1.95e11;
+        check("生命周期·TENDON 阶段束明确拒绝",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        PrestressLossInput li;
+        li.sigmaCon = 1395e6; li.Ep = 1.95e11; li.Ec = 3.45e10;
+        li.fpk = 1860e6; li.tendonLength = 10.0; li.finalEffective = 1;
+        li.c2d = 1; li.stageEvolve = 1; li.rho = 0.005; li.rhoPs = 1.0;
+        bad.prestressLosses[1] = li;
+        bad.stages[0].prestresses[0].lossRef = 1;
+        bad.stages[0].time = 7.0;
+        bad.stages[1].time = 100.0;
+        check("生命周期·与 STAGEEVOL=1 混用明确拒绝",
+              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        Model2D bad = lifecycleModel();
+        bad.stages[1].prestressRelease = {{1, 1}};
+        check("生命周期·2D 倒拆明确拒绝",
+              throws([&] { solveModel2DStagesBackward(bad); }) ? 1.0 : 0.0,
+              1.0, 0.0);
+    }
+}
+
 void testCodeLoadLibrary() {
     std::printf("\n[规范荷载库] JTG D60-2015\n");
     check("车道均布 qk=10.5kN/m", jtgD60LaneLoadQk(), 10500.0, 1e-12);
@@ -1376,6 +1585,7 @@ int main() {
         testSectionNonlinear();
         testPrestressLosses();
         testStagePrestressAgeEvolution();
+        testStagePrestressLifecycle();
         testCodeLoadLibrary();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
