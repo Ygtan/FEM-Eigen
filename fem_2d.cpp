@@ -3324,13 +3324,14 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
     if (anyLifecycle) {
         for (const auto& st : stages)
             for (const auto& ps : st.prestresses)
-                // 非线性模式把 AUTO 解释为 TENDON；生命周期只支持 EQUIV。
+                // 非线性模式把 AUTO 解释为 TENDON；生命周期只支持 EQUIV
+                // （含逐节点 PROFILE 等效预张拉，放张/激活沿用同一组 PROFILE 荷载）。
                 if ((ps.method != "AUTO" && ps.method != "EQUIV")
-                    || (ps.method == "AUTO" && m.analysisType == "NONLINEAR")
-                    || !ps.profile.empty())
+                    || (ps.method == "AUTO" && m.analysisType == "NONLINEAR"))
                     throw std::runtime_error(
-                        "2D 阶段预应力放张/重新激活仅支持固定有效系数的 EQUIV 等效预张拉，"
-                        "不支持 TENDON 或 PROFILE 阶段束");
+                        "2D 阶段预应力放张/重新激活仅支持 EQUIV 等效预张拉"
+                        "（含固定有效系数、PROFILE 与 STAGEEVOL=1 演化束），"
+                        "不支持 TENDON（含非线性下 AUTO）");
     }
     struct LifecyclePrestress2D {
         Model2D::Prestress ps;

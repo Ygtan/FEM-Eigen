@@ -1304,6 +1304,90 @@ void testNonlinearStagePrestress() {
         check("三维非线性曲线束重新激活恢复上拱", uz3, uz1, 1e-5);
     }
 
+    // 逐节点 PROFILE 在非线性全量平衡中同样可放张/重新激活。
+    {
+        Model3D profLife = curved;
+        Model3D::Prestress3D ppl;
+        ppl.id = 1; ppl.elems = {1, 2}; ppl.P = Pe; ppl.loss = 1.0;
+        ppl.profile = {0.0, -0.3, 0.0};
+        Model3D::Stage3D pl1;
+        pl1.id = 1; pl1.activate = {1, 2}; pl1.prestresses = {ppl};
+        Model3D::Stage3D pl2; pl2.id = 2; pl2.prestressRelease = {{1, 1}};
+        Model3D::Stage3D pl3; pl3.id = 3; pl3.prestressReactivate = {{1, 1}};
+        profLife.stages = {pl1, pl2, pl3};
+        const auto rpl = solveModel3DStagesNonlinear(profLife, nl);
+        check("三维非线性 PROFILE 生命周期三阶段均收敛",
+              rpl.size() == 3 && rpl[0].converged && rpl[1].converged
+                  && rpl[2].converged ? 1.0 : 0.0, 1.0, 0.0);
+        if (rpl.size() == 3) {
+            const int uz = rpl[0].dm.safeDof(2, 2);
+            const double u1 = rpl[0].u[uz];
+            const double u2 = rpl[1].u[uz];
+            const double u3 = rpl[2].u[uz];
+            check("三维非线性 PROFILE 放张后上拱归零",
+                  std::abs(u2), 0.0, 1e-5);
+            check("三维非线性 PROFILE 重新激活恢复上拱",
+                  std::abs(u1) > 1e-7 && std::abs(u3 - u1) < 1e-5
+                      ? 1.0 : 0.0, 1.0, 0.0);
+        }
+    }
+
+    // 三维非线性 STAGEEVOL + PROFILE + 生命周期：放张时保留理论龄期状态，
+    // 重新激活按 t=200 当前有效力恢复全量平衡。
+    {
+        Model3D ageProf = curved;
+        PrestressLossInput eli2;
+        eli2.sigmaCon = 1395e6; eli2.Ep = 1.95e11; eli2.Ec = 3.45e10;
+        eli2.fpk = 1860e6; eli2.tendonLength = 30.0; eli2.psi = 0.0;
+        eli2.zeta = 0.3; eli2.sigmaPc6 = 8e6; eli2.rho = 0.005;
+        eli2.rhoPs = 1.0; eli2.c2d = 1; eli2.finalEffective = 1;
+        eli2.stageEvolve = 1; eli2.eps0 = 0.529e-3; eli2.phi0 = 2.0;
+        eli2.cRh = 55.0; eli2.cH = 100.0; eli2.cT0 = 7.0;
+        eli2.cTs = 3.0; eli2.cT = 100.0;
+        ageProf.prestressLosses[1] = eli2;
+        Model3D::Prestress3D psp;
+        psp.id = 1; psp.elems = {1, 2}; psp.P = Pe; psp.loss = 1.0;
+        psp.lossRef = 1; psp.profile = {0.0, -0.3, 0.0};
+        Model3D::Stage3D as1, as2, as3;
+        as1.id = 1; as1.activate = {1, 2}; as1.time = 7.0;
+        as1.prestresses = {psp};
+        as2.id = 2; as2.time = 100.0; as2.prestressRelease = {{1, 1}};
+        as3.id = 3; as3.time = 200.0; as3.prestressReactivate = {{1, 1}};
+        ageProf.stages = {as1, as2, as3};
+        resolvePrestressLosses3D(ageProf);
+        const auto ragp = solveModel3DStagesNonlinear(ageProf, nl);
+        const double ratio200 = computePrestressLossesAtAge(
+            eli2, 7.0, 200.0).sigmaPe / eli2.sigmaCon;
+        Model3D finalRef = curved;
+        Model3D::Prestress3D pfinal;
+        pfinal.id = 1; pfinal.elems = {1, 2}; pfinal.P = Pe * ratio200;
+        pfinal.loss = 1.0; pfinal.profile = {0.0, -0.3, 0.0};
+        Model3D::Stage3D f1;
+        f1.id = 1; f1.activate = {1, 2}; f1.prestresses = {pfinal};
+        finalRef.stages = {f1};
+        const auto rfinal = solveModel3DStagesNonlinear(finalRef, nl);
+        double dFinal = 0.0;
+        if (ragp.size() == 3 && !rfinal.empty()) {
+            const int uz = ragp[2].dm.safeDof(2, 2);
+            dFinal = std::abs(ragp[2].u[uz] - rfinal[0].u[uz]);
+        }
+        check("三维非线性 STAGEEVOL+PROFILE 生命周期三阶段均收敛",
+              ragp.size() == 3 && ragp[0].converged && ragp[1].converged
+                  && ragp[2].converged ? 1.0 : 0.0, 1.0, 0.0);
+        check("三维非线性 STAGEEVOL+PROFILE 放张后上拱归零",
+              ragp.size() == 3
+                  && std::abs(ragp[1].u[ragp[1].dm.safeDof(2, 2)]) < 1e-5
+                  ? 1.0 : 0.0, 1.0, 0.0);
+        check("三维非线性 STAGEEVOL+PROFILE 重新激活按 t=200 恢复",
+              ragp.size() == 3 && !rfinal.empty() && dFinal < 1e-5
+                  && ragp[2].prestressStates.size() == 1
+                  && ragp[2].prestressStates[0].active
+                  && ragp[2].prestressStates[0].tensionStage == 1
+                  && std::abs(ragp[2].prestressStates[0].t0 - 7.0) < 1e-12
+                  && std::abs(ragp[2].prestressStates[0].t - 200.0) < 1e-12
+                  ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
     // 非线性全量平衡的逐节点 PROFILE：与手工节点荷载、旧 E= 路径对拍。
     auto cantilever = []() {
         Model3D m;

@@ -1543,6 +1543,45 @@ void test3DStagePrestressLifecycle() {
 
     // .dat 往返解析并求解。
     {
+        // 逐节点 PROFILE：放张/重新激活沿用同一组逐节点荷载，累计六分量归零后恢复。
+        Model3D m = curvedBeam();
+        Model3D::Stage3D s1; s1.id = 1; s1.activate = {1, 2};
+        Model3D::Prestress3D ps;
+        ps.elems = {1, 2}; ps.P = Pe; ps.loss = 1.0;
+        ps.profile = {0.0, -0.3, 0.0};
+        s1.prestresses.push_back(ps);
+        Model3D::Stage3D s2; s2.id = 2; s2.prestressRelease = {{1, 1}};
+        Model3D::Stage3D s3; s3.id = 3; s3.prestressReactivate = {{1, 1}};
+        m.stages = {s1, s2, s3};
+        const auto rs = solveModel3DStages(m);
+        const int uz = rs[0].dm.safeDof(2, 2);
+        const double u1 = rs[0].U[uz];
+        check("3D PROFILE 生命周期三阶段均返回结果",
+              static_cast<double>(rs.size()), 3.0, 0.0);
+        check("3D PROFILE 生命周期张拉阶段产生非零上拱",
+              std::abs(u1) > 1e-7 ? 1.0 : 0.0, 1.0, 0.0);
+        check("3D PROFILE 生命周期放张增量精确反向", rs[1].U[uz], -u1, 1e-9);
+        check("3D PROFILE 生命周期重新激活恢复位移", rs[2].U[uz], u1, 1e-9);
+        const auto f2 = compute3DFinalStageBeamForces(m, {rs[0], rs[1]});
+        double maxF = 0.0;
+        for (const auto& f : f2)
+            maxF = std::max({maxF, std::abs(f.N), std::abs(f.Vy), std::abs(f.Vz),
+                             std::abs(f.T), std::abs(f.My), std::abs(f.Mz)});
+        check("3D PROFILE 生命周期放张后累计六分量归零", maxF, 0.0, 1e-8);
+        const auto f3 = compute3DFinalStageBeamForces(m, rs);
+        const auto f1 = compute3DFinalStageBeamForces(m, {rs[0]});
+        bool restored = true;
+        for (const auto& f : f3) {
+            const auto a = forceOf(f1, f.elem, f.end);
+            restored = restored && closeTo(f.N, a.N, 1e-9)
+                && closeTo(f.My, a.My, 1e-9) && closeTo(f.Vz, a.Vz, 1e-9);
+        }
+        check("3D PROFILE 生命周期重新激活恢复阶段内力",
+              restored ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
+    // .dat 往返解析并求解。
+    {
         const std::string p = "_tmp_stage_ps_lifecycle.dat";
         {
             std::ofstream f(p);
@@ -1572,6 +1611,36 @@ void test3DStagePrestressLifecycle() {
         check("3D 生命周期·.dat 往返放张/恢复轴力",
               closeTo(f1.N, -0.85e6, 1e-9) && closeTo(f2.N, 0.0, 1e-9)
                   && closeTo(f3.N, -0.85e6, 1e-9) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
+        const std::string p = "_tmp_stage_ps_profile_life.dat";
+        {
+            std::ofstream f(p);
+            f << "*NODE\n1 0 0 0\n2 5 0 0\n3 10 0 0\n"
+              << "*ET\n1 BEAM\n*MP\n1 E=2e11\n"
+              << "*R\n1 A=0.01 IY=0.01 IZ=0.01 J=1e-4 G=8e10\n"
+              << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+              << "*BOUNDARY\n1 1-6 0\n3 2 0\n"
+              << "*STAGE\n"
+              << "1 ACTIVE=1,2 PRESTRESS=1,2:P=1000000:PROFILE=0,-0.3,0:LOSS=1\n"
+              << "2 PRESTRESS_OFF=1:1\n"
+              << "3 PRESTRESS_ON=1:1\n*END\n";
+        }
+        Model3D mp = readModel3D(p);
+        std::remove(p.c_str());
+        const auto rp = solveModel3DStages(mp);
+        double maxF = 0.0;
+        for (const auto& f : compute3DFinalStageBeamForces(mp, {rp[0], rp[1]}))
+            maxF = std::max({maxF, std::abs(f.N), std::abs(f.Vy), std::abs(f.Vz),
+                             std::abs(f.T), std::abs(f.My), std::abs(f.Mz)});
+        const int uzp = rp[0].dm.safeDof(2, 2);
+        const double u1p = rp[0].U[uzp];
+        const double restoreErr = std::abs(rp[2].U[uzp] - u1p);
+        check("3D .dat 解析 PROFILE + 生命周期并同解",
+              mp.stages.size() == 3 && rp.size() == 3
+                  && std::abs(u1p) > 1e-7 && maxF < 1e-8
+                  && restoreErr < 1e-9
+                  ? 1.0 : 0.0, 1.0, 0.0);
     }
 
     auto twoStage = [&]() {

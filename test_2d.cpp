@@ -1754,14 +1754,119 @@ void testStagePrestressProfile2D() {
     check("2D STAGEEVOL+PROFILE 末阶段位移与最终 Pe 一致",
           maxDiff(rAge[1].U, rScale[0].U), 0.0, 1e-11);
 
-    // 生命周期仍明确拒绝 2D 阶段 PROFILE，保持既有边界。
+    auto maxU = [](const DenseVec& v) {
+        double d = 0.0;
+        for (Eigen::Index k = 0; k < v.size(); ++k)
+            d = std::max(d, std::abs(v(k)));
+        return d;
+    };
+    auto maxForce = [](const std::vector<ElementForce>& fs) {
+        double d = 0.0;
+        for (const auto& f : fs)
+            d = std::max({d, std::abs(f.N1), std::abs(f.N2),
+                          std::abs(f.V1), std::abs(f.V2),
+                          std::abs(f.M1), std::abs(f.M2)});
+        return d;
+    };
+
+    // 生命周期与 PROFILE 联动：放张精确抵消同一组逐节点荷载，重新激活恢复。
     Model2D mLife = withProfile(prof);
     Model2D::Stage rel;
     rel.id = 2; rel.prestressRelease = {{1, 1}};
+    Model2D::Stage reon;
+    reon.id = 3; reon.prestressReactivate = {{1, 1}};
     mLife.stages.push_back(rel);
-    check("2D 生命周期仍拒绝 PROFILE 阶段束",
-          throws([&] { (void)solveModel2DStages(mLife); }) ? 1.0 : 0.0,
+    mLife.stages.push_back(reon);
+    const auto rLife = solveModel2DStages(mLife);
+    check("2D PROFILE 生命周期放张后位移/内力归零",
+          rLife.size() == 3 && maxU(rLife[1].U) < 1e-12
+              && maxForce(rLife[1].forces) < 1e-6 ? 1.0 : 0.0,
           1.0, 0.0);
+    check("2D PROFILE 生命周期重新激活恢复首阶段状态",
+          rLife.size() == 3 && maxDiff(rLife[2].U, rLife[0].U) < 1e-11
+              && forceDiff(rLife[2].forces, rLife[0].forces) < 1e-6 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    // STAGEEVOL + PROFILE + 生命周期：放张期间不追加龄期增量，
+    // 重新激活按 t=200 当前有效力恢复，与直接施加最终 Pe 的参考一致。
+    const double ratio200 = computePrestressLossesAtAge(
+        in, 7.0, 200.0).sigmaPe / in.sigmaCon;
+    Model2D mAgeLife = mAge;
+    Model2D::Stage ageRel;
+    ageRel.id = 2; ageRel.time = 100.0; ageRel.prestressRelease = {{1, 1}};
+    Model2D::Stage ageOn;
+    ageOn.id = 3; ageOn.time = 200.0; ageOn.prestressReactivate = {{1, 1}};
+    mAgeLife.stages = {mAge.stages[0], ageRel, ageOn};
+    Model2D mScale200 = withProfile(prof);
+    mScale200.stages[0].prestresses[0].P = Pe * ratio200;
+    const auto rAgeLife = solveModel2DStages(mAgeLife);
+    const auto rScale200 = solveModel2DStages(mScale200);
+    check("2D STAGEEVOL+PROFILE 生命周期放张后位移/内力归零",
+          rAgeLife.size() == 3 && maxU(rAgeLife[1].U) < 1e-12
+              && maxForce(rAgeLife[1].forces) < 1e-6 ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("2D STAGEEVOL+PROFILE 生命周期重新激活按 t=200 恢复",
+          rAgeLife.size() == 3 && rAgeLife[2].prestressStates.size() == 1
+              && rAgeLife[2].prestressStates[0].active
+              && std::abs(rAgeLife[2].prestressStates[0].t0 - 7.0) < 1e-12
+              && std::abs(rAgeLife[2].prestressStates[0].t - 200.0) < 1e-12
+              && maxDiff(rAgeLife[2].U, rScale200[0].U) < 1e-11
+              && forceDiff(rAgeLife[2].forces, rScale200[0].forces) < 1e-6
+              ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("2D STAGEEVOL+PROFILE 生命周期放张阶段标为 inactive 且保留理论 Pe",
+          rAgeLife.size() == 3 && rAgeLife[1].prestressStates.size() == 1
+              && !rAgeLife[1].prestressStates[0].active
+              && std::abs(rAgeLife[1].prestressStates[0].Pe
+                          - Pe * computePrestressLossesAtAge(in, 7.0, 100.0)
+                                .sigmaPe / in.sigmaCon) < 1e-6
+              ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    // 2D 非线性正装：累计荷载同样精确抵消/恢复 PROFILE 等效荷载。
+    Model2D mNlLife = mLife;
+    mNlLife.analysisType = "NONLINEAR";
+    mNlLife.nonlinearLoadSteps = 2;
+    const auto rNlLife = solveModel2DStages(mNlLife);
+    check("2D 非线性 PROFILE 生命周期放张后归零",
+          rNlLife.size() == 3 && maxU(rNlLife[1].U) < 1e-8
+              && maxForce(rNlLife[1].forces) < 1e-3 ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("2D 非线性 PROFILE 生命周期重新激活恢复首阶段",
+          rNlLife.size() == 3 && maxDiff(rNlLife[2].U, rNlLife[0].U) < 1e-7
+              && forceDiff(rNlLife[2].forces, rNlLife[0].forces) < 1e-3 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    // PROFILE + 生命周期 .dat 往返：解析后与程序化模型同解。
+    {
+        const auto stampL = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto pathL = std::filesystem::temp_directory_path()
+            / ("fem_stage_profile_life_" + std::to_string(stampL) + ".dat");
+        {
+            std::ofstream out(pathL);
+            out << "*NODE\n1 0 0\n2 5 0\n3 10 0\n4 15 0\n5 20 0\n6 25 0\n7 30 0\n"
+                << "*ET\n1 BEAM\n*MP\n1 E=" << E << " DENS=0\n"
+                << "*R\n1 A=" << A << " I=" << I << " WT=0.01 WB=0.01\n"
+                << "*TYPE,1\n*MAT,1\n*REAL,1\n"
+                << "*EN,1,1,2\n*EN,2,2,3\n*EN,3,3,4\n*EN,4,4,5\n*EN,5,5,6\n*EN,6,6,7\n"
+                << "*BOUNDARY\n1 1-2 0\n7 2 0\n"
+                << "*STAGE\n1 ACTIVE=1,2,3,4,5,6\n"
+                << "2 PRESTRESS_OFF=1:1\n3 PRESTRESS_ON=1:1\n"
+                << "*STAGE_PRESTRESS\n"
+                << "1 ELEM=1-6 P=1000000 F=0 E1=0 E2=0 LOSS=1 "
+                << "PROFILE=0,0.2,0.5,0.7,0.5,0.2,0\n*END\n";
+        }
+        Model2D parsedLife = readModel2D(pathL.string());
+        std::error_code ecL;
+        std::filesystem::remove(pathL, ecL);
+        const auto rParsedLife = solveModel2DStages(parsedLife);
+        check("2D .dat 解析 PROFILE + 生命周期并与程序化同解",
+              parsedLife.stages.size() == 3 && rParsedLife.size() == 3
+                  && maxDiff(rParsedLife[2].U, rLife[2].U) < 1e-10
+                  && forceDiff(rParsedLife[2].forces, rLife[2].forces) < 1e-6
+                  ? 1.0 : 0.0,
+              1.0, 0.0);
+    }
 
     // .dat 解析：PROFILE 进入阶段束；混合 E1、点数不足、非有限都在解析期拒绝。
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();

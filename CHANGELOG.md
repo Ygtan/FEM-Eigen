@@ -2,6 +2,25 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-20（2D 阶段 PROFILE 与预应力生命周期联动）
+
+### `PRESTRESS_OFF/ON` 沿用逐节点 PROFILE 荷载
+
+- `fem_2d.cpp::solveModel2DStages()` 的 2D 生命周期前置校验移除
+  `!ps.profile.empty()` 拒绝：生命周期现在支持带逐节点 `PROFILE` 的 EQUIV
+  阶段束（固定有效系数与 `STAGEEVOL=1` 演化束均可）；`TENDON` 与非线性
+  下 `METHOD=AUTO` 按 TENDON 解释的边界保持不变，两端 `dof1` 固定仍拒绝。
+- 放张/重新激活复用 `applyEquivPrestressLoads2D()` 的 PROFILE 分支：固定束
+  施加精确相反的 `-Pe` 荷载并在重新激活时恢复 `+Pe`；`STAGEEVOL=1` 束按
+  当前龄期有效力 ±Pe 操作，放张期间保留理论龄期状态但不追加结构增量。
+- 3D `solveModel3DStages()` / `solveModel3DStagesNonlinear()` 原有 PROFILE
+  生命周期路径经回归确认：线性与非线性正装的放张/重新激活、`STAGEEVOL`
+  联动与 `.dat` 往返均可用。
+- 回归：`test_2d` **218/218**（新增 2D 固定/STAGEEVOL PROFILE 生命周期放张
+  归零、重新激活恢复、非线性正装与 `.dat` 往返），`test_3d` **223/223**
+  （新增 3D 线性 PROFILE 生命周期与 `.dat` 往返），`test_3d_nl` **130/130**
+  （新增 3D 非线性固定与 `STAGEEVOL+PROFILE` 生命周期）。
+
 ## 2026-12-20（三维释放模型模态/屈曲：释放凝聚与自动冲击恢复）
 
 ### 刚度、Guyan 一致质量与几何刚度同变换凝聚
