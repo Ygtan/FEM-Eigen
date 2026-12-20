@@ -994,6 +994,10 @@ inline NonlinearResult3D solveModel3DNonlinear(const Model3D& m,
                                                const NonlinearOptions3D& opt = {},
                                                NLTangent3D* tangent = nullptr) {
     validateShear3DModel(m);
+    for (const auto& e : m.elements)
+        if (!e.releases.empty())
+            throw std::runtime_error(
+                "三维非线性分析暂不支持梁端释放（*RELEASE）；仅线性静力/阶段可用");
     NonlinearResult3D out;
     const DofMap3D dm = buildDofMap3D(m);
     const int nd = dm.nDofs;
@@ -2887,6 +2891,10 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
 inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         const Model3D& m, NonlinearOptions3D nl = {}) {
     validateShear3DModel(m);
+    for (const auto& e : m.elements)
+        if (!e.releases.empty())
+            throw std::runtime_error(
+                "三维非线性阶段分析暂不支持梁端释放（*RELEASE）；仅线性阶段可用");
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");

@@ -1164,6 +1164,19 @@ void testNonlinearStagePrestress() {
     Model3D::Prestress3D ps; ps.id = 1; ps.elems = {1}; ps.P = Pe; ps.e = -0.5; ps.loss = 1.0;
     s1.prestresses.push_back(ps);
     axial.stages = {s1};
+    {
+        Model3D rel = axial;
+        rel.elements[0].releases = {10};
+        bool threwStatic = false, threwStage = false;
+        try { (void)solveModel3DNonlinear(rel, nl); }
+        catch (const std::exception&) { threwStatic = true; }
+        try { (void)solveModel3DStagesNonlinear(rel, nl); }
+        catch (const std::exception&) { threwStage = true; }
+        check("三维非线性静力拒绝梁端释放",
+              threwStatic ? 1.0 : 0.0, 1.0, 0.0);
+        check("三维非线性阶段拒绝梁端释放",
+              threwStage ? 1.0 : 0.0, 1.0, 0.0);
+    }
     const auto ra = solveModel3DStagesNonlinear(axial, nl);
     const double ux = ra[0].u[ra[0].dm.safeDof(2, 0)];
     check("直线束轴压位移 = −Pe·L/(EA)", ux, -Pe * 10.0 / (E * A), 1e-6);

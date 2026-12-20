@@ -1969,6 +1969,206 @@ void test3DStagePrestressProfile() {
           throws([&] { (void)solveModel3DStages(gapElem); }) ? 1.0 : 0.0, 1.0, 0.0);
 }
 
+void test3DBeamRelease() {
+    std::printf("\n[30] 三维梁端释放（静力凝聚 / 线性阶段）\n");
+    auto throws = [](const auto& fn) {
+        try { fn(); return false; }
+        catch (const std::exception&) { return true; }
+    };
+    const double L = 5.0, E = 2.0e11, A = 0.01, I = 1.0e-4;
+    const double J = 1.0e-4, G = 8.0e10, P = 1.0e4, q = 1.0e3;
+    auto makeBeam = [&](std::vector<int> r1, std::vector<int> r2, bool udl) {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(L, 0.0, 0.0);
+        m.nodes[3] = Vec3(2.0 * L, 0.0, 0.0);
+        Element3D b;
+        b.id = 1; b.type = "BEAM";
+        b.E = E; b.A = A; b.Iy = I; b.Iz = I; b.J = J; b.G = G;
+        b.n1 = 1; b.n2 = 2; b.releases = std::move(r1);
+        m.elements.push_back(b);
+        b.id = 2; b.n1 = 2; b.n2 = 3; b.releases = std::move(r2);
+        m.elements.push_back(b);
+        for (int d = 1; d <= 6; ++d) {
+            m.constraints.push_back({1, d, 0.0, 0.0});
+            m.constraints.push_back({3, d, 0.0, 0.0});
+        }
+        if (udl)
+            m.elemLoads = {{1, 1, "GZ", -q, -q}, {2, 2, "GZ", -q, -q}};
+        else
+            m.loads = {{2, 3, -P}};
+        return m;
+    };
+    auto addStage = [&](Model3D m, bool udl) {
+        Model3D::Stage3D s;
+        s.id = 1; s.activate = {1, 2};
+        if (!udl) s.loads = {{2, 3, -P}};
+        m.stages = {s};
+        return m;
+    };
+
+    // 无释放：两端固结梁跨中挠度 = −P(2L)^3/(192EI)。
+    const Model3D fixed = makeBeam({}, {}, false);
+    const Model3D hinge = makeBeam({10}, {4}, false);  // 1J MY + 2I MY
+    const auto U0 = solveModel3D(fixed);
+    const auto U1 = solveModel3D(hinge);
+    const DofMap3D dm1 = buildDofMap3D(hinge);
+    const int dz = dm1.safeDof(2, 2);
+    const double uzFixed = U0[static_cast<std::size_t>(buildDofMap3D(fixed).safeDof(2, 2))];
+    check("3D 无释放固结梁跨中挠度闭式解",
+          uzFixed, -P * std::pow(2.0 * L, 3) / (192.0 * E * I), 1e-12);
+    // 跨中两侧同时释放 MY → 两根悬臂共担 P，端挠度 = −P·L^3/(6EI)。
+    check("3D 跨中内铰挠度 = −P·L^3/(6EI)",
+          U1[static_cast<std::size_t>(dz)],
+          -P * L * L * L / (6.0 * E * I), 1e-12);
+    // 释放 MZ（另一弯曲平面）不影响全局 Z 向弯曲响应。
+    const Model3D relMz = makeBeam({11}, {5}, false);
+    const auto Umz = solveModel3D(relMz);
+    check("3D 释放正交平面 MZ 不影响 Z 向挠度",
+          Umz[static_cast<std::size_t>(dz)], uzFixed, 1e-12);
+    // 真实阶段求解与静力求解同源；释放端杆端 My 必须为 0。
+    const Model3D hingeStage = addStage(hinge, false);
+    const auto sr = solveModel3DStages(hingeStage);
+    check("3D 释放模型阶段位移与直接静力解一致",
+          sr[0].U[static_cast<std::size_t>(sr[0].dm.safeDof(2, 2))],
+          U1[static_cast<std::size_t>(dz)], 1e-12);
+    const auto fs = compute3DFinalStageBeamForces(hingeStage, sr);
+    double relMy = 0.0;
+    bool got1J = false, got2I = false;
+    for (const auto& f : fs) {
+        if (f.elem == 1 && f.end == 2) { relMy = std::max(relMy, std::abs(f.My)); got1J = true; }
+        if (f.elem == 2 && f.end == 1) { relMy = std::max(relMy, std::abs(f.My)); got2I = true; }
+    }
+    check("3D 释放端梁端弯矩 My 为零",
+          got1J && got2I && relMy < 1e-7 ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 分布荷载走等效荷载凝聚：两根悬臂 UDL 端挠度 = −q·L^4/(8EI)。
+    const Model3D udlHinge = makeBeam({10}, {4}, true);
+    const Model3D udlFixed = makeBeam({}, {}, true);
+    const auto Uu = solveModel3D(udlHinge);
+    const auto Uf = solveModel3D(udlFixed);
+    const int dzf = buildDofMap3D(udlFixed).safeDof(2, 2);
+    check("3D 释放梁分布荷载端挠度 = −q·L^4/(8EI)",
+          Uu[static_cast<std::size_t>(dz)],
+          -q * std::pow(L, 4) / (8.0 * E * I), 1e-12);
+    check("3D 无释放固结梁 UDL 跨中挠度 = −q·(2L)^4/(384EI)",
+          Uf[static_cast<std::size_t>(dzf)],
+          -q * std::pow(2.0 * L, 4) / (384.0 * E * I), 1e-12);
+
+    // 解析边界与非法输入。
+    const std::string path = "_tmp_release3d.dat";
+    auto writeReleaseDat = [&](const std::string& releaseBody) {
+        std::ofstream f(path);
+        f << "*NODE\n1 0 0 0\n2 5 0 0\n3 10 0 0\n"
+          << "*ET\n1 BEAM\n*MP\n1 E=2e11\n"
+          << "*R\n1 A=0.01 IY=1e-4 IZ=1e-4 J=1e-4 G=8e10\n"
+          << "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+          << "*BOUNDARY\n1 1-6 0\n3 1-6 0\n*RELEASE\n" << releaseBody << "\n*END\n";
+    };
+    writeReleaseDat("1 J MY\n1 I T\n2 I MY");
+    Model3D parsed = readModel3D(path);
+    check("3D .dat 解析 RELEASE 端部/分量/区间",
+          parsed.elements.size() == 2
+              && parsed.elements[0].releases == std::vector<int>({3, 10})
+              && parsed.elements[1].releases == std::vector<int>({4})
+              ? 1.0 : 0.0, 1.0, 0.0);
+    writeReleaseDat("1 J QUX");
+    check("3D .dat 未知释放分量报错",
+          throws([&] { Model3D bad = readModel3D(path); }) ? 1.0 : 0.0, 1.0, 0.0);
+    writeReleaseDat("99 I MY");
+    check("3D .dat 释放引用不存在单元报错",
+          throws([&] { Model3D bad = readModel3D(path); }) ? 1.0 : 0.0, 1.0, 0.0);
+    writeReleaseDat("1 X MY");
+    check("3D .dat 释放端部非法报错",
+          throws([&] { Model3D bad = readModel3D(path); }) ? 1.0 : 0.0, 1.0, 0.0);
+    std::remove(path.c_str());
+
+    Model3D badDof = makeBeam({12}, {}, false);
+    check("3D 程序化释放自由度越界报错",
+          throws([&] { (void)solveModel3D(badDof); }) ? 1.0 : 0.0, 1.0, 0.0);
+    DofMap3D dmStiff;
+    check("3D 模态/屈曲/非线性共用刚度入口拒绝释放",
+          throws([&] { (void)assembleStiffness3D(hinge, dmStiff); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 无释放模型的既有零刚度诊断不得被自动约束掩盖。
+    {
+        Model3D noRelZeroTorsion = makeBeam({}, {}, false);
+        noRelZeroTorsion.elements[0].J = 0.0;
+        noRelZeroTorsion.elements[1].J = 0.0;
+        check("3D 无释放零扭转刚度仍按原诊断报错",
+              throws([&] { (void)solveModel3D(noRelZeroTorsion); })
+                  ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
+    // 程序化 BEAM7 带释放必须显式拒绝，不能被静默忽略。
+    {
+        Model3D badBeam7;
+        badBeam7.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        badBeam7.nodes[2] = Vec3(L, 0.0, 0.0);
+        Element3D e7;
+        e7.id = 1; e7.type = "BEAM7"; e7.E = E; e7.A = A;
+        e7.Iy = I; e7.Iz = I; e7.J = J; e7.G = G; e7.Iw = 1.0e-6;
+        e7.n1 = 1; e7.n2 = 2; e7.releases = {10};
+        badBeam7.elements.push_back(e7);
+        for (int d = 1; d <= 7; ++d) {
+            badBeam7.constraints.push_back({1, d, 0.0, 0.0});
+            badBeam7.constraints.push_back({2, d, 0.0, 0.0});
+        }
+        check("3D 程序化 BEAM7 带释放显式拒绝",
+              throws([&] { (void)solveModel3D(badBeam7); })
+                  ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
+    // 收缩初应变 + 释放：端内力回扣必须使用凝聚后的收缩等效荷载。
+    auto makeShrinkStage = [&](std::vector<int> rel) {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(L, 0.0, 0.0);
+        Element3D b;
+        b.id = 1; b.type = "BEAM"; b.E = E; b.A = A;
+        b.Iy = I; b.Iz = I; b.J = J; b.G = G;
+        b.n1 = 1; b.n2 = 2; b.releases = std::move(rel);
+        m.elements.push_back(b);
+        for (int d = 1; d <= 6; ++d)
+            m.constraints.push_back({1, d, 0.0, 0.0});
+        // 固定自由端轴向平动，使 N 释放后不留下零刚度平动自由度。
+        m.constraints.push_back({2, 1, 0.0, 0.0});
+        m.shrinkageEcs = 1.0e-4;
+        Model3D::Stage3D s; s.id = 1; s.activate = {1};
+        m.stages = {s};
+        return m;
+    };
+    auto shrinkEndN = [&](const Model3D& sm, double& nI, double& nJ) {
+        const auto srS = solveModel3DStages(sm);
+        const auto fsS = compute3DFinalStageBeamForces(sm, srS);
+        nI = nJ = 0.0;
+        for (const auto& f : fsS) {
+            if (f.end == 1) nI = f.N;
+            if (f.end == 2) nJ = f.N;
+        }
+    };
+    const double Psh = E * A * 1.0e-4;
+    {
+        double nI = 0.0, nJ = 0.0;
+        shrinkEndN(makeShrinkStage({}), nI, nJ);
+        check("3D 未释放梁收缩端轴力 i = +P", nI, Psh, 1e-9);
+        check("3D 未释放梁收缩端轴力 j = +P", nJ, Psh, 1e-9);
+    }
+    {
+        double nI = 0.0, nJ = 0.0;
+        shrinkEndN(makeShrinkStage({10}), nI, nJ);  // J 端 MY 释放，轴力保留
+        check("3D 释放 MY 后收缩端轴力仍为 +P",
+              std::max(std::abs(nI), std::abs(nJ)), Psh, 1e-9);
+    }
+    {
+        double nI = 0.0, nJ = 0.0;
+        shrinkEndN(makeShrinkStage({6}), nI, nJ);   // J 端 N 释放
+        check("3D 释放 N 后收缩端轴力为 0",
+              std::max(std::abs(nI), std::abs(nJ)), 0.0, 1e-9);
+    }
+}
+
 // ---- 3D 分项预应力损失（JTG 3362-2018 §6.2，2D/3D 共用公式）----
 void test3DPrestressLossSection() {
     std::printf("\n[27] 3D *PRESTRESS_LOSS / LOSSREF（分项损失）\n");
@@ -2225,6 +2425,7 @@ int main() {
         test3DStageCurvedPrestress();
         test3DStagePrestressLifecycle();
         test3DStagePrestressProfile();
+        test3DBeamRelease();
         test3DPrestressLossSection();
         test3DTemperatureProfile();
     } catch (const std::exception& e) {

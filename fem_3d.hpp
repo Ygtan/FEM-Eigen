@@ -320,6 +320,10 @@ struct Element3D {
     // 本构 F = b·(a1−a2)，b 为惯容 kg；装进一致质量矩阵 b·[[1,−1],[−1,1]]。
     // 与 MASS 的差别：不依赖惯性参考系、自重为零、可作为悬浮质量使用。
     double inerterB = 0.0;     // INERTER 惯容 kg（转动自由度 kg·m²）
+    // 3D BEAM 端部释放的局部自由度编号（0..11，空=无释放）：
+    // 局部排列 [u1,v1,w1,θx1,θy1,θz1,u2,v2,w2,θx2,θy2,θz2]；
+    // 释放后的 12×12 刚度/等效荷载由静力凝聚得到，仅线性静力与阶段求解支持。
+    std::vector<int> releases;
 };
 
 // 离散单元判定：这些单元没有 E/A/I，不能走梁/桁架装配链。
@@ -646,6 +650,101 @@ inline Eigen::Matrix<double, 12, 12> beam3DStiffnessForElement(
     const auto sp = beam3DShearParams(m, e, Eeff, L);
     return beam3DTimoshenkoLocalStiffness(Eeff, e.A, e.Iy, e.Iz, e.J, e.G, L,
                                           sp.phiY, sp.phiZ);
+}
+
+// 3D 梁端释放（opt-in）：对 12×12 局部刚度与局部等效荷载做静力凝聚。
+// releasedLocal 为局部自由度编号 0..11；凝聚后 Kc/Fc 的释放自由度行/列为 0，
+// 保留 KrrInv / Krf 供杆端内力恢复（释放端内力强制为 0）。
+struct BeamRelease3D {
+    std::vector<int> freeLocal;
+    std::vector<int> relLocal;
+    Eigen::MatrixXd KrrInv;
+    Eigen::MatrixXd Krf;
+    Eigen::Matrix<double, 12, 12> Kc = Eigen::Matrix<double, 12, 12>::Zero();
+    Eigen::Matrix<double, 12, 1> Fc = Eigen::Matrix<double, 12, 1>::Zero();
+};
+
+inline BeamRelease3D condenseBeamRelease3D(
+        const Eigen::Matrix<double, 12, 12>& Kl,
+        const Eigen::Matrix<double, 12, 1>& Fq,
+        const std::vector<int>& releasedLocal) {
+    BeamRelease3D out;
+    std::vector<char> isRel(12, 0);
+    for (int r : releasedLocal) {
+        if (r < 0 || r >= 12)
+            throw std::runtime_error("三维 *RELEASE 的局部自由度越界: " + std::to_string(r));
+        if (isRel[static_cast<std::size_t>(r)])
+            throw std::runtime_error("三维 *RELEASE 的局部自由度重复: " + std::to_string(r));
+        isRel[static_cast<std::size_t>(r)] = 1;
+        out.relLocal.push_back(r);
+    }
+    for (int i = 0; i < 12; ++i)
+        if (!isRel[static_cast<std::size_t>(i)]) out.freeLocal.push_back(i);
+    if (out.relLocal.empty()) {
+        out.Kc = Kl;
+        out.Fc = Fq;
+        return out;
+    }
+    const int nf = static_cast<int>(out.freeLocal.size());
+    const int nr = static_cast<int>(out.relLocal.size());
+    Eigen::MatrixXd Kff(nf, nf), Kfr(nf, nr), Krf(nr, nf), Krr(nr, nr);
+    Eigen::VectorXd Ff(nf), Fr(nr);
+    for (int a = 0; a < nf; ++a) {
+        const int ia = out.freeLocal[static_cast<std::size_t>(a)];
+        Ff(a) = Fq(ia);
+        for (int b = 0; b < nf; ++b)
+            Kff(a, b) = Kl(ia, out.freeLocal[static_cast<std::size_t>(b)]);
+        for (int b = 0; b < nr; ++b)
+            Kfr(a, b) = Kl(ia, out.relLocal[static_cast<std::size_t>(b)]);
+    }
+    for (int a = 0; a < nr; ++a) {
+        const int ia = out.relLocal[static_cast<std::size_t>(a)];
+        Fr(a) = Fq(ia);
+        for (int b = 0; b < nf; ++b)
+            Krf(a, b) = Kl(ia, out.freeLocal[static_cast<std::size_t>(b)]);
+        for (int b = 0; b < nr; ++b)
+            Krr(a, b) = Kl(ia, out.relLocal[static_cast<std::size_t>(b)]);
+    }
+    Eigen::FullPivLU<Eigen::MatrixXd> lu(Krr);
+    if (!lu.isInvertible())
+        throw std::runtime_error(
+            "三维梁端释放组合使局部刚度奇异（可能形成刚体机构）");
+    out.KrrInv = lu.inverse();
+    out.Krf = Krf;
+    out.Kc.setZero();
+    out.Fc.setZero();
+    const Eigen::MatrixXd Kcff = Kff - Kfr * out.KrrInv * Krf;
+    const Eigen::VectorXd Fcf = Ff - Kfr * (out.KrrInv * Fr);
+    for (int a = 0; a < nf; ++a) {
+        const int ia = out.freeLocal[static_cast<std::size_t>(a)];
+        out.Fc(ia) = Fcf(a);
+        for (int b = 0; b < nf; ++b)
+            out.Kc(ia, out.freeLocal[static_cast<std::size_t>(b)]) = Kcff(a, b);
+    }
+    return out;
+}
+
+// 三维梁端释放的模型级校验：仅支持 BEAM，局部自由度 0..11 且不得重复。
+// 除 .dat 解析外，程序化构造 Model3D 的线性静力/阶段入口也走这里，
+// 避免 BEAM7/TRUSS 带 releases 时被静默忽略。
+inline void validateBeamReleases3D(const Model3D& m) {
+    for (const auto& e : m.elements) {
+        if (e.releases.empty()) continue;
+        if (e.type != "BEAM")
+            throw std::runtime_error(
+                "三维 *RELEASE 仅支持 BEAM 单元（BEAM7 暂不支持）；单元 "
+                + std::to_string(e.id) + " 是 " + e.type);
+        std::vector<char> seen(12, 0);
+        for (int r : e.releases) {
+            if (r < 0 || r >= 12)
+                throw std::runtime_error(
+                    "三维 *RELEASE 的局部自由度越界: " + std::to_string(r));
+            if (seen[static_cast<std::size_t>(r)])
+                throw std::runtime_error(
+                    "三维 *RELEASE 的局部自由度重复: " + std::to_string(r));
+            seen[static_cast<std::size_t>(r)] = 1;
+        }
+    }
 }
 
 // 与线性 Timoshenko 配套的线性一致质量（平动 ρA、转动 ρI）。
@@ -1273,9 +1372,22 @@ inline double effectiveCePenalty3D(const SparseMat3D& K, double userPenalty) {
 
 inline Assembled3D assembleModel3D(const Model3D& m) {
     validateShear3DModel(m);
+    validateBeamReleases3D(m);
     Assembled3D a;
     a.dm = buildDofMap3D(m);
     const int nd = a.dm.nDofs;
+
+    // 只有模型确实含释放梁时才启用“释放导致零刚度转角”的自动约束，
+    // 保证无 *RELEASE 的既有模型仍走原零刚度诊断，错误行为逐位不变。
+    bool hasBeamRelease = false;
+    std::set<int> releaseNodes;
+    for (const auto& e : m.elements) {
+        if (e.type == "BEAM" && !e.releases.empty()) {
+            hasBeamRelease = true;
+            releaseNodes.insert(e.n1);
+            releaseNodes.insert(e.n2);
+        }
+    }
 
     std::vector<Eigen::Triplet<double>> trips;
     for (const auto& e : m.elements) {
@@ -1287,8 +1399,13 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
         if (e.type == "BEAM") {
             const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
             const double L = (p2 - p1).norm();
-            const auto Kl = beam3DStiffnessForElement(m, e, Eeff, L);
+            auto Kl = beam3DStiffnessForElement(m, e, Eeff, L);
             const auto T = beam3DTransformation(p1, p2);
+            if (!e.releases.empty()) {
+                const Eigen::Matrix<double, 12, 1> zero =
+                    Eigen::Matrix<double, 12, 1>::Zero();
+                Kl = condenseBeamRelease3D(Kl, zero, e.releases).Kc;
+            }
             const auto Ke = T.transpose() * Kl * T;
             // 坐标变换会引入 1e-17 量级的数值噪声，按相对阈值过滤以控制 nnz。
             const double scale = std::max(1.0, Ke.cwiseAbs().maxCoeff());
@@ -1342,8 +1459,21 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
         const Eigen::VectorXd fe = elementEquivalentLoad3D(m, e);
         if (fe.cwiseAbs().maxCoeff() == 0.0) continue;
         const std::vector<int> g = elementGdofs3D(a.dm, e);
-        for (int r = 0; r < static_cast<int>(g.size()) && r < fe.size(); ++r)
-            if (g[r] >= 0) F(g[r]) += fe(r);
+        if (e.type == "BEAM" && !e.releases.empty()) {
+            const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
+            const double L = (p2 - p1).norm();
+            const double Eeff = effectiveModulus3D(m, e);
+            const auto Kl = beam3DStiffnessForElement(m, e, Eeff, L);
+            const auto T = beam3DTransformation(p1, p2);
+            const Eigen::Matrix<double, 12, 1> Fq = T * fe;
+            const auto rel = condenseBeamRelease3D(Kl, Fq, e.releases);
+            const Eigen::Matrix<double, 12, 1> fec = T.transpose() * rel.Fc;
+            for (int r = 0; r < 12; ++r)
+                if (g[r] >= 0) F(g[r]) += fec(r);
+        } else {
+            for (int r = 0; r < static_cast<int>(g.size()) && r < fe.size(); ++r)
+                if (g[r] >= 0) F(g[r]) += fe(r);
+        }
     }
 
     // 初应变 / 收缩等效节点荷载
@@ -1356,6 +1486,19 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
         const double Eeff = effectiveModulus3D(m, e);
         // 正的收缩应变与正的初应变一样，把两端拉向对方（缩短）。
         const double P = Eeff * e.A * (e.istrn + ecs);
+        if (e.type == "BEAM" && !e.releases.empty()) {
+            const auto Kl = beam3DStiffnessForElement(m, e, Eeff, L);
+            const auto T = beam3DTransformation(m.nodes.at(e.n1), m.nodes.at(e.n2));
+            Eigen::Matrix<double, 12, 1> fl0 = Eigen::Matrix<double, 12, 1>::Zero();
+            fl0(0) = P;
+            fl0(6) = -P;
+            const auto rel = condenseBeamRelease3D(Kl, fl0, e.releases);
+            const Eigen::Matrix<double, 12, 1> fec = T.transpose() * rel.Fc;
+            const std::vector<int> g = elementGdofs3D(a.dm, e);
+            for (int r = 0; r < 12; ++r)
+                if (g[r] >= 0) F(g[r]) += fec(r);
+            continue;
+        }
         for (int k = 0; k < 3; ++k) {
             const int d1 = a.dm.safeDof(e.n1, k);
             const int d2 = a.dm.safeDof(e.n2, k);
@@ -1431,6 +1574,35 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
         }
     }
 
+    // 梁端释放可能使某节点的转动自由度不再由任何单元提供刚度（例如两侧梁端
+    // 同时释放 MY 形成内铰）。与 2D autoConstrainFreeRotations 同口径：无节点
+    // 弯矩时自动约束为 0；若该自由度承受节点弯矩则显式报错，不静默吞荷载。
+    if (hasBeamRelease) {
+        const double maxFabs = F.cwiseAbs().maxCoeff();
+        const Eigen::VectorXd diagK = K.diagonal();
+        for (int d = 0; d < nd; ++d) {
+            if (a.isConstrained[d] || diagK(d) != 0.0) continue;
+            int owner = -1, local = -1;
+            for (std::size_t i = 0; i < a.dm.nodeIds.size(); ++i) {
+                if (d >= a.dm.dofStart[i] && d < a.dm.dofStart[i] + a.dm.dofCount[i]) {
+                    owner = a.dm.nodeIds[i];
+                    local = d - a.dm.dofStart[i];
+                    break;
+                }
+            }
+            if (owner >= 0 && releaseNodes.count(owner) && local >= 3 && local <= 5) {
+                if (std::abs(F(d)) > 1e-12 * std::max(1.0, maxFabs))
+                    throw std::runtime_error(
+                        "三维求解：节点 " + std::to_string(owner) + " 的第 "
+                        + std::to_string(local + 1)
+                        + " 个转动自由度因梁端释放失去刚度，但仍承受节点弯矩");
+                a.isConstrained[d] = 1;
+                a.cdofs.push_back(d);
+                a.cvals.push_back(0.0);
+            }
+        }
+    }
+
     // 诊断：未约束且未被任何单元连接的自由度（零对角线）。
     for (int d = 0; d < nd; ++d) {
         if (a.isConstrained[d]) continue;
@@ -1483,6 +1655,10 @@ inline Eigen::Matrix<double, 6, 6> truss3DConsistentMassMatrix(double rhoA, doub
 // 但不做零刚度诊断——模态分析自行丢弃零刚度/无质量自由度。
 inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm) {
     dm = buildDofMap3D(m);
+    for (const auto& e : m.elements)
+        if (!e.releases.empty())
+            throw std::runtime_error(
+                "三维模态/屈曲/非线性分析暂不支持梁端释放（*RELEASE）");
     const int nd = dm.nDofs;
     std::vector<Eigen::Triplet<double>> trips;
     for (const auto& e : m.elements) {
@@ -2094,6 +2270,7 @@ inline std::vector<std::tuple<int, int, double>> prestressProfileEquivalentLoads
 inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                                                      int tensionRounds = 6,
                                                      double tensionTol = 1e-4) {
+    validateBeamReleases3D(m);
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
@@ -2770,12 +2947,30 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             const double Psh = (e.ecs == 0.0) ? 0.0 : Eeff * e.A * e.ecs;
             std::array<double, 12> stress = prev;
             std::array<double, 12> applied{};
+            // 收缩初应变在装配时已按静力凝聚进入等效荷载；端内力回算扣的
+            // 必须是同一个凝聚后的局部荷载。若 N 被释放，梁不再传递轴力，
+            // 凝聚后的收缩荷载为 0，不能仍按固结情形的 ±Psh 扣除。
+            Eigen::Matrix<double, 12, 1> shrinkLocal =
+                Eigen::Matrix<double, 12, 1>::Zero();
+            if (Psh != 0.0) {
+                if (e.releases.empty()) {
+                    shrinkLocal(0) = Psh;
+                    shrinkLocal(6) = -Psh;
+                } else {
+                    const Vec3 p1 = mc.nodes.at(e.n1), p2 = mc.nodes.at(e.n2);
+                    const double L = (p2 - p1).norm();
+                    const auto Kl = beam3DStiffnessForElement(mc, e, e.E, L);
+                    Eigen::Matrix<double, 12, 1> fl0 =
+                        Eigen::Matrix<double, 12, 1>::Zero();
+                    fl0(0) = Psh;
+                    fl0(6) = -Psh;
+                    shrinkLocal = condenseBeamRelease3D(Kl, fl0, e.releases).Fc;
+                }
+            }
             for (int i = 0; i < 12 && i < static_cast<int>(fel.size()); ++i) {
                 const std::size_t k = static_cast<std::size_t>(i);
                 const double dphiUse = m.k0CreepCouple ? 0.0 : st.creepDphi;
-                applied[k] = dphiUse * prev[k];
-                if (i == 0) applied[k] += Psh;
-                if (i == 6) applied[k] -= Psh;
+                applied[k] = dphiUse * prev[k] + shrinkLocal(i);
                 // 应力合力增量 = K·Δu − 徐变等效荷载 − 收缩等效荷载。
                 stress[k] = prev[k] + fel(i) - applied[k];
             }
@@ -3028,6 +3223,27 @@ inline Eigen::VectorXd beam3DLocalEndForces(const Model3D& m, const DofMap3D& dm
     const auto Kl = beam3DStiffnessForElement(m, e, e.E, L);
     const Eigen::VectorXd fl = Kl * (T * ug);
     const Eigen::VectorXd fe = elementEquivalentLoad3D(m, e);  // 全局一致节点荷载
+    if (!e.releases.empty()) {
+        const Eigen::Matrix<double, 12, 1> Fq = T * fe;
+        const BeamRelease3D rel = condenseBeamRelease3D(Kl, Fq, e.releases);
+        const Eigen::Matrix<double, 12, 1> uloc = T * ug;
+        const int nf = static_cast<int>(rel.freeLocal.size());
+        const int nr = static_cast<int>(rel.relLocal.size());
+        Eigen::VectorXd uf(nf), Fr(nr), ur(nr);
+        for (int a = 0; a < nf; ++a)
+            uf(a) = uloc(rel.freeLocal[static_cast<std::size_t>(a)]);
+        for (int a = 0; a < nr; ++a)
+            Fr(a) = Fq(rel.relLocal[static_cast<std::size_t>(a)]);
+        ur = rel.KrrInv * (Fr - rel.Krf * uf);
+        Eigen::Matrix<double, 12, 1> ul = Eigen::Matrix<double, 12, 1>::Zero();
+        for (int a = 0; a < nf; ++a)
+            ul(rel.freeLocal[static_cast<std::size_t>(a)]) = uf(a);
+        for (int a = 0; a < nr; ++a)
+            ul(rel.relLocal[static_cast<std::size_t>(a)]) = ur(a);
+        Eigen::VectorXd fphys = Kl * ul - Fq;
+        for (int r : rel.relLocal) fphys(r) = 0.0;
+        return fphys;
+    }
     // 零荷载时直接返回 fl，连"减零"都不做，保证旧基线逐位不变。
     if (fe.cwiseAbs().maxCoeff() == 0.0) return fl;
     return fl - T * fe;   // T 正交：T·(T^T·fef_local) = fef_local
@@ -4198,6 +4414,7 @@ inline Model3D readModel3D(const std::string& path) {
     long long loopBegin = 0, loopEnd = 0, loopVal = 0;
     std::vector<std::string> loopBody;
     std::set<int> seenElementIds;
+    std::map<int, std::vector<int>> pendingReleases;
     std::string section;
     std::string line;
 
@@ -4509,6 +4726,10 @@ inline Model3D readModel3D(const std::string& path) {
                 section = "*CE";
                 continue;
             }
+            if (kw == "*RELEASE") {
+                section = "*RELEASE";
+                continue;
+            }
             if (kw == "*TEMPERATURE") {
                 // 同行写法 *TEMPERATURE <dT ℃>：有值直接读；无值回退到段式
                 // （section = 本行，下一行给 dT），与 2D 的两种写法一致。
@@ -4628,6 +4849,40 @@ inline Model3D readModel3D(const std::string& path) {
                     for (int d=a; d<=b; ++d) m.constraints.push_back({node,d,val,k});
                 } else m.constraints.push_back({node,std::stoi(ds),val,k});
             }
+        } else if (section == "*RELEASE") {
+            std::string es, endTok;
+            if (!(ss >> es >> endTok))
+                throw std::runtime_error("三维 *RELEASE 行需要 <单元区间> I|J <分量...>");
+            const std::string endU = upperAscii3(endTok);
+            int off = 0;
+            if (endU == "I" || endU == "1") off = 0;
+            else if (endU == "J" || endU == "2") off = 6;
+            else throw std::runtime_error(
+                "三维 *RELEASE 的端部必须是 I/J（或 1/2），收到「" + endTok + "」");
+            std::vector<int> dofs;
+            std::string tok;
+            while (ss >> tok) {
+                const std::string t = upperAscii3(tok);
+                int base = -1;
+                if (t == "N" || t == "FX") base = 0;
+                else if (t == "VY" || t == "FY") base = 1;
+                else if (t == "VZ" || t == "FZ") base = 2;
+                else if (t == "T" || t == "MX") base = 3;
+                else if (t == "MY") base = 4;
+                else if (t == "MZ") base = 5;
+                else throw std::runtime_error(
+                    "三维 *RELEASE 未知释放分量「" + tok
+                    + "」（支持 N/VY/VZ/T/MY/MZ，或 FX/FY/FZ/MX/MY/MZ）");
+                dofs.push_back(off + base);
+            }
+            if (dofs.empty())
+                throw std::runtime_error("三维 *RELEASE 至少需要一个释放分量");
+            for (int eid : parseElemRange3(es))
+                for (int d : dofs) {
+                    auto& v = pendingReleases[eid];
+                    if (std::find(v.begin(), v.end(), d) == v.end())
+                        v.push_back(d);
+                }
         } else if (section == "*CLOAD") {
             int node,dof; double val; if (ss >> node >> dof >> val) m.loads.push_back({node,dof,val});
         } else if (section.rfind("*ELEMENT_LOAD", 0) == 0) {
@@ -5026,6 +5281,19 @@ inline Model3D readModel3D(const std::string& path) {
         throw std::runtime_error(
             "3D 阶段求解暂不支持 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
             "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
+    for (auto& [eid, dofs] : pendingReleases) {
+        auto it = std::find_if(m.elements.begin(), m.elements.end(),
+            [eid](const Element3D& e) { return e.id == eid; });
+        if (it == m.elements.end())
+            throw std::runtime_error(
+                "三维 *RELEASE 引用了不存在的单元 " + std::to_string(eid));
+        if (it->type != "BEAM")
+            throw std::runtime_error(
+                "三维 *RELEASE 仅支持 BEAM 单元（BEAM7 暂不支持）；单元 "
+                + std::to_string(eid) + " 是 " + it->type);
+        std::sort(dofs.begin(), dofs.end());
+        it->releases = dofs;
+    }
     // 温度梯度选择器引用完整性（阶段内/顶层都检查）并拒绝非 BEAM 的显式选择。
     auto validateProfiles = [&](const std::vector<Model3D::TempProfile3D>& list) {
         for (const auto& tp : list) {
