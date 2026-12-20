@@ -1605,6 +1605,211 @@ void testStagePrestressLifecycle() {
     }
 }
 
+void testStagePrestressProfile2D() {
+    std::printf("\n[2D 阶段预应力逐节点 PROFILE 等效荷载]\n");
+    auto throws = [](const auto& fn) {
+        try { fn(); return false; }
+        catch (const std::exception&) { return true; }
+    };
+    const double L = 30.0, E = 3.45e10, A = 1.0, I = 1.0, Pe = 1.0e6;
+    auto base = [&]() {
+        Model2D m = straightBeam(L, 6, E, A, I);
+        m.constraints = {{1, 1, 0.0}, {1, 2, 0.0}, {7, 2, 0.0}};
+        Model2D::Stage s;
+        s.id = 1; s.activate = {1, 2, 3, 4, 5, 6};
+        m.stages = {s};
+        return m;
+    };
+    auto withProfile = [&](const std::vector<double>& prof) {
+        Model2D m = base();
+        Model2D::Prestress ps;
+        ps.id = 1; ps.elems = {1, 2, 3, 4, 5, 6};
+        ps.P = Pe; ps.loss = 1.0; ps.method = "EQUIV";
+        ps.profile = prof;
+        m.stages[0].prestresses = {ps};
+        return m;
+    };
+    auto maxDiff = [](const DenseVec& a, const DenseVec& b) {
+        double d = 0.0;
+        for (Eigen::Index k = 0; k < a.size() && k < b.size(); ++k)
+            d = std::max(d, std::abs(a(k) - b(k)));
+        return d;
+    };
+    auto forceDiff = [](const std::vector<ElementForce>& a,
+                        const std::vector<ElementForce>& b) {
+        double d = 0.0;
+        for (std::size_t k = 0; k < a.size() && k < b.size(); ++k)
+            d = std::max({d, std::abs(a[k].N1 - b[k].N1),
+                          std::abs(a[k].N2 - b[k].N2),
+                          std::abs(a[k].V1 - b[k].V1),
+                          std::abs(a[k].V2 - b[k].V2),
+                          std::abs(a[k].M1 - b[k].M1),
+                          std::abs(a[k].M2 - b[k].M2)});
+        return d;
+    };
+
+    // 常量 PROFILE 必须与旧 E1=E2 的阶段等效荷载逐值一致。
+    const std::vector<double> cprof(7, 0.4);
+    Model2D mConst = base();
+    Model2D::Prestress psc;
+    psc.id = 1; psc.elems = {1, 2, 3, 4, 5, 6};
+    psc.P = Pe; psc.loss = 1.0; psc.method = "EQUIV";
+    psc.E1 = 0.4; psc.E2 = 0.4;
+    mConst.stages[0].prestresses = {psc};
+    const auto rc = solveModel2DStages(mConst);
+    const auto rp = solveModel2DStages(withProfile(cprof));
+    check("2D 常量 PROFILE 与旧 E1/E2 位移一致",
+          maxDiff(rc[0].U, rp[0].U), 0.0, 1e-12);
+    check("2D 常量 PROFILE 与旧 E1/E2 内力一致",
+          forceDiff(rc[0].forces, rp[0].forces), 0.0, 1e-7);
+
+    // 曲线 PROFILE：独立按逐段直线筋端点力/力矩手算节点荷载对拍。
+    const std::vector<double> prof{0.0, 0.2, 0.5, 0.7, 0.5, 0.2, 0.0};
+    Model2D mProf = withProfile(prof);
+    Model2D mMan = base();
+    std::vector<Eigen::Vector3d> acc(7, Eigen::Vector3d::Zero());
+    const Eigen::Vector2d pstart = mMan.nodes.at(1);
+    const Eigen::Vector2d pend = mMan.nodes.at(7);
+    const double span = (pend - pstart).norm();
+    const Eigen::Vector2d t = (pend - pstart) / span;
+    const Eigen::Vector2d n(-t(1), t(0));
+    Eigen::Vector2d fStart = Eigen::Vector2d::Zero();
+    for (std::size_t k = 0; k + 1 < 7; ++k) {
+        const Eigen::Vector2d p0 = mMan.nodes.at(static_cast<int>(k) + 1);
+        const Eigen::Vector2d p1 = mMan.nodes.at(static_cast<int>(k) + 2);
+        const Eigen::Vector2d q0 = p0 - prof[k] * n;
+        const Eigen::Vector2d q1 = p1 - prof[k + 1] * n;
+        const Eigen::Vector2d d = q1 - q0;
+        const Eigen::Vector2d f = Pe * d / d.norm();
+        const Eigen::Vector2d r0 = q0 - p0, r1 = q1 - p1;
+        acc[k](0) += f(0); acc[k](1) += f(1);
+        acc[k](2) += r0(0) * f(1) - r0(1) * f(0);
+        acc[k + 1](0) -= f(0); acc[k + 1](1) -= f(1);
+        acc[k + 1](2) += r1(0) * (-f(1)) - r1(1) * (-f(0));
+        if (k == 0) fStart = f;
+    }
+    // 节点 1 的 dof1 固定：与旧 EQUIV 同口径去掉弦向轴力分量，保留切向分量。
+    const double fp0 = fStart.dot(t);
+    acc[0](0) -= fp0 * t(0);
+    acc[0](1) -= fp0 * t(1);
+    for (int k = 0; k < 7; ++k) {
+        if (std::abs(acc[k](0)) > 1e-18)
+            mMan.stages[0].loads.push_back({k + 1, 1, acc[k](0)});
+        if (std::abs(acc[k](1)) > 1e-18)
+            mMan.stages[0].loads.push_back({k + 1, 2, acc[k](1)});
+        if (std::abs(acc[k](2)) > 1e-18)
+            mMan.stages[0].loads.push_back({k + 1, 3, acc[k](2)});
+    }
+    const auto rProf = solveModel2DStages(mProf);
+    const auto rMan = solveModel2DStages(mMan);
+    check("2D 曲线 PROFILE 位移与逐段手算节点荷载一致",
+          maxDiff(rProf[0].U, rMan[0].U), 0.0, 1e-11);
+    check("2D 曲线 PROFILE 内力与逐段手算节点荷载一致",
+          forceDiff(rProf[0].forces, rMan[0].forces), 0.0, 1e-6);
+    check("2D 曲线 PROFILE 产生非零竖向变形",
+          std::abs(rProf[0].U(3 * 3 + 1)) > 1e-7 ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 程序化/解析负例：点数、E/F 互斥、非有限、两端 dof1 固定。
+    Model2D badLen = withProfile({0.0, 0.2, 0.5});
+    check("2D 阶段 PROFILE 点数错误显式报错",
+          throws([&] { (void)solveModel2DStages(badLen); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+    Model2D badMix = withProfile(prof);
+    badMix.stages[0].prestresses[0].E1 = 0.2;
+    check("2D 阶段 PROFILE 与 E1/E2/F 混用显式报错",
+          throws([&] { (void)solveModel2DStages(badMix); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+    Model2D badNan = withProfile(prof);
+    badNan.stages[0].prestresses[0].profile[3] = std::nan("");
+    check("2D 阶段 PROFILE 非有限值显式报错",
+          throws([&] { (void)solveModel2DStages(badNan); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+    Model2D badFixed = withProfile(prof);
+    badFixed.constraints.push_back({7, 1, 0.0});
+    check("2D 阶段 PROFILE 两端 dof1 固定显式报错",
+          throws([&] { (void)solveModel2DStages(badFixed); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    // STAGEEVOL=1 与 PROFILE 联动：末阶段累计位移等于按最终 Pe 一次施加。
+    PrestressLossInput in;
+    in.sigmaCon = 1395.0e6; in.Ep = 1.95e11; in.Ec = 3.45e10;
+    in.fpk = 1860.0e6; in.tendonLength = 30.0; in.psi = 0.0;
+    in.zeta = 0.3; in.sigmaPc6 = 8.0e6; in.rho = 0.005; in.rhoPs = 1.0;
+    in.c2d = 1; in.finalEffective = 1; in.stageEvolve = 1;
+    in.eps0 = 0.529e-3; in.phi0 = 2.0; in.cRh = 55.0; in.cH = 100.0;
+    in.cT0 = 7.0; in.cTs = 3.0; in.cT = 100.0;
+    Model2D mAge = withProfile(prof);
+    mAge.prestressLosses[1] = in;
+    mAge.stages[0].prestresses[0].lossRef = 1;
+    mAge.stages[0].time = 7.0;
+    Model2D::Stage s2;
+    s2.id = 2; s2.time = 100.0;
+    mAge.stages.push_back(s2);
+    const double ratio = computePrestressLossesAtAge(
+        in, 7.0, 100.0).sigmaPe / in.sigmaCon;
+    Model2D mScale = withProfile(prof);
+    mScale.stages[0].prestresses[0].P = Pe * ratio;
+    const auto rAge = solveModel2DStages(mAge);
+    const auto rScale = solveModel2DStages(mScale);
+    check("2D STAGEEVOL+PROFILE 末阶段位移与最终 Pe 一致",
+          maxDiff(rAge[1].U, rScale[0].U), 0.0, 1e-11);
+
+    // 生命周期仍明确拒绝 2D 阶段 PROFILE，保持既有边界。
+    Model2D mLife = withProfile(prof);
+    Model2D::Stage rel;
+    rel.id = 2; rel.prestressRelease = {{1, 1}};
+    mLife.stages.push_back(rel);
+    check("2D 生命周期仍拒绝 PROFILE 阶段束",
+          throws([&] { (void)solveModel2DStages(mLife); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    // .dat 解析：PROFILE 进入阶段束；混合 E1、点数不足、非有限都在解析期拒绝。
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path()
+                    / ("fem_stage_profile_" + std::to_string(stamp) + ".dat");
+    auto writeStageProfileDat = [&](const std::string& psLine) {
+        std::ofstream out(path);
+        out << "*NODE\n1 0 0\n2 5 0\n3 10 0\n4 15 0\n5 20 0\n6 25 0\n7 30 0\n"
+            << "*ET\n1 BEAM\n*MP\n1 E=" << E << " DENS=0\n"
+            << "*R\n1 A=" << A << " I=" << I << " WT=0.01 WB=0.01\n"
+            << "*TYPE,1\n*MAT,1\n*REAL,1\n"
+            << "*EN,1,1,2\n*EN,2,2,3\n*EN,3,3,4\n*EN,4,4,5\n*EN,5,5,6\n*EN,6,6,7\n"
+            << "*BOUNDARY\n1 1-2 0\n7 2 0\n"
+            << "*STAGE\n1 ACTIVE=1,2,3,4,5,6\n"
+            << "*STAGE_PRESTRESS\n" << psLine << "\n*END\n";
+    };
+    writeStageProfileDat(
+        "1 ELEM=1-6 P=1000000 F=0 E1=0 E2=0 LOSS=1 "
+        "PROFILE=0,0.2,0.5,0.7,0.5,0.2,0");
+    Model2D parsed = readModel2D(path.string());
+    const auto rpParsed = solveModel2DStages(parsed);
+    check("2D .dat 解析 *STAGE_PRESTRESS PROFILE 并与程序化同解",
+          parsed.stages.size() == 1
+              && parsed.stages[0].prestresses.size() == 1
+              && parsed.stages[0].prestresses[0].profile.size() == 7
+              && maxDiff(rpParsed[0].U, rProf[0].U) < 1e-10
+              ? 1.0 : 0.0, 1.0, 0.0);
+    writeStageProfileDat(
+        "1 ELEM=1-6 P=1000000 F=0 E1=0.2 E2=0 LOSS=1 "
+        "PROFILE=0,0.2,0.5,0.7,0.5,0.2,0");
+    check("2D .dat 阶段 PROFILE 与 E1 混用解析期拒绝",
+          throws([&] { Model2D bad = readModel2D(path.string()); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+    writeStageProfileDat(
+        "1 ELEM=1-6 P=1000000 F=0 E1=0 E2=0 LOSS=1 PROFILE=0,0.2");
+    check("2D .dat 阶段 PROFILE 点数不足解析期拒绝",
+          throws([&] { Model2D bad = readModel2D(path.string()); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+    writeStageProfileDat(
+        "1 ELEM=1-6 P=1000000 F=0 E1=0 E2=0 LOSS=1 "
+        "PROFILE=0,0.2,nan,0.7,0.5,0.2,0");
+    check("2D .dat 阶段 PROFILE 非有限值解析期拒绝",
+          throws([&] { Model2D bad = readModel2D(path.string()); }) ? 1.0 : 0.0,
+          1.0, 0.0);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 void testCodeLoadLibrary() {
     std::printf("\n[规范荷载库] JTG D60-2015\n");
     check("车道均布 qk=10.5kN/m", jtgD60LaneLoadQk(), 10500.0, 1e-12);
@@ -1654,6 +1859,7 @@ int main() {
         testPrestressLosses();
         testStagePrestressAgeEvolution();
         testStagePrestressLifecycle();
+        testStagePrestressProfile2D();
         testCodeLoadLibrary();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());

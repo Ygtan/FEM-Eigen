@@ -2,6 +2,24 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-20（2D 施工阶段束逐节点 PROFILE 等效荷载）
+
+### `*STAGE_PRESTRESS ... PROFILE=...`
+
+- `Model2D::Prestress.profile`（逐节点偏心，m，向下为正）现可用于
+  `*STAGE_PRESTRESS` 的阶段 EQUIV：点数必须等于 ELEM 链节点数，拒绝非有限、
+  空值与 `E1/E2/F` 非零混用；非阶段 `*PRESTRESS METHOD=EQUIV PROFILE` 仍按原
+  边界拒绝，只有 `METHOD=TENDON` 消费。默认不写 PROFILE 的 `.dat`/数值逐位不变。
+- `applyEquivPrestressLoads2D()` 新增 PROFILE 分支：按锚固端弦方向/法向构造各
+  节点筋点，对相邻节点直线筋段施加端点力 `±Pe·u` 与节点力矩 `r×F`，中间节点
+  累加；固定端按旧 EQUIV 同口径去掉弦向轴力分量，保留切向分量与力矩。常量
+  PROFILE 与旧 `E1=E2` 逐值一致，多点折线/抛物线节点采样可表达；两端 dof1
+  固定仍显式拒绝。`STAGEEVOL=1` 的 `ΔPe` 沿用同一 PROFILE 荷载，生命周期
+  `PRESTRESS_OFF/ON` 仍显式拒绝 PROFILE 阶段束。
+- 回归：`test_2d` **211/211**（常量 PROFILE vs E1/E2 位移/内力、曲线 PROFILE
+  vs 独立手算节点荷载、解析与混用/非有限/点数/两端固定负例、STAGEEVOL 末阶段
+  与最终 Pe 单次施加对拍、`.dat` 往返）、`test_tendon_profile_2d` 保持通过。
+
 ## 2026-12-20（3D 施工阶段束逐节点 PROFILE 等效荷载）
 
 ### `PRESTRESS=<elems>:P=<P>:PROFILE=...`

@@ -738,6 +738,7 @@ M_T = ∫ E_eff·α·T(z)·(H/2 − z)·b(z) dz
 
 *STAGE_PRESTRESS
 1 ELEM=1-4 P=1500e3 F=0.0 E1=0.0 E2=0.0 LOSS=0.85
+2 ELEM=5-8 P=1500e3 F=0.0 E1=0.0 E2=0.0 LOSS=0.85 PROFILE=0.1,0.25,0.35,0.25,0.1
 
 *STAGE_BOUNDARY
 1 NODE=4 DOF=2 VALUE=0.0
@@ -789,6 +790,11 @@ M_T = ∫ E_eff·α·T(z)·(H/2 − z)·b(z) dz
 - `*STAGE_PRESTRESS`：指定阶段预应力，解析时强制 `METHOD=EQUIV`（忽略传入的 `METHOD`）。`LOSS` 与 `LOSSREF` **必须且只能给一个**：
   - 只给 `LOSS`（默认/历史路径）：有效预加力 `Pe=P·LOSS`，`LOSS` 是**总**损失系数，不是 `*PRESTRESS_LOSS` 的分项损失；
   - 给 `LOSSREF=<*PRESTRESS_LOSS 表号>`（第二十五次 opt-in）：内核用与 3D 共用的 `computePrestressLosses()` 算得分项明细与 `σpe/σcon`，有效预加力为 `Pe=P·(σpe/σcon)`。σl2 `L2ANTI/L2REPX`、σl6 `C2D/C_SKIP/EPS0/PHI0/C_RH/C_H/C_T0/C_TS/C_T` 经**同一张表**自动映射，不另立 2D 公式；表号不存在、`LOSS` 与 `LOSSREF` 同时出现均显式拒绝。
+
+  **逐节点偏心 `PROFILE=`（第 74 批 opt-in）**：可写
+  `PROFILE=e0,e1,...,eN`（m，**向下为正**，与 `E1/E2/F` 同号），点数必须等于 `ELEM` 链节点数（单元数+1），全部有限；`PROFILE` 与 `E1/E2/F` 互斥（非零混用直接报错）。
+  内核以锚固端弦方向 `t` 与法向 `n` 计算各梁节点的筋点 `q_k=p_k−e_k·n`，对相邻节点间的直线筋段施加端点力 `±Pe·u` 与节点力矩 `r×F`（`r=q_k−p_k`），中间节点累加；常量 `PROFILE` 在直梁链上退化为旧 `E1=E2` 的轴压+端弯矩，任意多点/抛物线采样折线可表达。
+  使用限制与旧 EQUIV 一致：链两端 `dof1` 均固定时显式拒绝；若阶段损失表启用 `STAGEEVOL=1`，后续阶段的 `ΔPe` 沿用同一组逐节点 `PROFILE` 荷载；生命周期 `PRESTRESS_OFF/ON` 仍不支持 `PROFILE` 阶段束。默认不写 `PROFILE=` 时旧 `.dat` 与数值路径逐位不变。
 
   若引用的损失表显式写 `STAGEEVOL=1`，阶段束按阶段 `TIME` 演化龄期损失：首次张拉阶段以本阶段 `TIME` 为 `t0`（σl6=0），后续阶段重算 σl6 并对已张拉束施加 `ΔPe` 增量等效荷载；要求所有阶段 `TIME>0`、不倒退且 `FINAL=1`、`C2D=1`。该路径暂不支持已张拉束在后续阶段改变两端轴向约束，也不建立真实钢束单元，仍是 EQUIV 近似。
 

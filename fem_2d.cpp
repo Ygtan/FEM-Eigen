@@ -534,6 +534,71 @@ void applyEquivPrestressLoads2D(Model2D& m, const Model2D::Prestress& ps, double
     const double L = (pend - pstart).norm();
     if (!(L > 0.0))
         throw std::runtime_error("*STAGE_PRESTRESS 梁组长度为零");
+    if (!ps.profile.empty()) {
+        if (ps.profile.size() != beamNodes.size())
+            throw std::runtime_error(
+                "*STAGE_PRESTRESS 的 PROFILE 点数必须等于 ELEM 链节点数（单元数+1）");
+        for (double ev : ps.profile)
+            if (!std::isfinite(ev))
+                throw std::runtime_error("*STAGE_PRESTRESS 的 PROFILE 含非有限偏心距");
+        if (ps.E1 != 0.0 || ps.E2 != 0.0 || ps.F != 0.0)
+            throw std::runtime_error(
+                "*STAGE_PRESTRESS 的 PROFILE 与 E1/E2/F 互斥（逐节点线形已完整定义偏心）");
+        if (Pe == 0.0) return;
+        const bool startFixed = axialConstrained2D(m, beamNodes.front());
+        const bool endFixed = axialConstrained2D(m, beamNodes.back());
+        if (startFixed && endFixed)
+            throw std::runtime_error(
+                "*STAGE_PRESTRESS EQUIV：两端 dof1 均固定时无法用外荷载模拟弹性缩短，请调整支座约束");
+        // 2D 阶段 PROFILE 与 E1/E2/F 同号（向下为正），线形按相邻梁节点间的
+        // 直线筋段精确施加端点力 ±Pe·u 与节点力矩 r×F；常量偏心退化为旧 E1/E2。
+        const Eigen::Vector2d t = (pend - pstart) / L;
+        const Eigen::Vector2d n(-t(1), t(0));
+        std::vector<Eigen::Vector3d> acc(
+            beamNodes.size(), Eigen::Vector3d::Zero());
+        Eigen::Vector2d fStart = Eigen::Vector2d::Zero();
+        Eigen::Vector2d fEnd = Eigen::Vector2d::Zero();
+        for (std::size_t k = 0; k + 1 < beamNodes.size(); ++k) {
+            const Eigen::Vector2d p0 = nodeAt(beamNodes[k]);
+            const Eigen::Vector2d p1 = nodeAt(beamNodes[k + 1]);
+            const Eigen::Vector2d q0 = p0 - ps.profile[k] * n;
+            const Eigen::Vector2d q1 = p1 - ps.profile[k + 1] * n;
+            const Eigen::Vector2d d = q1 - q0;
+            const double segL = d.norm();
+            if (segL <= 1e-12)
+                throw std::runtime_error(
+                    "*STAGE_PRESTRESS 的 PROFILE 相邻节点重合或筋段长度为零");
+            const Eigen::Vector2d u = d / segL;
+            const Eigen::Vector2d f = Pe * u;
+            const Eigen::Vector2d r0 = q0 - p0;
+            const Eigen::Vector2d r1 = q1 - p1;
+            acc[k](0) += f(0);
+            acc[k](1) += f(1);
+            acc[k](2) += r0(0) * f(1) - r0(1) * f(0);
+            const Eigen::Vector2d fm = -f;
+            acc[k + 1](0) += fm(0);
+            acc[k + 1](1) += fm(1);
+            acc[k + 1](2) += r1(0) * fm(1) - r1(1) * fm(0);
+            if (k == 0) fStart = f;
+            if (k + 2 == beamNodes.size()) fEnd = fm;
+        }
+        auto removeChordAxial = [&](std::size_t k, const Eigen::Vector2d& f) {
+            const double fp = f.dot(t);
+            acc[k](0) -= fp * t(0);
+            acc[k](1) -= fp * t(1);
+        };
+        if (startFixed) removeChordAxial(0, fStart);
+        if (endFixed) removeChordAxial(beamNodes.size() - 1, fEnd);
+        for (std::size_t k = 0; k < beamNodes.size(); ++k) {
+            if (std::abs(acc[k](0)) > 1e-18)
+                m.loads.push_back({beamNodes[k], 1, acc[k](0)});
+            if (std::abs(acc[k](1)) > 1e-18)
+                m.loads.push_back({beamNodes[k], 2, acc[k](1)});
+            if (std::abs(acc[k](2)) > 1e-18)
+                m.loads.push_back({beamNodes[k], 3, acc[k](2)});
+        }
+        return;
+    }
     if (Pe == 0.0) return;
     if (ps.F != 0.0) {
         const double w = 8.0 * Pe * ps.F / (L * L);
@@ -558,7 +623,7 @@ void applyEquivPrestressLoads2D(Model2D& m, const Model2D::Prestress& ps, double
     }
 }
 
-void processPrestress(Model2D& m) {
+void processPrestress(Model2D& m, bool allowStageProfileEquiv) {
     // 每次重建：readModel2D 与阶段求解都会调用本函数，不能累加出重复明细。
     m.prestressLossDetails.clear();
     m.prestressForces.clear();
@@ -663,10 +728,17 @@ void processPrestress(Model2D& m) {
         std::string method = ps.method;
         if (method == "AUTO")
             method = (m.analysisType == "NONLINEAR") ? "TENDON" : "EQUIV";
-        if (!ps.profile.empty() && method != "TENDON")
+        if (!ps.profile.empty() && method != "TENDON"
+                && !(allowStageProfileEquiv && method == "EQUIV"))
             throw std::runtime_error("*PRESTRESS 的 PROFILE 仅支持 METHOD=TENDON（或 NONLINEAR 下 AUTO）");
 
         if (method == "EQUIV") {
+            if (!ps.profile.empty()) {
+                // 仅 *STAGE_PRESTRESS 阶段束（allowStageProfileEquiv=true）走这里；
+                // 非阶段 *PRESTRESS METHOD=EQUIV PROFILE 仍按原边界拒绝。
+                applyEquivPrestressLoads2D(m, ps, Pe);
+                continue;
+            }
             if (ps.F != 0.0) {
                 const double w = 8.0 * Pe * ps.F / (L * L);
                 for (int elem : ps.elems)
@@ -1657,6 +1729,31 @@ Model2D readModel2D(const std::string& path) {
             it = p.find("F"); if (it != p.end()) ps.F = std::stod(it->second);
             it = p.find("E1"); if (it != p.end()) ps.E1 = std::stod(it->second);
             it = p.find("E2"); if (it != p.end()) ps.E2 = std::stod(it->second);
+            it = p.find("PROFILE");
+            if (it != p.end()) {
+                if (it->second.empty() || it->second.front() == ','
+                        || it->second.back() == ',')
+                    throw std::runtime_error("*STAGE_PRESTRESS 的 PROFILE 含空值");
+                std::stringstream pv(it->second);
+                std::string tok;
+                while (std::getline(pv, tok, ',')) {
+                    if (tok.empty())
+                        throw std::runtime_error("*STAGE_PRESTRESS 的 PROFILE 含空值");
+                    const double ev = std::stod(tok);
+                    if (!std::isfinite(ev))
+                        throw std::runtime_error(
+                            "*STAGE_PRESTRESS 的 PROFILE 含非有限偏心距");
+                    ps.profile.push_back(ev);
+                }
+                if (ps.profile.empty())
+                    throw std::runtime_error("*STAGE_PRESTRESS 的 PROFILE 不能为空");
+                if (ps.profile.size() != ps.elems.size() + 1)
+                    throw std::runtime_error(
+                        "*STAGE_PRESTRESS 的 PROFILE 点数必须等于 ELEM 链节点数（单元数+1）");
+                if (ps.E1 != 0.0 || ps.E2 != 0.0 || ps.F != 0.0)
+                    throw std::runtime_error(
+                        "*STAGE_PRESTRESS 的 PROFILE 与 E1/E2/F 互斥");
+            }
             // 第二十五次：阶段预应力束支持 LOSSREF=<*PRESTRESS_LOSS 表号>。
             // LOSS 与 LOSSREF 必须且只能给一个：只给 LOSS 的旧输入逐位不变，
             // 给 LOSSREF 的束由 processPrestress(mc) 走同一份 computePrestressLosses
@@ -3734,7 +3831,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 stagePrestressStates.push_back(s);
             }
         } else if (!mc.prestresses.empty()) {
-            processPrestress(mc);
+            processPrestress(mc, true);
             if (!stageEvolution) {
                 for (std::size_t k = 0; k < st.prestresses.size(); ++k) {
                     const int psId = static_cast<int>(k) + 1;

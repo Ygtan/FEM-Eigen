@@ -33,6 +33,13 @@
 > `E=`。三维线性与非线性正装共用 `prestressProfileEquivalentLoads3D()`，
 > 生命周期放张/重新激活与 `STAGEEVOL=1` 增量沿用同一组逐节点荷载；旧 `E/S`
 > 输出逐位不变。回归见 `test_3d.cpp` / `test_3d_nl.cpp`。
+> **2026-12-20 2D 阶段束逐节点偏心**：`*STAGE_PRESTRESS ... PROFILE=e0,e1,...`
+> 为 2D 施工阶段等效预张拉增加逐节点偏心（m，向下为正，与 E1/E2/F 互斥，
+> 点数 = 单元数 + 1）。相邻节点按直线筋段施加端点力 `±Pe·u` 与节点力矩，
+> 常量 PROFILE 与旧 E1=E2 逐值一致，支持多点折线/抛物线采样，并与
+> `STAGEEVOL=1` 龄期增量联动；两端 dof1 固定与生命周期 + PROFILE 保持显式
+> 拒绝。默认不写 PROFILE 时旧 `.dat` 与强度/位移结果逐位不变。回归见
+> `test_2d.cpp`。
 
 - 单元：一维/二维/三维桁架（杆）、二维平面应力三角形（CST）、三维四面体（T4）、二维欧拉梁、
   只受拉索（CABLE）、只受压杆（STRUT）。
@@ -58,6 +65,7 @@
 - 施工阶段正装分析：`*STAGE`、`*STAGE_LOAD`、`*STAGE_ELEMENT_LOAD`，支持单元激活/钝化；
   阶段预应力 `*STAGE_PRESTRESS`，支座激活/钝化 `*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`；
   阶段预应力生命周期 `PRESTRESS_OFF=` / `PRESTRESS_ON=`（固定有效系数与 `STAGEEVOL=1` 龄期演化阶段束的放张/重新激活，2D/3D 线性与非线性正装均支持，opt-in；放张期间保留理论龄期状态但不施加结构增量，重新激活按当前龄期有效力恢复）；
+  二维阶段束逐节点偏心 `PROFILE=`（`*STAGE_PRESTRESS` 等效荷载法，常量偏心退化为旧 E1/E2，支持折线与 `STAGEEVOL=1` 龄期增量）；
   三维阶段束逐节点偏心 `PROFILE=`（线性/非线性等效荷载；常量偏心退化为旧 `E=`，变高/折线按相邻节点直线筋段施加）；
   阶段徐变收缩 `*STAGE_CREEP` / `*STAGE_SHRINKAGE`；
   阶段温度梯度 `*STAGE_TEMP_PROFILE`；

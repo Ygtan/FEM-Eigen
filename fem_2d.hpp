@@ -192,7 +192,8 @@ struct Model2D {
         double E1 = 0.0;            // 起点偏心距（m，向下为正）
         double E2 = 0.0;            // 终点偏心距（m，向下为正）
         // 通用分段线形在梁链每个节点上的偏心距（m，向下为正）。opt-in：
-        // 非空时完全覆盖 E1/E2/F，仅支持 METHOD=TENDON；长度须等于 ELEM
+        // 非空时完全覆盖 E1/E2/F；非阶段 *PRESTRESS 仅支持 METHOD=TENDON，
+        // *STAGE_PRESTRESS 的阶段等效荷载（EQUIV）也支持。长度须等于 ELEM
         // 链节点数（单元数 + 1）。默认空，既有 .dat/数值逐位不变。
         std::vector<double> profile;
         double loss = 1.0;          // 总损失系数，有效预应力 = P*loss
@@ -769,7 +770,7 @@ DenseVec elementExternalEquivalentLoad(const Model2D& m, const Model2D::Element&
                                               const Eigen::Vector2d& p1, const Eigen::Vector2d& p2) ;
 
 // 处理 *PRESTRESS：等效荷载法或自动生成预应力筋单元。
-void processPrestress(Model2D& m) ;
+void processPrestress(Model2D& m, bool allowStageProfileEquiv = false) ;
 
 // 记录徐变折减基准（未折减的初始弹性模量）。
 // 必须在所有会新增单元的步骤（如 processPrestress 生成预应力筋）之后调用，
