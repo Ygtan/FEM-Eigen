@@ -2422,12 +2422,23 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
     std::map<int, std::array<double, 12>> creepForce;
     // 收缩等效荷载只在单元第一次激活时进增量方程，后面的阶段不再加 ε·L。
     std::set<int> shrinkageDone;
+    // JTG 3362 龄期收缩增量：记录构件首次激活龄期与已累计施加的收缩应变。
+    std::map<int, double> shrinkBirth;
+    std::map<int, double> shrinkApplied;
     double prevStageTime = 0.0;
+    const bool codeCreepModel = m.creepRh > 0.0 && m.creepFcm > 0.0
+        && (m.creepH > 0.0 || std::any_of(m.elements.begin(), m.elements.end(),
+            [](const Element3D& el) { return el.hTheory > 0.0; }));
+    const bool ageCreepModel = m.creepPhi0 > 0.0 || codeCreepModel;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevStageTime)
             throw std::runtime_error("三维 *STAGE " + std::to_string(st.id)
                 + " 的 TIME= 小于上一阶段，κ0 徐变耦合要求龄期单调不减");
+        if (ageCreepModel && st.time > 0.0 && prevStageTime > 0.0
+            && st.time < prevStageTime - 1e-12)
+            throw std::runtime_error("三维 *STAGE " + std::to_string(st.id)
+                + " 的 TIME= 小于上一阶段，徐变/收缩龄期曲线要求龄期单调不减");
         for (int id : st.activate) {
             bool found = false;
             for (std::size_t i = 0; i < m.elements.size(); ++i)
@@ -2440,6 +2451,9 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 if (m.elements[i].id == id) { active[i] = 0; found = true; break; }
             if (!found) throw std::runtime_error("三维阶段钝化了不存在单元");
         }
+        for (std::size_t i = 0; i < m.elements.size(); ++i)
+            if (active[i] && !shrinkBirth.count(m.elements[i].id))
+                shrinkBirth[m.elements[i].id] = st.time > 0.0 ? st.time : m.creepT0;
         Model3D mc;
         mc.nodes = m.nodes;
         mc.constraints = m.constraints;
@@ -2471,6 +2485,23 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             if (m.shrinkageEcs != 0.0 && !shrinkageDone.count(e.id)) {
                 e.ecs = m.shrinkageEcs;
                 shrinkageDone.insert(e.id);
+            } else if (m.shrinkageEcs == 0.0 && e.type == "BEAM"
+                       && st.time > 0.0 && m.creepRh > 0.0 && m.creepFcm > 0.0) {
+                const double h = m.creepH > 0.0 ? m.creepH : e.hTheory;
+                if (h > 0.0) {
+                    const double birth = shrinkBirth.count(e.id)
+                                             ? shrinkBirth[e.id] : m.creepT0;
+                    const double ts = m.shrinkageTs > 0.0
+                                          ? m.shrinkageTs : m.creepT0;
+                    const double epsNow = jtg3362ShrinkageStrain(
+                        st.time, birth, ts, m.creepRh, h, m.creepFcm);
+                    const auto itPrev = shrinkApplied.find(e.id);
+                    const double epsPrev = itPrev != shrinkApplied.end()
+                                               ? itPrev->second : 0.0;
+                    const double deps = epsNow - epsPrev;
+                    if (deps != 0.0) e.ecs += deps;
+                    shrinkApplied[e.id] = epsNow;
+                }
             }
             mc.elements.push_back(e);
         }
@@ -2896,6 +2927,24 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         // 实测后期张拉的索把前期张好的索带到 +89%。
         // 迭代修的是"刚度响应"这一项：解出来 Δu 使弦长变化 ext，索力还会
         // 跟着变 EA/L·ext，所以要把这点残差从 ΔP 里扣回去。
+        const bool codeCreep = m.creepRh > 0.0 && m.creepFcm > 0.0
+            && (m.creepH > 0.0 || std::any_of(mc.elements.begin(), mc.elements.end(),
+                [](const Element3D& el) { return el.hTheory > 0.0; }));
+        const bool ageCreep = m.creepPhi0 > 0.0 || codeCreep;
+        double stageCreepDphi = st.creepDphi;
+        if (st.time > 0.0 && ageCreep && !codeCreep) {
+            const double phiNow = creepCoefficientAt3D(m, st.time);
+            const double phiPrev = prevStageTime > 0.0
+                                       ? creepCoefficientAt3D(m, prevStageTime) : 0.0;
+            stageCreepDphi = prevStageTime > 0.0 ? (phiNow - phiPrev) : 0.0;
+        }
+        auto stageDphiFor = [&](double hElem) {
+            if (!(st.time > 0.0 && codeCreep)) return stageCreepDphi;
+            const double phiNow = creepCoefficientAt3D(m, st.time, hElem);
+            const double phiPrev = prevStageTime > 0.0
+                                       ? creepCoefficientAt3D(m, prevStageTime, hElem) : 0.0;
+            return prevStageTime > 0.0 ? (phiNow - phiPrev) : 0.0;
+        };
         std::map<int, double> corr;
         std::vector<double> U;
         for (int round = 0; round <= tensionRounds; ++round) {
@@ -2931,12 +2980,12 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             }
             // K0COUPLE 开启后徐变 relaxation 只由 Eeff(φκ) 承担；旧 DPHI 等效荷载
             // 必须关闭，否则同一份应力会被 χφ 与 Δφ 各松弛一次（双计）。
-            if (!m.k0CreepCouple && st.creepDphi != 0.0) {
+            if (!m.k0CreepCouple && (st.creepDphi != 0.0 || (st.time > 0.0 && ageCreep))) {
                 for (const auto& e : mc.elements) {
                     if (e.type != "BEAM") continue;
                     const auto itc = creepForce.find(e.id);
                     if (itc == creepForce.end()) continue;
-                    const double dphiUse = st.creepDphi;
+                    const double dphiUse = stageDphiFor(e.hTheory);
                     if (dphiUse == 0.0) continue;
                     Eigen::Matrix<double, 12, 1> fl;
                     for (int i = 0; i < 12; ++i)
@@ -3078,13 +3127,13 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             }
             for (int i = 0; i < 12 && i < static_cast<int>(fel.size()); ++i) {
                 const std::size_t k = static_cast<std::size_t>(i);
-                const double dphiUse = m.k0CreepCouple ? 0.0 : st.creepDphi;
+                const double dphiUse = m.k0CreepCouple ? 0.0 : stageDphiFor(e.hTheory);
                 applied[k] = dphiUse * prev[k] + shrinkLocal(i);
                 // 应力合力增量 = K·Δu − 徐变等效荷载 − 收缩等效荷载。
                 stress[k] = prev[k] + fel(i) - applied[k];
             }
             creepForce[e.id] = stress;
-            const double dphiUse = m.k0CreepCouple ? 0.0 : st.creepDphi;
+            const double dphiUse = m.k0CreepCouple ? 0.0 : stageDphiFor(e.hTheory);
             if (dphiUse != 0.0 || Psh != 0.0) sr.creepRelax[e.id] = applied;
         }
         if (st.time > 0.0) prevStageTime = st.time;

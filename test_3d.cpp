@@ -2668,6 +2668,116 @@ void test3DPrestressLossSection() {
                    "2 TIME=100") ? 1.0 : 0.0, 1.0, 0.0);
 }
 
+void test3DStageCreepShrinkageAge() {
+    std::printf("\n[3D-13] 线性施工阶段龄期徐变曲线与 JTG 收缩增量\n");
+    const double E = 2.0e10, A = 0.25, I = 1.0, J = 0.1, G = 8.0e9;
+    const double L = 5.0, P = -1000.0;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::temp_directory_path();
+    const std::string base = "fem_creep_age_3d_" + std::to_string(stamp);
+    auto loadModel = [&](const std::string& tag, const std::string& body) {
+        const auto p = dir / (base + "_" + tag + ".dat");
+        { std::ofstream out(p); out << body; }
+        Model3D m = readModel3D(p.string());
+        std::remove(p.string().c_str());
+        return m;
+    };
+    const std::string cant =
+        "*NODE\n1 0 0 0\n2 5 0 0\n*ET\n1 BEAM\n*MP\n1 E=2e10 DENS=0\n"
+        "*R\n1 A=0.25 IY=1.0 IZ=1.0 J=0.1 G=8e9 HTH=200\n"
+        "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*BOUNDARY\n1 1-6 0\n";
+    auto tipZ = [&](const Model3D& m) {
+        const auto stages = solveModel3DStages(m);
+        const auto disp = compute3DFinalStageDisplacement(m, stages);
+        for (const auto& d : disp)
+            if (d.node == 2 && d.dof == 3) return d.minVal;
+        return 0.0;
+    };
+    const std::string load1 =
+        "*STAGE_LOAD\n1 NODE=2 DOF=3 VALUE=-1000\n*END\n";
+
+    const Model3D mStatic = loadModel("static", cant
+        + "*STAGE\n1 ACTIVE=1\n" + load1);
+    const double uStatic = tipZ(mStatic);
+    const double uExact = P * L * L * L / (3.0 * E * I);
+    check("3D 静态悬臂端挠度闭式", uStatic, uExact, 1e-9);
+
+    const std::string creepAnalytic =
+        "*CREEP PHI0=2.0 T0=7.0 BETAH=700.0 POWER=0.3 CHI=0.8\n";
+    const std::string stagesAge =
+        "*STAGE\n1 TIME=7 ACTIVE=1\n2 TIME=100\n" + load1;
+    const Model3D mAge = loadModel("age", cant + creepAnalytic + stagesAge);
+    const double dphiAnalytic = creepCoefficientAt3D(mAge, 100.0)
+                              - creepCoefficientAt3D(mAge, 7.0);
+    const double uAge = tipZ(mAge);
+    check("3D 解析龄期徐变端位移 = (1+Δφ)u1",
+          uAge, uStatic * (1.0 + dphiAnalytic), 1e-9);
+
+    const Model3D mManual = loadModel("manual", cant
+        + "*STAGE\n1 ACTIVE=1\n2 DPHI=" + std::to_string(dphiAnalytic)
+        + "\n" + load1);
+    check("3D 龄期徐变与手写 DPHI 同值",
+          tipZ(mManual), uAge, 1e-10);
+
+    const Model3D mOverride = loadModel("override", cant + creepAnalytic
+        + "*STAGE\n1 TIME=7 ACTIVE=1\n2 TIME=100 DPHI=99.0\n" + load1);
+    check("3D 有 TIME 时龄期曲线优先于手写 DPHI",
+          tipZ(mOverride), uAge, 1e-10);
+
+    const Model3D mNoTime = loadModel("notime", cant + creepAnalytic
+        + "*STAGE\n1 ACTIVE=1\n2\n" + load1);
+    check("3D 龄期曲线无 TIME 不产生徐变",
+          tipZ(mNoTime), uStatic, 1e-10);
+
+    const Model3D mJtg = loadModel("jtg", cant
+        + "*CREEP RH=55 FCM=40 T0=7 CHI=0.8\n" + stagesAge);
+    const double dphiJtg = creepCoefficientAt3D(mJtg, 100.0, 200.0)
+                          - creepCoefficientAt3D(mJtg, 7.0, 200.0);
+    check("3D JTG RH/FCM 按理论厚度 Δφ 施加",
+          tipZ(mJtg), uStatic * (1.0 + dphiJtg), 1e-9);
+
+    const std::string fixed =
+        "*NODE\n1 0 0 0\n2 5 0 0\n*ET\n1 BEAM\n*MP\n1 E=2e10 DENS=0\n"
+        "*R\n1 A=0.25 IY=1.0 IZ=1.0 J=0.1 G=8e9 HTH=200\n"
+        "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*BOUNDARY\n1 1-6 0\n2 1 0\n"
+        "*CREEP RH=55 FCM=40 T0=7 CHI=0.8\n"
+        "*STAGE\n1 TIME=7 ACTIVE=1\n2 TIME=100\n3 TIME=200\n*END\n";
+    const Model3D mShr = loadModel("shrink", fixed);
+    const auto srShr = solveModel3DStages(mShr);
+    const auto finShr = compute3DFinalStageBeamForces(mShr, srShr);
+    double nI = 0.0, nJ = 0.0;
+    for (const auto& f : finShr) {
+        if (f.end == 1) nI = f.N;
+        if (f.end == 2) nJ = f.N;
+    }
+    const double eps200 = jtg3362ShrinkageStrain(200.0, 7.0, 7.0, 55.0, 200.0, 40.0);
+    const double eps100 = jtg3362ShrinkageStrain(100.0, 7.0, 7.0, 55.0, 200.0, 40.0);
+    const double p2 = E * A * eps100;
+    const double p3 = E * A * (eps200 - eps100);
+    const double dphi3 = creepCoefficientAt3D(mShr, 200.0, 200.0)
+                       - creepCoefficientAt3D(mShr, 100.0, 200.0);
+    // 第三阶段的 JTG 收缩增量同时松弛上一阶段已积累的收缩压应力：
+    // N_final = P2 + P3 - Δφ3·P2。
+    const double pShr = p2 + p3 - dphi3 * p2;
+    check("3D JTG 龄期收缩+徐变松弛累计端轴力 i", nI, pShr, 1e-9);
+    check("3D JTG 龄期收缩+徐变松弛累计端轴力 j", nJ, pShr, 1e-9);
+
+    Model3D mShr100 = mShr;
+    mShr100.stages.pop_back();
+    const auto sr100 = solveModel3DStages(mShr100);
+    const auto fin100 = compute3DFinalStageBeamForces(mShr100, sr100);
+    double n100 = 0.0;
+    for (const auto& f : fin100) if (f.end == 1) n100 = f.N;
+    check("3D JTG 龄期收缩中间阶段轴力", n100, E * A * eps100, 1e-9);
+
+    const Model3D mBack = loadModel("back", cant + creepAnalytic
+        + "*STAGE\n1 TIME=100 ACTIVE=1\n2 TIME=7\n" + load1);
+    bool backThrew = false;
+    try { (void)solveModel3DStages(mBack); }
+    catch (const std::exception&) { backThrew = true; }
+    check("3D 徐变龄期 TIME 倒退显式拒绝", backThrew ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 int main() {
     setupConsoleUTF8();
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // 崩溃时也能看到已输出的内容
@@ -2699,6 +2809,7 @@ int main() {
         test3DBeamRelease();
         test3DPrestressLossSection();
         test3DTemperatureProfile();
+        test3DStageCreepShrinkageAge();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
         ++g_fail;
