@@ -3435,8 +3435,8 @@ struct LiveBeamEnvelope3D {
 };
 
 // 完整状态影响线：每个车道、每个位置单位集中力下，同一梁端同时产生的
-// N/My/Vz。下游可用同一加载布置在各影响线上积分，得到真正并发的完整
-// 响应向量，而不是分别取 My/Vz 极值后再拼凑。
+// N/Vy/Vz/T/My/Mz 六分量内力。下游可用同一加载布置在各影响线上积分，
+// 得到真正并发的完整响应向量，而不是分别取各分量极值后再拼凑。
 struct LiveBeamStateLane3D {
     int index = 0;
     std::vector<int> nodes;
@@ -3451,7 +3451,7 @@ struct LiveBeamStateInfluence3D {
     int lane = 0;
     int elem = 0;
     int end = 1;
-    std::vector<double> N, My, Vz;
+    std::vector<double> N, Vy, Vz, T, My, Mz;
 };
 
 struct LiveBeamStateData3D {
@@ -3622,7 +3622,7 @@ inline LiveBeamStateData3D compute3DLiveBeamStateInfluences(const Model3D& m) {
                     * static_cast<double>(lane.laneCount) * lane.eccentricity;
         out.lanes.push_back(std::move(meta));
 
-        std::vector<std::vector<double>> eta(tgt.size() * 6,
+        std::vector<std::vector<double>> eta(tgt.size() * 12,
                                              std::vector<double>(npos, 0.0));
         scanLane3D(mc, lane,
             [&](std::size_t k, const std::vector<double>& U,
@@ -3639,10 +3639,13 @@ inline LiveBeamStateData3D compute3DLiveBeamStateInfluences(const Model3D& m) {
                     for (int end = 1; end <= 2; ++end) {
                         const BeamEndForces fi = beamEndForcesAt(fl, dpe, end);
                         const BeamEndForces fb = beamEndForcesAt(fr, dpe, end);
-                        const std::size_t base = t * 6 + (end - 1) * 3;
-                        eta[base + 0][k] = fi.N - fb.N;
-                        eta[base + 1][k] = fi.My - fb.My;
+                        const std::size_t base = t * 12 + (end - 1) * 6;
+                        eta[base + 0][k] = fi.N  - fb.N;
+                        eta[base + 1][k] = fi.Vy - fb.Vy;
                         eta[base + 2][k] = fi.Vz - fb.Vz;
+                        eta[base + 3][k] = fi.T  - fb.T;
+                        eta[base + 4][k] = fi.My - fb.My;
+                        eta[base + 5][k] = fi.Mz - fb.Mz;
                     }
                 }
             });
@@ -3651,8 +3654,10 @@ inline LiveBeamStateData3D compute3DLiveBeamStateInfluences(const Model3D& m) {
                 LiveBeamStateInfluence3D row;
                 row.lane = static_cast<int>(li);
                 row.elem = tgt[t]->id; row.end = end;
-                const std::size_t base = t * 6 + (end - 1) * 3;
-                row.N = eta[base + 0]; row.My = eta[base + 1]; row.Vz = eta[base + 2];
+                const std::size_t base = t * 12 + (end - 1) * 6;
+                row.N  = eta[base + 0]; row.Vy = eta[base + 1];
+                row.Vz = eta[base + 2]; row.T  = eta[base + 3];
+                row.My = eta[base + 4]; row.Mz = eta[base + 5];
                 out.influences.push_back(std::move(row));
             }
         }

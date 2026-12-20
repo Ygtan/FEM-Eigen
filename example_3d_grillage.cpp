@@ -239,8 +239,11 @@ int main(int argc, char** argv) {
             for (const auto& row : states.influences) {
                 sf << "T " << row.lane << " E" << row.elem << endName(row.end)
                    << " N="; writeVec(row.N);
+                sf << " Vy="; writeVec(row.Vy);
+                sf << " Vz="; writeVec(row.Vz);
+                sf << " T="; writeVec(row.T);
                 sf << " My="; writeVec(row.My);
-                sf << " Vz="; writeVec(row.Vz); sf << "\n";
+                sf << " Mz="; writeVec(row.Mz); sf << "\n";
             }
             sf << "end\n";
         }

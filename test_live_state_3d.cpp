@@ -56,11 +56,14 @@ int main() {
     check(close(std::min(vzEnv.first, vzEnv.second), env.VzMin)
           && close(std::max(vzEnv.first, vzEnv.second), env.VzMax),
           "Vz 完整影响线与旧活载包络同值");
-    bool finite = row.N.size() == 2 && row.My.size() == 2 && row.Vz.size() == 2;
+    bool finite = row.N.size() == 2 && row.Vy.size() == 2 && row.Vz.size() == 2
+               && row.T.size() == 2 && row.My.size() == 2 && row.Mz.size() == 2;
     for (std::size_t i = 0; i < row.N.size(); ++i)
-        finite &= std::isfinite(row.N[i]) && std::isfinite(row.My[i]) && std::isfinite(row.Vz[i]);
+        finite &= std::isfinite(row.N[i]) && std::isfinite(row.Vy[i])
+               && std::isfinite(row.Vz[i]) && std::isfinite(row.T[i])
+               && std::isfinite(row.My[i]) && std::isfinite(row.Mz[i]);
     check(finite && (std::abs(row.N[1]) > 0.0 || std::abs(row.My[1]) > 0.0),
-          "N/My/Vz 三维响应向量有限且非平凡");
+          "N/Vy/Vz/T/My/Mz 六分量三维响应向量有限且非平凡");
 
     // 同一加载布置的直接状态值：q 仅加在 phi>0 的位置，P 加在 phi 最大位置。
     const double a = 0.3, b = -0.2, c = 0.5;
@@ -109,8 +112,37 @@ int main() {
           && close(data2.lanes[1].q, -4000.0)
           && close(data2.lanes[1].factor, 1.3 * 0.9 * 2.0 * 1.2),
           "多车道元数据按各自车道而非共享横向系数保存");
+
+    // 横向 lane（DOF=2）验证 Vy/Mz，扭矩 lane（DOF=4，绕梁轴 X 的转角）验证 T；
+    // 悬臂 10 m、梁端单位集中荷载下自由端位置影响线应给出单位剪力/弯矩/扭矩。
+    Model3D m3;
+    m3.nodes = m.nodes; m3.constraints = m.constraints; m3.elements = m.elements;
+    m3.stages = m.stages;
+    Model3D::Lane3D laneLat = lane, laneTor = lane;
+    laneLat.dof = 2; laneLat.impact = 1.0; laneLat.reduction = 1.0;
+    laneLat.laneCount = 1; laneLat.eccentricity = 1.0;
+    laneTor.dof = 4; laneTor.impact = 1.0; laneTor.reduction = 1.0;
+    laneTor.laneCount = 1; laneTor.eccentricity = 1.0;
+    m3.lanes = {laneLat, laneTor};
+    const LiveBeamStateData3D data3 = compute3DLiveBeamStateInfluences(m3);
+    const LiveBeamStateInfluence3D* latRow = nullptr;
+    const LiveBeamStateInfluence3D* torRow = nullptr;
+    for (const auto& r : data3.influences) {
+        if (r.elem != 1 || r.end != 1) continue;
+        if (r.lane == 0) latRow = &r;
+        if (r.lane == 1) torRow = &r;
+    }
+    const bool latOk = latRow && latRow->Vy.size() == 2
+        && close(std::abs(latRow->Vy[1]), 1.0, 1e-6)
+        && close(std::abs(latRow->Mz[1]), 10.0, 1e-6)
+        && close(latRow->Vz[1], 0.0, 1e-8);
+    const bool torOk = torRow && torRow->T.size() == 2
+        && close(std::abs(torRow->T[1]), 1.0, 1e-6)
+        && close(torRow->Vy[1], 0.0, 1e-8);
+    check(data3.influences.size() == 4 && latOk && torOk,
+          "横向车道输出 Vy/Mz、扭矩车道输出 T 且与单位荷载闭式值一致");
     (void)imp;
     if (failures) return 1;
-    std::cout << "ALL PASS — live N/My/Vz state influences\n";
+    std::cout << "ALL PASS — live six-component state influences\n";
     return 0;
 }
