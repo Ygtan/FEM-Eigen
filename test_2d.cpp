@@ -5,6 +5,7 @@
 #include "fem_2d.hpp"
 #include "section.hpp"
 #include "prestress_loss.hpp"
+#include "prestress_loss_output_2d.hpp"
 #include "code_loads.hpp"
 #include "test_common.hpp"
 
@@ -1326,6 +1327,60 @@ void testStagePrestressAgeEvolution() {
     mcon.stages[1].addedConstraints.push_back({5, 1, 0.0});
     check("STAGEEVOL 演化期间改变轴向约束显式报错",
           throws([&] { solveModel2DStages(mcon); }) ? 1.0 : 0.0, 1.0, 0.0);
+
+    // STAGEEVOL=1 与放张/重新激活联动：保持首次张拉 t0；放张期间仍按
+    // 当前阶段 TIME 更新理论龄期状态，但不向结构追加预应力增量荷载；
+    // 重新激活按当前龄期有效力恢复。
+    Model2D ml = m;
+    Model2D::Stage l1 = s1;
+    Model2D::Stage l2;
+    l2.id = 2; l2.time = 100.0; l2.prestressRelease = {{1, 1}};
+    Model2D::Stage l3;
+    l3.id = 3; l3.time = 200.0; l3.prestressReactivate = {{1, 1}};
+    ml.stages = {l1, l2, l3};
+    const auto rl = solveModel2DStages(ml);
+    const PrestressLossResult r200 = computePrestressLossesAtAge(in, 7.0, 200.0);
+    const double ratio100 = r100.sigmaPe / in.sigmaCon;
+    const double ratio200 = r200.sigmaPe / in.sigmaCon;
+    check("STAGEEVOL+生命周期 三阶段均返回结果",
+          rl.size() == 3 ? 1.0 : 0.0, 1.0, 0.0);
+    check("STAGEEVOL+生命周期 阶段1 轴力为 t0 即时值",
+          rl[0].forces[0].N1, -1.0e6, 1e-9);
+    check("STAGEEVOL+生命周期 放张后结构轴力归零",
+          rl[1].forces[0].N1, 0.0, 1e-8);
+    check("STAGEEVOL+生命周期 放张阶段保留理论 Pe",
+          rl[1].prestressStates.empty() ? -1.0
+              : rl[1].prestressStates[0].Pe,
+          1.0e6 * ratio100, 1e-9);
+    check("STAGEEVOL+生命周期 放张阶段状态标为 inactive 且 t0/t 正确",
+          !rl[1].prestressStates.empty()
+              && !rl[1].prestressStates[0].active
+              && std::abs(rl[1].prestressStates[0].t0 - 7.0) < 1e-12
+              && std::abs(rl[1].prestressStates[0].t - 100.0) < 1e-12
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("STAGEEVOL+生命周期 重新激活按 t=200 有效力恢复",
+          rl[2].forces[0].N1, -1.0e6 * ratio200, 1e-9);
+    check("STAGEEVOL+生命周期 重新激活保持首次张拉 t0",
+          !rl[2].prestressStates.empty()
+              && rl[2].prestressStates[0].active
+              && rl[2].prestressStates[0].tensionStage == 1
+              && std::abs(rl[2].prestressStates[0].t0 - 7.0) < 1e-12
+              && std::abs(rl[2].prestressStates[0].t - 200.0) < 1e-12
+              ? 1.0 : 0.0, 1.0, 0.0);
+    const std::string stateTxt = formatStagePrestressStateSection2D(rl);
+    const auto pos1 = stateTxt.find("STAGE1 T1 P1");
+    const auto pos2 = stateTxt.find("STAGE2 T1 P1");
+    const auto pos3 = stateTxt.find("STAGE3 T1 P1");
+    const auto end3 = stateTxt.find('\n', pos3);
+    const bool seg1Clean = pos1 != std::string::npos && pos2 != std::string::npos
+        && stateTxt.substr(pos1, pos2 - pos1).find("ACTIVE=0") == std::string::npos;
+    const bool seg2Active = pos2 != std::string::npos && pos3 != std::string::npos
+        && stateTxt.substr(pos2, pos3 - pos2).find("ACTIVE=0") != std::string::npos;
+    const bool seg3Clean = pos3 != std::string::npos && end3 != std::string::npos
+        && stateTxt.substr(pos3, end3 - pos3).find("ACTIVE=0") == std::string::npos;
+    check("STAGEEVOL+生命周期 2D 状态段仅放张行写 ACTIVE=0",
+          seg1Clean && seg2Active && seg3Clean
+              ? 1.0 : 0.0, 1.0, 0.0);
 }
 
 void testStagePrestressLifecycle() {
@@ -1539,20 +1594,6 @@ void testStagePrestressLifecycle() {
         bad.stages[0].prestresses[0].Ap = 1e-4;
         bad.stages[0].prestresses[0].Ep = 1.95e11;
         check("生命周期·TENDON 阶段束明确拒绝",
-              throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
-    }
-    {
-        Model2D bad = lifecycleModel();
-        bad.stages[1].prestressRelease = {{1, 1}};
-        PrestressLossInput li;
-        li.sigmaCon = 1395e6; li.Ep = 1.95e11; li.Ec = 3.45e10;
-        li.fpk = 1860e6; li.tendonLength = 10.0; li.finalEffective = 1;
-        li.c2d = 1; li.stageEvolve = 1; li.rho = 0.005; li.rhoPs = 1.0;
-        bad.prestressLosses[1] = li;
-        bad.stages[0].prestresses[0].lossRef = 1;
-        bad.stages[0].time = 7.0;
-        bad.stages[1].time = 100.0;
-        check("生命周期·与 STAGEEVOL=1 混用明确拒绝",
               throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
     }
     {

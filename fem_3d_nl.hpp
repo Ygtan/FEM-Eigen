@@ -2920,15 +2920,13 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             anyLifecycle = true;
             break;
         }
-    if (anyLifecycle && stageEvolution)
-        throw std::runtime_error(
-            "三维非线性 STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
     struct LifecyclePrestress3D {
         Model3D::Prestress3D ps;
         double Pe = 0.0;
         bool active = true;
     };
     std::map<std::pair<int, int>, LifecyclePrestress3D> lifecyclePrestresses;
+    std::map<std::pair<int, int>, std::size_t> evolvedLifecycleIndex;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevCreepTime)
@@ -3095,7 +3093,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             if (!(newRatio > 0.0 && newRatio <= 1.0))
                 throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
             const double dPe = ev.ps.P * (newRatio - ev.ratio);
-            if (std::abs(dPe) > 1e-12)
+            if (ev.active && std::abs(dPe) > 1e-12)
                 psKeep[++psSeq] = prestressEquivalentLoadsAtPe(
                     m, mc.elements, ev.ps, dPe, stag + " 已张拉束龄期演化");
             ev.currentDetail = d;
@@ -3132,6 +3130,23 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             auto applyRefs = [&](const std::vector<std::pair<int, int>>& refs,
                                  bool release) {
                 for (const auto& ref : refs) {
+                    auto eit = evolvedLifecycleIndex.find(ref);
+                    if (eit != evolvedLifecycleIndex.end()) {
+                        auto& ev = evolvedPrestresses[eit->second];
+                        if (release && !ev.active)
+                            throw std::runtime_error(stag + " 放张的阶段束已处于放张状态："
+                                + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                        if (!release && ev.active)
+                            throw std::runtime_error(stag + " 重新激活的阶段束尚未放张："
+                                + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                        const double PeNow = ev.ps.P * ev.ratio;
+                        psKeep[++psSeq] = prestressEquivalentLoadsAtPe(
+                            m, mc.elements, ev.ps, release ? -PeNow : PeNow,
+                            stag + (release ? " 放张阶段束 " : " 重新激活阶段束 ")
+                                + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                        ev.active = !release;
+                        continue;
+                    }
                     auto it = lifecyclePrestresses.find(ref);
                     if (it == lifecyclePrestresses.end())
                         throw std::runtime_error(stag + " 的阶段束引用不存在："
@@ -3168,13 +3183,23 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                     ev.tensionStage = st.id;
                     ev.currentDetail = ps.lossDetail;
                     evolvedPrestresses.push_back(ev);
+                    evolvedLifecycleIndex[{st.id, ps.id}] =
+                        evolvedPrestresses.size() - 1;
                 }
             }
         }
         if (anyLifecycle) {
-            for (const auto& ps : stepPrestresses)
-                lifecyclePrestresses[{st.id, ps.id}] =
-                    {ps, ps.P * ps.loss, true};
+            for (const auto& ps : stepPrestresses) {
+                bool isEvolved = false;
+                if (ps.lossRef > 0) {
+                    const auto it = m.prestressLosses.find(ps.lossRef);
+                    isEvolved = (it != m.prestressLosses.end()
+                                 && it->second.stageEvolve != 0);
+                }
+                if (!isEvolved)
+                    lifecyclePrestresses[{st.id, ps.id}] =
+                        {ps, ps.P * ps.loss, true};
+            }
         }
         if (stageEvolution) {
             stagePrestressStates.reserve(evolvedPrestresses.size());
@@ -3190,6 +3215,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                 s.ratio = ev.ratio;
                 s.Pe = ev.ps.P * ev.ratio;
                 s.detail = ev.currentDetail;
+                s.active = ev.active;
                 stagePrestressStates.push_back(s);
             }
         }

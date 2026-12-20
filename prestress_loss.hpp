@@ -139,6 +139,7 @@ struct StagePrestressState {
     double ratio = 0.0;     // 当前有效比 σpe/σcon
     double Pe = 0.0;        // 当前有效预加力 P·ratio (N)
     PrestressLossResult detail; // 当前龄期的分项损失（同一次公式）
+    bool active = true;     // 生命周期活动状态（默认 true；放张期间 false）
 };
 
 inline PrestressLossResult computePrestressLosses(const PrestressLossInput& in) {

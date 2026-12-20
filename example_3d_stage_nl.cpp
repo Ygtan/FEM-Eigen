@@ -112,7 +112,8 @@ int main(int argc, char** argv) {
                         << " T0=" << ps.t0 << " T=" << ps.t
                         << " P=" << ps.P << " LOSS=" << ps.ratio
                         << " PE=" << ps.Pe << " SPE=" << ps.detail.sigmaPe
-                        << " SL6=" << ps.detail.sigmaL6 << "\n";
+                        << " SL6=" << ps.detail.sigmaL6
+                        << (ps.active ? "" : " ACTIVE=0") << "\n";
                 }
                 out.precision(oldPrec);
             }

@@ -1324,8 +1324,41 @@ void testNonlinearStagePrestress() {
     }
     {
         Model3D agedLife = aged;
-        agedLife.stages[1].prestressRelease = {{1, 1}};
-        nlThrow(agedLife, "三维非线性生命周期·STAGEEVOL=1 混用拒绝");
+        Model3D::Stage3D ar2;
+        ar2.id = 2; ar2.time = 100.0; ar2.prestressRelease = {{1, 1}};
+        Model3D::Stage3D ar3;
+        ar3.id = 3; ar3.time = 200.0; ar3.prestressReactivate = {{1, 1}};
+        agedLife.stages = {a1, ar2, ar3};
+        resolvePrestressLosses3D(agedLife);
+        const auto rag = solveModel3DStagesNonlinear(agedLife, nl);
+        const double rr200 = computePrestressLossesAtAge(eli, 7.0, 200.0).sigmaPe
+                           / eli.sigmaCon;
+        check("三维非线性 STAGEEVOL+生命周期三阶段均收敛",
+              rag.size() == 3 && rag[0].converged && rag[1].converged
+                  && rag[2].converged ? 1.0 : 0.0, 1.0, 0.0);
+        if (rag.size() == 3) {
+            const double u1 = rag[0].u[rag[0].dm.safeDof(2, 0)];
+            const double u2 = rag[1].u[rag[1].dm.safeDof(2, 0)];
+            const double u3 = rag[2].u[rag[2].dm.safeDof(2, 0)];
+            check("三维非线性 STAGEEVOL+生命周期放张后位移归零",
+                  u2, 0.0, 1e-6);
+            check("三维非线性 STAGEEVOL+生命周期放张保留理论 Pe 且 inactive",
+                  rag[1].prestressStates.size() == 1
+                      && !rag[1].prestressStates[0].active
+                      && std::abs(rag[1].prestressStates[0].Pe - Pe * r100)
+                             <= 1e-9 * Pe ? 1.0 : 0.0, 1.0, 0.0);
+            check("三维非线性 STAGEEVOL+生命周期重新激活按 t=200 恢复",
+                  u3, -Pe * rr200 * 10.0 / (E * A), 1e-5);
+            check("三维非线性 STAGEEVOL+生命周期重新激活保持 t0",
+                  rag[2].prestressStates.size() == 1
+                      && rag[2].prestressStates[0].active
+                      && rag[2].prestressStates[0].tensionStage == 1
+                      && std::abs(rag[2].prestressStates[0].t0 - 7.0) < 1e-12
+                      && std::abs(rag[2].prestressStates[0].t - 200.0) < 1e-12
+                      ? 1.0 : 0.0, 1.0, 0.0);
+            check("三维非线性 STAGEEVOL+生命周期首阶段仍为 t0 即时值",
+                  u1, -Pe * 10.0 / (E * A), 1e-6);
+        }
     }
 
     bool nlBackwardThrew = false;

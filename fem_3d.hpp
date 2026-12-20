@@ -1949,6 +1949,7 @@ struct EvolvedStagePrestress3D {
     double tensionTime = 0.0;
     int tensionStage = 0;
     PrestressLossResult currentDetail;
+    bool active = true;
 };
 
 // 预检所有阶段束引用的损失表：任一 STAGEEVOL=1 即开启三维龄期演化，并要求
@@ -1988,15 +1989,13 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             anyLifecycle = true;
             break;
         }
-    if (anyLifecycle && stageEvolution)
-        throw std::runtime_error(
-            "三维 STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
     struct LifecyclePrestress3D {
         Model3D::Prestress3D ps;
         double Pe = 0.0;
         bool active = true;
     };
     std::map<std::pair<int, int>, LifecyclePrestress3D> lifecyclePrestresses;
+    std::map<std::pair<int, int>, std::size_t> evolvedLifecycleIndex;
 
     // 累积位移按**节点**存：各阶段的自由度编号不同（见 StageResult3D::dm），
     // 但"节点 n 沿 x 的位移"这个物理量跨阶段连续。索的弦长必须用累积变形后
@@ -2345,7 +2344,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             if (!(newRatio > 0.0 && newRatio <= 1.0))
                 throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
             const double dPe = ev.ps.P * (newRatio - ev.ratio);
-            if (std::abs(dPe) > 1e-12)
+            if (ev.active && std::abs(dPe) > 1e-12)
                 psLoads.push_back(buildPsEquiv(
                     ev.ps, dPe, stag + " 已张拉束龄期演化"));
             ev.currentDetail = d;
@@ -2376,10 +2375,13 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                     ev.tensionStage = st.id;
                     ev.currentDetail = ps.lossDetail;
                     evolvedPrestresses.push_back(ev);
+                    evolvedLifecycleIndex[{st.id, ps.id}] =
+                        evolvedPrestresses.size() - 1;
                 }
             }
         }
-        // 阶段束生命周期：固定有效系数束可在后续阶段放张（-Pe）或重新激活（+Pe）。
+        // 阶段束生命周期：固定束按 ±Pe，STAGEEVOL 束按当前龄期有效力
+        // ±P·ratio 放张/重新激活；放张期间不施加龄期增量，重新激活恢复当前力。
         if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
             auto validateRefs = [&](const std::vector<std::pair<int, int>>& refs,
                                     const char* key) {
@@ -2408,6 +2410,23 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             auto applyRefs = [&](const std::vector<std::pair<int, int>>& refs,
                                  bool release) {
                 for (const auto& ref : refs) {
+                    auto eit = evolvedLifecycleIndex.find(ref);
+                    if (eit != evolvedLifecycleIndex.end()) {
+                        auto& ev = evolvedPrestresses[eit->second];
+                        if (release && !ev.active)
+                            throw std::runtime_error(stag + " 放张的阶段束已处于放张状态："
+                                + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                        if (!release && ev.active)
+                            throw std::runtime_error(stag + " 重新激活的阶段束尚未放张："
+                                + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                        const double PeNow = ev.ps.P * ev.ratio;
+                        psLoads.push_back(buildPsEquiv(
+                            ev.ps, release ? -PeNow : PeNow,
+                            stag + (release ? " 放张阶段束 " : " 重新激活阶段束 ")
+                                + std::to_string(ref.first) + ":" + std::to_string(ref.second)));
+                        ev.active = !release;
+                        continue;
+                    }
                     auto it = lifecyclePrestresses.find(ref);
                     if (it == lifecyclePrestresses.end())
                         throw std::runtime_error(stag + " 的阶段束引用不存在："
@@ -2452,6 +2471,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 s.ratio = ev.ratio;
                 s.Pe = ev.ps.P * ev.ratio;
                 s.detail = ev.currentDetail;
+                s.active = ev.active;
                 stagePrestressStates.push_back(s);
             }
         }

@@ -3199,6 +3199,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         int endNode = 0;
         bool startAxialFixed = false;
         bool endAxialFixed = false;
+        bool active = true;
     };
     std::vector<EvolvedPrestress2D> evolvedPrestresses;
     bool stageEvolution = false;
@@ -3223,9 +3224,6 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
             anyLifecycle = true;
             break;
         }
-    if (anyLifecycle && stageEvolution)
-        throw std::runtime_error(
-            "2D STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
     if (anyLifecycle) {
         for (const auto& st : stages)
             for (const auto& ps : st.prestresses)
@@ -3245,6 +3243,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         std::vector<Model2D::ElemLoad> elemLoads;
     };
     std::map<std::pair<int, int>, LifecyclePrestress2D> lifecyclePrestresses;
+    std::map<std::pair<int, int>, std::size_t> evolvedLifecycleIndex;
 
     for (const auto& st : stages) {
         for (int id : st.activate) {
@@ -3296,7 +3295,8 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         mc.loads = cumulativeLoads;
         mc.elemLoads = cumulativeElemLoads;
         // 阶段束生命周期：放张施加 -Pe、重新激活施加 +Pe（固定有效系数）。
-        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+        if (!stageEvolution
+                && (!st.prestressRelease.empty() || !st.prestressReactivate.empty())) {
             auto validateRefs = [&](const std::vector<std::pair<int, int>>& refs,
                                     const char* key) {
                 for (std::size_t i = 0; i < refs.size(); ++i) {
@@ -3519,7 +3519,8 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 throw std::runtime_error("STAGEEVOL=1 阶段 TIME 不能倒退");
             mc.prestressLossDetails.clear();
             mc.prestressForces.clear();
-            // 已张拉束：重新按本阶段龄期算 σl6，以 ΔPe 施加增量等效荷载。
+            // 已张拉束：始终更新当前龄期的理论有效比；只有活动束才施加
+            // ΔPe，放张期间保留龄期记录但不向结构追加预应力荷载。
             for (auto& ev : evolvedPrestresses) {
                 if (st.time < ev.tensionTime - 1e-12)
                     throw std::runtime_error("STAGEEVOL=1 阶段 TIME 不能倒退");
@@ -3533,16 +3534,122 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 if (!(newRatio > 0.0 && newRatio <= 1.0))
                     throw std::runtime_error("STAGEEVOL=1 有效预应力比不在 (0,1]");
                 const double dPe = ev.ps.P * (newRatio - ev.ratio);
-                if (std::abs(dPe) > 1e-12)
+                if (ev.active && std::abs(dPe) > 1e-12)
                     applyEquivPrestressLoads2D(mc, ev.ps, dPe);
                 ev.currentDetail = d;
                 ev.ratio = newRatio;
             }
+            // STAGEEVOL=1 下的生命周期：先演化到当前阶段有效比，再按当前
+            // Pe 放张/重新激活；t0 保持首次张拉阶段不变（重新激活是同一束
+            // 恢复当前龄期有效力，而不是重开损失时钟）。
+            if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+                auto validateRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                        const char* key) {
+                    for (std::size_t i = 0; i < refs.size(); ++i) {
+                        const auto& ref = refs[i];
+                        if (ref.first <= 0 || ref.second <= 0)
+                            throw std::runtime_error(std::string("*STAGE ")
+                                + std::to_string(st.id) + " 的 " + key
+                                + " 阶段号与束号必须为正整数");
+                        if (ref.first >= st.id)
+                            throw std::runtime_error(std::string("*STAGE ")
+                                + std::to_string(st.id) + " 的 " + key
+                                + " 只能引用更早阶段的束："
+                                + std::to_string(ref.first) + ":"
+                                + std::to_string(ref.second));
+                        if (std::find(refs.begin(), refs.begin() + i, ref)
+                                != refs.begin() + i)
+                            throw std::runtime_error(std::string("*STAGE ")
+                                + std::to_string(st.id) + " 的 " + key
+                                + " 重复引用阶段束 " + std::to_string(ref.first)
+                                + ":" + std::to_string(ref.second));
+                    }
+                };
+                validateRefs(st.prestressRelease, "PRESTRESS_OFF");
+                validateRefs(st.prestressReactivate, "PRESTRESS_ON");
+                for (const auto& ref : st.prestressRelease)
+                    if (std::find(st.prestressReactivate.begin(),
+                                  st.prestressReactivate.end(), ref)
+                            != st.prestressReactivate.end())
+                        throw std::runtime_error(std::string("*STAGE ")
+                            + std::to_string(st.id)
+                            + " 不能在同一阶段同时放张和重新激活同一阶段束 "
+                            + std::to_string(ref.first) + ":"
+                            + std::to_string(ref.second));
+                auto applyRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                     bool release) {
+                    for (const auto& ref : refs) {
+                        auto eit = evolvedLifecycleIndex.find(ref);
+                        if (eit != evolvedLifecycleIndex.end()) {
+                            auto& ev = evolvedPrestresses[eit->second];
+                            if (release && !ev.active)
+                                throw std::runtime_error(std::string("*STAGE ")
+                                    + std::to_string(st.id)
+                                    + " 放张的阶段束已处于放张状态："
+                                    + std::to_string(ref.first) + ":"
+                                    + std::to_string(ref.second));
+                            if (!release && ev.active)
+                                throw std::runtime_error(std::string("*STAGE ")
+                                    + std::to_string(st.id)
+                                    + " 重新激活的阶段束尚未放张："
+                                    + std::to_string(ref.first) + ":"
+                                    + std::to_string(ref.second));
+                            const double PeNow = ev.ps.P * ev.ratio;
+                            applyEquivPrestressLoads2D(mc, ev.ps,
+                                release ? -PeNow : PeNow);
+                            ev.active = !release;
+                            continue;
+                        }
+                        auto it = lifecyclePrestresses.find(ref);
+                        if (it == lifecyclePrestresses.end())
+                            throw std::runtime_error(std::string("*STAGE ")
+                                + std::to_string(st.id) + " 的阶段束引用不存在："
+                                + std::to_string(ref.first) + ":"
+                                + std::to_string(ref.second));
+                        if (release && !it->second.active)
+                            throw std::runtime_error(std::string("*STAGE ")
+                                + std::to_string(st.id)
+                                + " 放张的阶段束已处于放张状态："
+                                + std::to_string(ref.first) + ":"
+                                + std::to_string(ref.second));
+                        if (!release && it->second.active)
+                            throw std::runtime_error(std::string("*STAGE ")
+                                + std::to_string(st.id)
+                                + " 重新激活的阶段束尚未放张："
+                                + std::to_string(ref.first) + ":"
+                                + std::to_string(ref.second));
+                        for (int eid : it->second.ps.elems) {
+                            bool elemActive = false;
+                            for (const auto& e : mc.elements)
+                                if (e.id == eid) { elemActive = true; break; }
+                            if (!elemActive)
+                                throw std::runtime_error(
+                                    std::string("*STAGE ")
+                                    + std::to_string(st.id)
+                                    + (release ? " 放张" : " 重新激活")
+                                    + "阶段束引用的单元在本阶段未激活："
+                                    + std::to_string(eid));
+                        }
+                        const double sign = release ? -1.0 : 1.0;
+                        for (const auto& ld : it->second.loads)
+                            mc.loads.push_back({ld.node, ld.dof, sign * ld.value});
+                        for (const auto& el : it->second.elemLoads)
+                            mc.elemLoads.push_back({el.elem, el.dir,
+                                sign * el.q1, sign * el.q2});
+                        it->second.active = !release;
+                    }
+                };
+                applyRefs(st.prestressRelease, true);
+                applyRefs(st.prestressReactivate, false);
+            }
             // 本阶段新张拉束：以本阶段 TIME 作为 t0，t0=t 时 σl6=0。
-            for (const auto& ps : st.prestresses) {
+            for (std::size_t k = 0; k < st.prestresses.size(); ++k) {
+                const auto& ps = st.prestresses[k];
+                const int psId = static_cast<int>(k) + 1;
                 double ratio = ps.loss;
                 double sigmaCon = 0.0;
                 bool haveDetail = false;
+                bool isEvolved = false;
                 PrestressLossResult detail;
                 if (ps.lossRef > 0) {
                     const auto it = m.prestressLosses.find(ps.lossRef);
@@ -3554,12 +3661,14 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                         throw std::runtime_error("*PRESTRESS_LOSS 的 SIGMA_CON 必须 >0");
                     sigmaCon = li.sigmaCon;
                     if (li.stageEvolve != 0) {
+                        isEvolved = true;
                         if (ps.elems.empty())
                             throw std::runtime_error("*STAGE_PRESTRESS 的 ELEM 列表为空");
                         detail = computePrestressLossesAtAge(li, st.time, st.time);
                         ratio = detail.sigmaPe / li.sigmaCon;
                         EvolvedPrestress2D ev;
                         ev.ps = ps;
+                        ev.ps.id = psId;
                         ev.lossInput = li;
                         ev.ratio = ratio;
                         ev.tensionTime = st.time;
@@ -3572,6 +3681,8 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                         ev.startAxialFixed = axialConstrained2D(mc, ev.startNode);
                         ev.endAxialFixed = axialConstrained2D(mc, ev.endNode);
                         evolvedPrestresses.push_back(ev);
+                        evolvedLifecycleIndex[{st.id, psId}] =
+                            evolvedPrestresses.size() - 1;
                     } else {
                         detail = computePrestressLosses(li);
                         ratio = detail.sigmaPe / li.sigmaCon;
@@ -3583,12 +3694,27 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 const double Pe = ps.P * ratio;
                 applyEquivPrestressLoads2D(mc, ps, Pe);
                 if (haveDetail) {
-                    mc.prestressLossDetails.push_back({ps.id, detail, sigmaCon});
+                    mc.prestressLossDetails.push_back({psId, detail, sigmaCon});
                     mc.prestressForces.push_back(
-                        PrestressStageForce2D{ps.id, ps.P, ratio, Pe, sigmaCon});
+                        PrestressStageForce2D{psId, ps.P, ratio, Pe, sigmaCon});
                 } else {
                     mc.prestressForces.push_back(
-                        PrestressStageForce2D{ps.id, ps.P, ratio, Pe, 0.0});
+                        PrestressStageForce2D{psId, ps.P, ratio, Pe, 0.0});
+                }
+                if (anyLifecycle && !isEvolved) {
+                    Model2D scratch = mc;
+                    scratch.loads.clear();
+                    scratch.elemLoads.clear();
+                    scratch.prestresses.clear();
+                    applyEquivPrestressLoads2D(scratch, ps, Pe);
+                    LifecyclePrestress2D rec;
+                    rec.ps = ps;
+                    rec.ps.id = psId;
+                    rec.Pe = Pe;
+                    rec.active = true;
+                    rec.loads = scratch.loads;
+                    rec.elemLoads = scratch.elemLoads;
+                    lifecyclePrestresses[{st.id, psId}] = rec;
                 }
             }
             stagePrestressStates.reserve(evolvedPrestresses.size());
@@ -3604,6 +3730,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 s.ratio = ev.ratio;
                 s.Pe = ev.ps.P * ev.ratio;
                 s.detail = ev.currentDetail;
+                s.active = ev.active;
                 stagePrestressStates.push_back(s);
             }
         } else if (!mc.prestresses.empty()) {

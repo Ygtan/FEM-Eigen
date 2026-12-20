@@ -169,6 +169,7 @@ int main(int argc, char** argv) {
                         << " PE=" << s.Pe
                         << " SPE=" << s.detail.sigmaPe
                         << " SL6=" << s.detail.sigmaL6
+                        << (s.active ? "" : " ACTIVE=0")
                         << "\n";
                 }
             }

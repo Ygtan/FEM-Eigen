@@ -1626,16 +1626,53 @@ void test3DStagePrestressLifecycle() {
               throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
     }
     {
-        Model3D bad = twoStage();
-        bad.stages[1].prestressRelease = {{1, 1}};
+        Model3D m = prestressBeam(true, 0.0);
         PrestressLossInput li;
         li.sigmaCon = 1395e6; li.Ep = 1.95e11; li.Ec = 3.45e10;
-        li.fpk = 1860e6; li.tendonLength = 10.0; li.finalEffective = 1;
-        li.c2d = 1; li.stageEvolve = 1; li.rho = 0.005; li.rhoPs = 1.0;
-        bad.prestressLosses[1] = li;
-        bad.stages[0].prestresses[0].lossRef = 1;
-        bad.stages[0].time = 7.0; bad.stages[1].time = 100.0;
-        check("3D 生命周期·与 STAGEEVOL=1 混用拒绝",
+        li.fpk = 1860e6; li.tendonLength = 30.0; li.psi = 0.0;
+        li.zeta = 0.3; li.sigmaPc6 = 8e6; li.rho = 0.005; li.rhoPs = 1.0;
+        li.c2d = 1; li.finalEffective = 1; li.stageEvolve = 1;
+        li.eps0 = 0.529e-3; li.phi0 = 2.0; li.cRh = 55.0; li.cH = 100.0;
+        li.cT0 = 7.0; li.cTs = 3.0; li.cT = 100.0;
+        m.prestressLosses[1] = li;
+        Model3D::Stage3D a;
+        a.id = 1; a.activate = {1}; a.time = 7.0;
+        Model3D::Prestress3D ps;
+        ps.elems = {1}; ps.P = Pe; ps.e = 0.0; ps.loss = 1.0; ps.lossRef = 1;
+        a.prestresses.push_back(ps);
+        Model3D::Stage3D b;
+        b.id = 2; b.time = 100.0; b.prestressRelease = {{1, 1}};
+        Model3D::Stage3D c;
+        c.id = 3; c.time = 200.0; c.prestressReactivate = {{1, 1}};
+        m.stages = {a, b, c};
+        resolvePrestressLosses3D(m);
+        const auto rs = solveModel3DStages(m);
+        const double r100 = computePrestressLossesAtAge(li, 7.0, 100.0).sigmaPe
+                          / li.sigmaCon;
+        const double r200 = computePrestressLossesAtAge(li, 7.0, 200.0).sigmaPe
+                          / li.sigmaCon;
+        const auto f2 = forceOf(
+            compute3DFinalStageBeamForces(m, {rs[0], rs[1]}), 1, 1);
+        const auto f3 = forceOf(compute3DFinalStageBeamForces(m, rs), 1, 1);
+        check("3D STAGEEVOL+生命周期·放张后累计轴力归零",
+              f2.N, 0.0, 1e-8);
+        check("3D STAGEEVOL+生命周期·放张状态保留理论 Pe 且 inactive",
+              rs[1].prestressStates.size() == 1
+                  && !rs[1].prestressStates[0].active
+                  && closeTo(rs[1].prestressStates[0].Pe, Pe * r100, 1e-9)
+              ? 1.0 : 0.0, 1.0, 0.0);
+        check("3D STAGEEVOL+生命周期·重新激活按 t=200 有效力恢复",
+              f3.N, -Pe * r200, 1e-9);
+        check("3D STAGEEVOL+生命周期·重新激活保持首次张拉 t0",
+              rs[2].prestressStates.size() == 1
+                  && rs[2].prestressStates[0].active
+                  && rs[2].prestressStates[0].tensionStage == 1
+                  && std::abs(rs[2].prestressStates[0].t0 - 7.0) < 1e-12
+                  && std::abs(rs[2].prestressStates[0].t - 200.0) < 1e-12
+              ? 1.0 : 0.0, 1.0, 0.0);
+        Model3D bad = m;
+        bad.stages[1].time = 0.0;
+        check("3D STAGEEVOL+生命周期·阶段缺 TIME 报错",
               throws([&] { solveModel3DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
     }
     {

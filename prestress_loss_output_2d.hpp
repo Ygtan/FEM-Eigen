@@ -216,12 +216,20 @@ inline std::string formatStagePrestressStateSection2D(
               "状态可报，不输出零值或把张拉即时明细重复冒充演化历史。\n";
         return ss.str();
     }
+    bool anyInactive = false;
+    for (const auto& sr : stages)
+        for (const auto& s : sr.prestressStates)
+            if (!s.active) { anyInactive = true; break; }
     ss << "NSTATE=" << nRows << " BASIS=2d_stage\n";
     ss << "NOTE=2D 施工阶段 STAGEEVOL=1 预应力龄期演化状态（只读结果段）；"
           "行首 STAGE<n> 为当前阶段，T<t0阶段> P<出线束号> 为首次张拉阶段的稳定束键；"
           "T0 为首次张拉阶段龄期（d），T 为当前阶段龄期（d），P 为张拉控制力（N），"
           "LOSS 为当前有效比 σpe/σcon，PE=P*LOSS，SPE 与 SL6 为当前龄期分项结果（Pa）。"
-          "各值均来自内核阶段求解同一次计算，不重新求解；本段不构成规范承载力或裂缝判定。\n";
+          "各值均来自内核阶段求解同一次计算，不重新求解；本段不构成规范承载力或裂缝判定。";
+    if (anyInactive)
+        ss << " ACTIVE=0 表示该束在本阶段结构上已放张（不追加预应力增量荷载），"
+              "但理论龄期状态 LOSS/PE/SPE/SL6 仍保留；ACTIVE 缺省视为 1。";
+    ss << "\n";
     ss << std::setprecision(12);
     for (const auto& sr : stages) {
         for (const auto& s : sr.prestressStates) {
@@ -235,6 +243,7 @@ inline std::string formatStagePrestressStateSection2D(
                << " PE=" << s.Pe
                << " SPE=" << s.detail.sigmaPe
                << " SL6=" << s.detail.sigmaL6
+               << (s.active ? "" : " ACTIVE=0")
                << "\n";
         }
     }
