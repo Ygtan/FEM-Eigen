@@ -1499,10 +1499,37 @@ void testStagePrestressLifecycle() {
               throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
     }
     {
+        Model2D nl = baseBeam();
+        Model2D::Stage a; a.id = 1; a.activate = {1, 2}; a.prestresses = {psA};
+        Model2D::Stage b; b.id = 2; b.prestressRelease = {{1, 1}};
+        Model2D::Stage c; c.id = 3; c.prestressReactivate = {{1, 1}};
+        nl.stages = {a, b, c};
+        nl.analysisType = "NONLINEAR";
+        nl.nonlinearLoadSteps = 2;
+        const auto rn = solveModel2DStages(nl);
+        double relU13 = 0.0;
+        for (std::size_t k = 0; k < rn[0].U.size() && k < rn[2].U.size(); ++k)
+            relU13 = std::max(relU13, std::abs(rn[0].U(k) - rn[2].U(k)));
+        double u2max = 0.0;
+        for (std::size_t k = 0; k < rn[1].U.size(); ++k)
+            u2max = std::max(u2max, std::abs(rn[1].U(k)));
+        check("生命周期·2D 非线性正装首阶段轴压",
+              rn[0].forces[0].N1, -PeA, 1e-6);
+        check("生命周期·2D 非线性放张后内力/位移归零",
+              (std::abs(rn[1].forces[0].N1) < 1e-4
+                  && std::abs(rn[1].forces[0].M1) < 1e-2
+                  && u2max < 1e-9) ? 1.0 : 0.0, 1.0, 0.0);
+        check("生命周期·2D 非线性重新激活恢复首阶段",
+              (std::abs(rn[2].forces[0].N1 - rn[0].forces[0].N1) < 1e-4
+                  && std::abs(rn[2].forces[0].M1 - rn[0].forces[0].M1) < 1e-2
+                  && relU13 < 1e-7) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+    {
         Model2D bad = lifecycleModel();
         bad.stages[1].prestressRelease = {{1, 1}};
         bad.analysisType = "NONLINEAR";
-        check("生命周期·2D 非线性阶段明确拒绝",
+        bad.stages[0].prestresses[0].method = "AUTO";
+        check("生命周期·2D 非线性下 AUTO 等效转 TENDON 被拒绝",
               throws([&] { solveModel2DStages(bad); }) ? 1.0 : 0.0, 1.0, 0.0);
     }
     {

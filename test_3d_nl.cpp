@@ -1249,17 +1249,85 @@ void testNonlinearStagePrestress() {
     catch (const std::exception&) { badTimeThrew = true; }
     check("三维非线性 STAGEEVOL TIME 全局倒退报错", badTimeThrew ? 1.0 : 0.0, 1.0, 0.0);
 
-    // 非线性正装/倒拆均未纳入放张/重新激活的活动状态语义，必须显式拒绝，
-    // 不能忽略 PRESTRESS_OFF/ON 后把束一直当作有效。
+    // 非线性正装的全量平衡也支持固定有效系数阶段束放张/重新激活：
+    // psKeep 中保留原 +Pe，放张追加 -Pe、重新激活再追加 +Pe。
     Model3D nlLife = axial;
-    Model3D::Stage3D l1; l1.id = 1; l1.activate = {1}; l1.prestresses = {ps};
+    Model3D::Prestress3D psLife = ps;
+    psLife.id = 0;                 // 程序化构造默认束号，验证按阶段顺序规范化
+    psLife.e = 0.0;
+    psLife.loss = 1.0;
+    Model3D::Stage3D l1; l1.id = 1; l1.activate = {1}; l1.prestresses = {psLife};
     Model3D::Stage3D l2; l2.id = 2; l2.prestressRelease = {{1, 1}};
-    nlLife.stages = {l1, l2};
-    bool nlForwardThrew = false;
-    try { (void)solveModel3DStagesNonlinear(nlLife, nl); }
-    catch (const std::exception&) { nlForwardThrew = true; }
-    check("三维非线性正装·放张/重新激活明确拒绝",
-          nlForwardThrew ? 1.0 : 0.0, 1.0, 0.0);
+    Model3D::Stage3D l3; l3.id = 3; l3.prestressReactivate = {{1, 1}};
+    nlLife.stages = {l1, l2, l3};
+    const auto rl = solveModel3DStagesNonlinear(nlLife, nl);
+    check("三维非线性正装生命周期三阶段均收敛",
+          rl.size() == 3 && rl[0].converged && rl[1].converged && rl[2].converged
+              ? 1.0 : 0.0, 1.0, 0.0);
+    if (rl.size() == 3) {
+        const double u1 = rl[0].u[rl[0].dm.safeDof(2, 0)];
+        const double u2 = rl[1].u[rl[1].dm.safeDof(2, 0)];
+        const double u3 = rl[2].u[rl[2].dm.safeDof(2, 0)];
+        const double wantU = -Pe * 10.0 / (E * A);
+        check("三维非线性生命周期首阶段轴压位移", u1, wantU, 1e-6);
+        check("三维非线性生命周期放张后位移归零", u2, 0.0, 1e-6);
+        check("三维非线性生命周期重新激活恢复位移", u3, u1, 1e-6);
+    }
+
+    // 曲线筋同样在非线性全量平衡中放张/重新激活，上拱恢复。
+    Model3D curvedLife = curved;
+    Model3D::Stage3D cl2; cl2.id = 2; cl2.prestressRelease = {{1, 1}};
+    Model3D::Stage3D cl3; cl3.id = 3; cl3.prestressReactivate = {{1, 1}};
+    curvedLife.stages = {c1, cl2, cl3};
+    const auto rcl = solveModel3DStagesNonlinear(curvedLife, nl);
+    check("三维非线性曲线束生命周期三阶段收敛",
+          rcl.size() == 3 && rcl[2].converged ? 1.0 : 0.0, 1.0, 0.0);
+    if (rcl.size() == 3) {
+        const int uz = rcl[0].dm.safeDof(2, 2);
+        const double uz1 = rcl[0].u[uz];
+        const double uz2 = rcl[1].u[uz];
+        const double uz3 = rcl[2].u[uz];
+        check("三维非线性曲线束放张后上拱归零", std::abs(uz2), 0.0, 1e-5);
+        check("三维非线性曲线束重新激活恢复上拱", uz3, uz1, 1e-5);
+    }
+
+    auto nlThrow = [&](Model3D bad, const std::string& name) {
+        bool threw = false;
+        try { (void)solveModel3DStagesNonlinear(bad, nl); }
+        catch (const std::exception&) { threw = true; }
+        check(name, threw ? 1.0 : 0.0, 1.0, 0.0);
+    };
+    {
+        Model3D bad = nlLife; bad.stages[1].prestressRelease = {{2, 1}};
+        nlThrow(bad, "三维非线性生命周期·未来/同阶段引用报错");
+    }
+    {
+        Model3D bad = nlLife; bad.stages[1].prestressRelease = {{1, 2}};
+        nlThrow(bad, "三维非线性生命周期·不存在束号报错");
+    }
+    {
+        Model3D bad = nlLife;
+        Model3D::Stage3D extra; extra.id = 4; extra.prestressRelease = {{1, 1}};
+        bad.stages = {l1, l2, extra};   // 连续两次放张（中间无重新激活）
+        nlThrow(bad, "三维非线性生命周期·重复放张报错");
+    }
+    {
+        Model3D bad = nlLife;
+        Model3D::Stage3D on; on.id = 3; on.prestressReactivate = {{1, 1}};
+        bad.stages = {l1, on};
+        nlThrow(bad, "三维非线性生命周期·未放张激活报错");
+    }
+    {
+        Model3D bad = nlLife;
+        bad.stages[1].deactivate = {1};
+        nlThrow(bad, "三维非线性生命周期·放张时束单元未激活报错");
+    }
+    {
+        Model3D agedLife = aged;
+        agedLife.stages[1].prestressRelease = {{1, 1}};
+        nlThrow(agedLife, "三维非线性生命周期·STAGEEVOL=1 混用拒绝");
+    }
+
     bool nlBackwardThrew = false;
     try { (void)solveModel3DStagesBackwardNonlinear(nlLife, nl); }
     catch (const std::exception&) { nlBackwardThrew = true; }

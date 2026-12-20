@@ -3226,13 +3226,13 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
     if (anyLifecycle && stageEvolution)
         throw std::runtime_error(
             "2D STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
-    if (anyLifecycle && m.analysisType == "NONLINEAR")
-        throw std::runtime_error(
-            "2D 非线性施工阶段暂不支持预应力放张/重新激活；请使用线性阶段求解");
     if (anyLifecycle) {
         for (const auto& st : stages)
             for (const auto& ps : st.prestresses)
-                if (ps.method == "TENDON" || !ps.profile.empty())
+                // 非线性模式把 AUTO 解释为 TENDON；生命周期只支持 EQUIV。
+                if ((ps.method != "AUTO" && ps.method != "EQUIV")
+                    || (ps.method == "AUTO" && m.analysisType == "NONLINEAR")
+                    || !ps.profile.empty())
                     throw std::runtime_error(
                         "2D 阶段预应力放张/重新激活仅支持固定有效系数的 EQUIV 等效预张拉，"
                         "不支持 TENDON 或 PROFILE 阶段束");

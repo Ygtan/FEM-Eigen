@@ -2885,10 +2885,6 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
 inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         const Model3D& m, NonlinearOptions3D nl = {}) {
     validateShear3DModel(m);
-    for (const auto& st : m.stages)
-        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty())
-            throw std::runtime_error(
-                "三维非线性施工阶段暂不支持阶段预应力放张/重新激活；请使用线性阶段求解");
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
@@ -2918,6 +2914,21 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
     std::vector<NLStageResult3D> out;
     const bool stageEvolution = stagePrestressAgeEvolution3D(m);
     std::vector<EvolvedStagePrestress3D> evolvedPrestresses;
+    bool anyLifecycle = false;
+    for (const auto& st : m.stages)
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+            anyLifecycle = true;
+            break;
+        }
+    if (anyLifecycle && stageEvolution)
+        throw std::runtime_error(
+            "三维非线性 STAGEEVOL=1 暂不支持与施工阶段预应力放张/重新激活同时使用");
+    struct LifecyclePrestress3D {
+        Model3D::Prestress3D ps;
+        double Pe = 0.0;
+        bool active = true;
+    };
+    std::map<std::pair<int, int>, LifecyclePrestress3D> lifecyclePrestresses;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevCreepTime)
@@ -3053,6 +3064,9 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                 throw std::runtime_error("STAGEEVOL=1 三维阶段 TIME 不能倒退");
         }
         auto stepPrestresses = st.prestresses;
+        // 与线性/解析路径一致：阶段束按输入顺序从 1 编号，生命周期引用才对得上。
+        for (std::size_t k = 0; k < stepPrestresses.size(); ++k)
+            stepPrestresses[k].id = static_cast<int>(k) + 1;
         for (auto& ps : stepPrestresses) {
             if (ps.lossRef <= 0) continue;
             const auto it = m.prestressLosses.find(ps.lossRef);
@@ -3087,6 +3101,58 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             ev.currentDetail = d;
             ev.ratio = newRatio;
         }
+        // 阶段束生命周期：全量平衡框架下把放张/重新激活作为 -Pe/+Pe 等效
+        // 荷载分量追加进 psKeep；原有 +Pe 保留，放张时二者相加为零，重新
+        // 激活时再叠加 +Pe，复现固定有效系数阶段束的卸载/再次张拉历史。
+        if (!st.prestressRelease.empty() || !st.prestressReactivate.empty()) {
+            auto validateRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                    const char* key) {
+                for (std::size_t i = 0; i < refs.size(); ++i) {
+                    const auto& ref = refs[i];
+                    if (ref.first <= 0 || ref.second <= 0)
+                        throw std::runtime_error(stag + " 的 " + key
+                            + " 阶段号与束号必须为正整数");
+                    if (ref.first >= st.id)
+                        throw std::runtime_error(stag + " 的 " + key
+                            + " 只能引用更早阶段的束：" + std::to_string(ref.first)
+                            + ":" + std::to_string(ref.second));
+                    if (std::find(refs.begin(), refs.begin() + i, ref) != refs.begin() + i)
+                        throw std::runtime_error(stag + " 的 " + key + " 重复引用阶段束 "
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                }
+            };
+            validateRefs(st.prestressRelease, "PRESTRESS_OFF");
+            validateRefs(st.prestressReactivate, "PRESTRESS_ON");
+            for (const auto& ref : st.prestressRelease)
+                if (std::find(st.prestressReactivate.begin(), st.prestressReactivate.end(), ref)
+                        != st.prestressReactivate.end())
+                    throw std::runtime_error(stag
+                        + " 不能在同一阶段同时放张和重新激活同一阶段束 "
+                        + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+            auto applyRefs = [&](const std::vector<std::pair<int, int>>& refs,
+                                 bool release) {
+                for (const auto& ref : refs) {
+                    auto it = lifecyclePrestresses.find(ref);
+                    if (it == lifecyclePrestresses.end())
+                        throw std::runtime_error(stag + " 的阶段束引用不存在："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    if (release && !it->second.active)
+                        throw std::runtime_error(stag + " 放张的阶段束已处于放张状态："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    if (!release && it->second.active)
+                        throw std::runtime_error(stag + " 重新激活的阶段束尚未放张："
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    const double signedPe = release ? -it->second.Pe : it->second.Pe;
+                    psKeep[++psSeq] = prestressEquivalentLoadsAtPe(
+                        m, mc.elements, it->second.ps, signedPe,
+                        stag + (release ? " 放张阶段束 " : " 重新激活阶段束 ")
+                            + std::to_string(ref.first) + ":" + std::to_string(ref.second));
+                    it->second.active = !release;
+                }
+            };
+            applyRefs(st.prestressRelease, true);
+            applyRefs(st.prestressReactivate, false);
+        }
         for (const auto& ps : stepPrestresses) {
             // 束号按阶段内顺序从 1 编，跨阶段会撞号。全量平衡用独立序号，两阶段各张一束才都留得住。
             psKeep[++psSeq] = prestressEquivalentLoads(
@@ -3104,6 +3170,11 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
                     evolvedPrestresses.push_back(ev);
                 }
             }
+        }
+        if (anyLifecycle) {
+            for (const auto& ps : stepPrestresses)
+                lifecyclePrestresses[{st.id, ps.id}] =
+                    {ps, ps.P * ps.loss, true};
         }
         if (stageEvolution) {
             stagePrestressStates.reserve(evolvedPrestresses.size());
