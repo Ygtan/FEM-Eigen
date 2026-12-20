@@ -2167,6 +2167,69 @@ void test3DBeamRelease() {
         check("3D 释放 N 后收缩端轴力为 0",
               std::max(std::abs(nI), std::abs(nJ)), 0.0, 1e-9);
     }
+
+    // 三维释放模型 + 车道活载：显式 IMPACT（≠1.0）可正常运行内力包络与
+    // 完整状态影响线；自动冲击需要模态基频，必须显式报错而非静默按 1.0。
+    {
+        Model3D liveRel = hingeStage;
+        Model3D::Lane3D laneRel;
+        laneRel.nodes = {1, 2, 3};
+        laneRel.dof = 3;
+        laneRel.q = -q;
+        laneRel.p = -P;
+        laneRel.impact = 1.25;
+        laneRel.reduction = 1.0;
+        laneRel.laneCount = 1;
+        laneRel.eccentricity = 1.0;
+        liveRel.lanes = {laneRel};
+
+        LaneImpact3D impRel;
+        const auto liveEnv = compute3DLiveBeamEnvelope(liveRel, &impRel);
+        double relMy = 0.0, fixMy = 0.0;
+        bool gotRel = false, gotFix = false;
+        for (const auto& e : liveEnv) {
+            if (e.elem == 1 && e.end == 2) {
+                relMy = std::max(std::abs(e.MyMin), std::abs(e.MyMax));
+                gotRel = true;
+            }
+            if (e.elem == 1 && e.end == 1) {
+                fixMy = std::max(std::abs(e.MyMin), std::abs(e.MyMax));
+                gotFix = true;
+            }
+        }
+        check("3D 释放模型显式 IMPACT 活载包络可用且释放端 My=0",
+              gotRel && gotFix && relMy < 1e-6 && fixMy > 1e-6 ? 1.0 : 0.0,
+              1.0, 0.0);
+        check("3D 释放模型显式 IMPACT 不触发自动冲击",
+              !impRel.automatic && std::abs(impRel.factor - 1.0) < 1e-15
+                  ? 1.0 : 0.0, 1.0, 0.0);
+
+        const auto liveStates = compute3DLiveBeamStateInfluences(liveRel);
+        double stateRelMy = 0.0, stateFixMy = 0.0;
+        bool gotStateRel = false, gotStateFix = false;
+        for (const auto& row : liveStates.influences) {
+            if (row.elem == 1 && row.end == 2) {
+                gotStateRel = true;
+                for (double v : row.My) stateRelMy = std::max(stateRelMy, std::abs(v));
+            }
+            if (row.elem == 1 && row.end == 1) {
+                gotStateFix = true;
+                for (double v : row.My) stateFixMy = std::max(stateFixMy, std::abs(v));
+            }
+        }
+        check("3D 释放模型显式 IMPACT 完整状态影响线可用",
+              gotStateRel && gotStateFix && stateRelMy < 1e-7 && stateFixMy > 1e-9
+                  ? 1.0 : 0.0, 1.0, 0.0);
+
+        Model3D liveAuto = liveRel;
+        liveAuto.lanes[0].impact = 1.0;
+        check("3D 释放模型自动冲击活载包络显式报错",
+              throws([&] { (void)compute3DLiveBeamEnvelope(liveAuto); })
+                  ? 1.0 : 0.0, 1.0, 0.0);
+        check("3D 释放模型自动冲击完整状态影响线显式报错",
+              throws([&] { (void)compute3DLiveBeamStateInfluences(liveAuto); })
+                  ? 1.0 : 0.0, 1.0, 0.0);
+    }
 }
 
 // ---- 3D 分项预应力损失（JTG 3362-2018 §6.2，2D/3D 共用公式）----

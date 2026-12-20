@@ -3761,6 +3761,15 @@ struct LaneImpact3D {
 };
 
 inline LaneImpact3D resolveLaneImpact3D(const Model3D& mc, const SparseMat3D* Kt = nullptr) {
+    // 端部释放模型不能走模态基频自动冲击：assembleStiffness3D 明确拒绝释放，
+    // 若继续落入下方 catch 会静默按 IMPACT=1.0 出活载包络（偏不安全）。
+    // 调用方只在存在 IMPACT=1.0（自动冲击）车道时进入本函数；显式给
+    // IMPACT=1+μ（≠1.0）的释放模型不会经过这里，仍可正常扫描活载。
+    for (const auto& e : mc.elements)
+        if (!e.releases.empty())
+            throw std::runtime_error(
+                "三维梁端释放模型不能自动计算冲击系数（模态分析暂不支持梁端释放）；"
+                "请在 *LANE_3D 显式给出 IMPACT=1+μ（且不可为 1.0）");
     LaneImpact3D autoImp;
     try {
         const ModalResult3D modal = computeNaturalFrequencies3D(mc, 8, Kt);

@@ -2,6 +2,24 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-20（三维梁端释放模型的车道活载衔接）
+
+### 显式冲击活载可用、自动冲击显式拒绝
+
+- `resolveLaneImpact3D()` 检测到成桥构型含 `BEAM` 端部释放时直接抛出中文错误，
+  不再由通用 `catch` 静默返回“自动冲击不可用”。调用方仅在 `*LANE_3D` 的
+  `IMPACT` 缺省/等于 1.0（自动冲击）时进入该函数，因此释放模型缺少显式冲击
+  系数会在 `compute3DLiveBeamEnvelope()` / `compute3DLiveBeamStateInfluences()`
+  路径明确失败，不会把活载包络按 `1+μ=1.0` 静默输出。
+- 含释放模型在全部车道显式给出 `IMPACT=1+μ`（且不等于 1.0）时，`scanLane3D()`
+  使用支持释放的 `assembleModel3D()` 与 `beam3DLocalEndForces()`，可正常计算
+  `*LANE_3D` 梁端内力包络和 `--live-state-influence` 完整状态影响线；释放端
+  相应分量保持为 0。位移包络（`compute3DStageLiveEnvelope`）按规范不计冲击，
+  不依赖模态基频。
+- 回归：`test_3d` **209/209**（显式 1.25 冲击的释放模型包络/状态影响线可用且
+  释放端 `My=0`；`IMPACT=1.0` 自动冲击两条路径均显式报错），`test_3d_nl`
+  **124/124** 保持通过。
+
 ## 2026-12-20（三维梁端释放：线性静力与施工阶段）
 
 ### `*RELEASE`（对标 Midas `FRAME-RLS`）

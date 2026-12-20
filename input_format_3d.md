@@ -247,7 +247,9 @@ Fc = Ff  − Kfr·Krr⁻¹·Fr
 `.dat` 输出与既有数值结果不变。3D 释放当前通过闭式解与独立静力对拍验证，
 尚未做 Midas `*FRAME-RLS` 本体逐值对拍。三维阶段仍沿用既有荷载边界：顶层
 `*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT`/`*TEMPERATURE` 不在阶段模型中使用，
-阶段荷载用 `*STAGE_LOAD`，阶段温度用 `*STAGE_TEMP_PROFILE`。
+阶段荷载用 `*STAGE_LOAD`，阶段温度用 `*STAGE_TEMP_PROFILE`。车道活载方面，
+释放模型可使用显式 `IMPACT=1+μ`（≠1.0）的 `*LANE_3D` 计算内力包络与完整
+状态影响线；缺省/为 1.0 的自动冲击需要模态基频，释放模型显式报错。
 
 ### 约束方程 `*CE`（索鞍顶推，opt-in）
 
@@ -672,6 +674,12 @@ NODES=... CODE=JTG_D60 LANE_COUNT=3 REDUCTION=0.78 ECCENTRICITY=1.15
 并乘 `1+μ`；显式写非 1.0 的 `IMPACT` 则尊重手动值。基频须用成桥态切线刚度
 （张紧索切线刚度远大于弹性刚度），线弹性装配会把基频算低、μ 失真。meta 输出
 `f1_vertical`/`impact_mu`/`impact_factor`。
+
+**端部释放模型的冲击口径**：`IMPACT` 缺省或显式写 `1.0` 都表示“由模态基频
+自动求冲击”。当前模态/屈曲入口不支持 `*RELEASE`，因此含释放的模型走
+`compute3DLiveBeamEnvelope()` 或完整状态影响线时必须为每条 `*LANE_3D` 显式
+给出不等于 1.0 的 `IMPACT=1+μ`；否则显式报错，不静默按 1.0 计算。显式冲击
+下释放模型的活载内力包络与完整状态影响线正常运行，释放端对应内力保持 0。
 
 ## 三维影响面
 
