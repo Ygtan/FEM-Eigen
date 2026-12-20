@@ -2,6 +2,35 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-20（三维释放模型模态/屈曲：释放凝聚与自动冲击恢复）
+
+### 刚度、Guyan 一致质量与几何刚度同变换凝聚
+
+- 新增 `beamReleaseTransform3D()`：按局部释放集构造 12×12 变换 `C`，自由
+  局部自由度取单位列、释放自由度按 `u_r = −Krr⁻¹·Krf·u_f` 静态跟随，释放
+  方向列保持 0。任意局部矩阵 `F` 经 `CᵀFC` 凝聚，自由块保留、释放行列严格 0。
+- `assembleStiffness3D(m, dm, allowBeamReleases)`：`allowBeamReleases=true`
+  时对 `BEAM` 凝结刚度（含 `SHEAR3D=1` 的 Timoshenko 刚度）再变换装配；默认
+  `false` 保持非线性/稳定路径、索力优化等高级调用对释放的显式拒绝。
+  无释放模型仍走原 `BeamElement::stiffness()`，数值逐位不变。
+- `assembleMassMatrix3D()`：含释放 `BEAM` 的一致质量（Euler 或 Timoshenko）
+  用同一个 `C` 做 Guyan 静力凝聚 `M_c=CᵀMC`，释放局部自由度行列清零，
+  避免零刚度释放自由度产生虚假局部模态。
+- `assembleGeometricStiffness3D()`：含释放 `BEAM` 先由 `Krr⁻¹Krf` 恢复释放
+  端局部位移，按物理轴力 `N`（释放 `N` 时为 0）生成局部一致几何刚度，再用
+  `CᵀKgC` 凝聚；`computeBucklingResult3D()` / `computeBucklingFactors3D()`
+  与 `computeNaturalFrequencies3D()` 使用释放凝聚入口。
+- `resolveLaneImpact3D()` 移除对释放模型的“模态不支持”前置拒绝，释放模型
+  可按成桥模态基频自动计算冲击；若含释放模型模态失败（如全部单元无质量）
+  或未能得到有效基频，异常直接上抛，不沿用非释放模型的静默回退按
+  `1+μ=1.0` 出包络。
+- 回归：`test_3d` **216/216**（简支梁释放模型前 3 阶频率逼近 Euler-Bernoulli
+  闭式并与无释放参考一致；两端释放轴压柱屈曲与无释放铰支参考一致、逼近
+  `π²EI/L²`、固结柱约为其 4 倍；释放模型显式/自动冲击活载包络与完整状态
+  影响线均可用且释放端 `My=0`；无有效模态时自动冲击仍显式报错；高级共用
+  刚度入口默认仍拒绝释放），
+  `test_3d_nl` **124/124**（非线性静力/阶段仍显式拒绝释放）。
+
 ## 2026-12-20（三维梁端释放模型的车道活载衔接）
 
 ### 显式冲击活载可用、自动冲击显式拒绝

@@ -2087,8 +2087,11 @@ void test3DBeamRelease() {
     check("3D 程序化释放自由度越界报错",
           throws([&] { (void)solveModel3D(badDof); }) ? 1.0 : 0.0, 1.0, 0.0);
     DofMap3D dmStiff;
-    check("3D 模态/屈曲/非线性共用刚度入口拒绝释放",
+    check("3D 非线性/稳定等高级共用刚度入口默认拒绝释放",
           throws([&] { (void)assembleStiffness3D(hinge, dmStiff); })
+              ? 1.0 : 0.0, 1.0, 0.0);
+    check("3D 模态/屈曲释放凝聚刚度入口可用",
+          !throws([&] { (void)assembleStiffness3D(hinge, dmStiff, true); })
               ? 1.0 : 0.0, 1.0, 0.0);
 
     // 无释放模型的既有零刚度诊断不得被自动约束掩盖。
@@ -2168,10 +2171,11 @@ void test3DBeamRelease() {
               std::max(std::abs(nI), std::abs(nJ)), 0.0, 1e-9);
     }
 
-    // 三维释放模型 + 车道活载：显式 IMPACT（≠1.0）可正常运行内力包络与
-    // 完整状态影响线；自动冲击需要模态基频，必须显式报错而非静默按 1.0。
+    // 三维释放模型 + 车道活载：显式 IMPACT 与模态自动冲击（含释放）
+    // 均可正常运行内力包络与完整状态影响线。
     {
         Model3D liveRel = hingeStage;
+        for (auto& e : liveRel.elements) e.dens = 2500.0;  // 自动冲击需要质量
         Model3D::Lane3D laneRel;
         laneRel.nodes = {1, 2, 3};
         laneRel.dof = 3;
@@ -2223,12 +2227,147 @@ void test3DBeamRelease() {
 
         Model3D liveAuto = liveRel;
         liveAuto.lanes[0].impact = 1.0;
-        check("3D 释放模型自动冲击活载包络显式报错",
-              throws([&] { (void)compute3DLiveBeamEnvelope(liveAuto); })
+        LaneImpact3D impAuto;
+        const auto autoEnv = compute3DLiveBeamEnvelope(liveAuto, &impAuto);
+        double autoRelMy = 0.0, autoFixMy = 0.0;
+        bool gotAutoRel = false, gotAutoFix = false;
+        for (const auto& e : autoEnv) {
+            if (e.elem == 1 && e.end == 2) {
+                autoRelMy = std::max(std::abs(e.MyMin), std::abs(e.MyMax));
+                gotAutoRel = true;
+            }
+            if (e.elem == 1 && e.end == 1) {
+                autoFixMy = std::max(std::abs(e.MyMin), std::abs(e.MyMax));
+                gotAutoFix = true;
+            }
+        }
+        check("3D 释放模型模态自动冲击活载包络可用",
+              impAuto.automatic && impAuto.factor > 1.0
+                  && gotAutoRel && gotAutoFix
+                  && autoRelMy < 1e-6 && autoFixMy > 1e-6 ? 1.0 : 0.0,
+              1.0, 0.0);
+        const auto autoStates = compute3DLiveBeamStateInfluences(liveAuto);
+        check("3D 释放模型模态自动冲击完整状态影响线可用",
+              !autoStates.influences.empty() && autoStates.lanes.size() == 1
+                  && autoStates.lanes[0].impact > 1.0 ? 1.0 : 0.0,
+              1.0, 0.0);
+
+        Model3D liveNoMode = liveRel;
+        for (const auto& kv : liveNoMode.nodes)
+            for (int dof = 1; dof <= 6; ++dof)
+                liveNoMode.constraints.push_back({kv.first, dof, 0.0, 0.0});
+        liveNoMode.lanes[0].impact = 1.0;
+        check("3D 释放模型无有效模态时自动冲击显式报错",
+              throws([&] { (void)resolveLaneImpact3D(liveNoMode); })
+                  ? 1.0 : 0.0,
+              1.0, 0.0);
+    }
+
+    // 模态/屈曲释放凝聚：刚度 K、一致质量 M 与几何刚度 Kg 共用同一静力
+    // 凝聚变换 C（Guyan 质量），并与无释放自由转角参考模型、闭式解对拍。
+    {
+        const double pi = std::acos(-1.0);
+        const int ne = 12;
+        const double Lb = 10.0, dxm = Lb / ne;
+        const double Em = 2.0e11, Am = 0.01, Im = 1.0e-4;
+        const double Jm = 1.0e-4, Gm = 8.0e10, dens = 7850.0;
+        auto makeModalBeam = [&](bool released) {
+            Model3D m;
+            for (int i = 0; i <= ne; ++i)
+                m.nodes[i + 1] = Vec3(i * dxm, 0.0, 0.0);
+            for (int i = 0; i < ne; ++i) {
+                Element3D e;
+                e.id = i + 1; e.type = "BEAM";
+                e.E = Em; e.A = Am; e.Iy = Im; e.Iz = Im;
+                e.J = Jm; e.G = Gm; e.dens = dens;
+                e.n1 = i + 1; e.n2 = i + 2;
+                if (released && i == 0) e.releases = {4};        // I 端 My
+                if (released && i == ne - 1) e.releases = {10};  // J 端 My
+                m.elements.push_back(e);
+            }
+            // 隔离竖向弯曲（w, θy）：约束 u/v/θx/θz；两端 w 简支，θy 自由。
+            for (int i = 1; i <= ne + 1; ++i) {
+                m.constraints.push_back({i, 1, 0.0, 0.0});
+                m.constraints.push_back({i, 2, 0.0, 0.0});
+                m.constraints.push_back({i, 4, 0.0, 0.0});
+                m.constraints.push_back({i, 6, 0.0, 0.0});
+            }
+            m.constraints.push_back({1, 3, 0.0, 0.0});
+            m.constraints.push_back({ne + 1, 3, 0.0, 0.0});
+            return m;
+        };
+        const Model3D modRef = makeModalBeam(false);
+        const Model3D modRel = makeModalBeam(true);
+        const ModalResult3D fRef = computeNaturalFrequencies3D(modRef, 3);
+        const ModalResult3D fRel = computeNaturalFrequencies3D(modRel, 3);
+        const double rhoA = dens * Am;
+        double errRef = 0.0, errRel = 0.0, diffRel = 0.0;
+        for (int k = 0; k < 3; ++k) {
+            const double n = static_cast<double>(k + 1);
+            const double exact = n * n * pi / (2.0 * Lb * Lb)
+                               * std::sqrt(Em * Im / rhoA);
+            if (static_cast<int>(fRef.frequencies.size()) > k)
+                errRef = std::max(errRef, std::abs(fRef.frequencies[k] - exact) / exact);
+            if (static_cast<int>(fRel.frequencies.size()) > k) {
+                errRel = std::max(errRel, std::abs(fRel.frequencies[k] - exact) / exact);
+                if (static_cast<int>(fRef.frequencies.size()) > k)
+                    diffRel = std::max(diffRel,
+                        std::abs(fRel.frequencies[k] - fRef.frequencies[k]) / exact);
+            }
+        }
+        check("3D 释放模型模态：简支梁前3阶逼近闭式频率",
+              static_cast<int>(fRel.frequencies.size()) >= 3 && errRel < 0.01
                   ? 1.0 : 0.0, 1.0, 0.0);
-        check("3D 释放模型自动冲击完整状态影响线显式报错",
-              throws([&] { (void)compute3DLiveBeamStateInfluences(liveAuto); })
+        check("3D 释放模型模态与无释放简支参考一致",
+              static_cast<int>(fRef.frequencies.size()) >= 3
+                  && static_cast<int>(fRel.frequencies.size()) >= 3
+                  && errRef < 0.01 && diffRel < 0.01 ? 1.0 : 0.0,
+              1.0, 0.0);
+
+        // 轴压柱屈曲：两端释放 My 的铰支柱 vs 无释放自由转角铰支参考。
+        const double Pcol = 1.0e5;
+        auto makeColumn = [&](bool released, bool fixedEnds) {
+            Model3D m;
+            for (int i = 0; i <= ne; ++i)
+                m.nodes[i + 1] = Vec3(i * dxm, 0.0, 0.0);
+            for (int i = 0; i < ne; ++i) {
+                Element3D e;
+                e.id = i + 1; e.type = "BEAM";
+                e.E = Em; e.A = Am; e.Iy = Im; e.Iz = Im;
+                e.J = Jm; e.G = Gm;
+                e.n1 = i + 1; e.n2 = i + 2;
+                if (released && i == 0) e.releases = {4};
+                if (released && i == ne - 1) e.releases = {10};
+                m.elements.push_back(e);
+            }
+            for (int i = 1; i <= ne + 1; ++i) {
+                m.constraints.push_back({i, 2, 0.0, 0.0});   // v
+                m.constraints.push_back({i, 4, 0.0, 0.0});   // θx
+                m.constraints.push_back({i, 6, 0.0, 0.0});   // θz
+            }
+            m.constraints.push_back({1, 1, 0.0, 0.0});       // u 固定
+            m.constraints.push_back({1, 3, 0.0, 0.0});       // w 固定
+            m.constraints.push_back({ne + 1, 3, 0.0, 0.0});  // w 固定，u 受轴压
+            if (fixedEnds) {
+                m.constraints.push_back({1, 5, 0.0, 0.0});
+                m.constraints.push_back({ne + 1, 5, 0.0, 0.0});
+            }
+            m.loads.push_back({ne + 1, 1, -Pcol});
+            return m;
+        };
+        const double lamPinned = computeBucklingFactors3D(makeColumn(false, false), 1)[0];
+        const double lamReleased = computeBucklingFactors3D(makeColumn(true, false), 1)[0];
+        const double lamFixed = computeBucklingFactors3D(makeColumn(false, true), 1)[0];
+        const double lamEuler = pi * pi * Em * Im / (Lb * Lb * Pcol);
+        check("3D 释放模型屈曲与无释放铰支柱参考一致",
+              std::abs(lamReleased - lamPinned) <= 1e-6 * std::abs(lamPinned)
                   ? 1.0 : 0.0, 1.0, 0.0);
+        check("3D 释放模型屈曲逼近欧拉压杆闭式解",
+              std::abs(lamReleased - lamEuler) / lamEuler < 0.02 ? 1.0 : 0.0,
+              1.0, 0.0);
+        check("3D 固结柱屈曲为铰支柱约 4 倍",
+              std::abs(lamFixed / lamReleased - 4.0) < 0.05 ? 1.0 : 0.0,
+              1.0, 0.0);
     }
 }
 

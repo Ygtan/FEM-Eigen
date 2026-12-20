@@ -724,6 +724,31 @@ inline BeamRelease3D condenseBeamRelease3D(
     return out;
 }
 
+// 释放凝聚变换 C（12×12）：自由局部自由度取单位列，释放自由度按
+// u_r = −Krr⁻¹·Krf·u_f 静态跟随，对应释放方向列保持 0。
+// 对任意 12×12 局部矩阵 F（刚度、一致质量、几何刚度），
+// Cᵀ·F·C 给出释放后的凝聚矩阵：自由块保留、释放行列严格为 0。
+inline Eigen::Matrix<double, 12, 12> beamReleaseTransform3D(
+        const BeamRelease3D& rel) {
+    Eigen::Matrix<double, 12, 12> C = Eigen::Matrix<double, 12, 12>::Zero();
+    const int nf = static_cast<int>(rel.freeLocal.size());
+    const int nr = static_cast<int>(rel.relLocal.size());
+    for (int a = 0; a < nf; ++a) {
+        const int i = rel.freeLocal[static_cast<std::size_t>(a)];
+        C(i, i) = 1.0;
+    }
+    if (nr == 0 || nf == 0) return C;
+    const Eigen::MatrixXd K = rel.KrrInv * rel.Krf;   // nr × nf
+    for (int a = 0; a < nr; ++a) {
+        const int ia = rel.relLocal[static_cast<std::size_t>(a)];
+        for (int b = 0; b < nf; ++b) {
+            const int ib = rel.freeLocal[static_cast<std::size_t>(b)];
+            C(ia, ib) = -K(a, b);
+        }
+    }
+    return C;
+}
+
 // 三维梁端释放的模型级校验：仅支持 BEAM，局部自由度 0..11 且不得重复。
 // 除 .dat 解析外，程序化构造 Model3D 的线性静力/阶段入口也走这里，
 // 避免 BEAM7/TRUSS 带 releases 时被静默忽略。
@@ -1653,12 +1678,18 @@ inline Eigen::Matrix<double, 6, 6> truss3DConsistentMassMatrix(double rhoA, doub
 
 // 未施加 Dirichlet 的刚度矩阵（用于模态/屈曲），与 assembleModel3D 的 K0 一致，
 // 但不做零刚度诊断——模态分析自行丢弃零刚度/无质量自由度。
-inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm) {
+// allowBeamReleases=true 仅供模态/屈曲入口使用：BEAM 释放按静力凝聚后装配；
+// 默认 false 保留其他高级路径（非线性、稳定路径、索力优化等）的显式拒绝。
+inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm,
+                                       bool allowBeamReleases = false) {
     dm = buildDofMap3D(m);
-    for (const auto& e : m.elements)
-        if (!e.releases.empty())
-            throw std::runtime_error(
-                "三维模态/屈曲/非线性分析暂不支持梁端释放（*RELEASE）");
+    validateBeamReleases3D(m);
+    if (!allowBeamReleases)
+        for (const auto& e : m.elements)
+            if (!e.releases.empty())
+                throw std::runtime_error(
+                    "三维非线性/稳定等高级共用刚度路径暂不支持梁端释放（*RELEASE）；"
+                    "模态/屈曲通过各自入口支持释放");
     const int nd = dm.nDofs;
     std::vector<Eigen::Triplet<double>> trips;
     for (const auto& e : m.elements) {
@@ -1674,10 +1705,26 @@ inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm) {
         }
         if (isDiscrete3D(e)) continue;   // MASS / DAMP 不进 K
         if (e.type == "BEAM") {
-            BeamElement b;
-            b.E = Eeff; b.A = e.A; b.Iy = e.Iy; b.Iz = e.Iz; b.J = e.J; b.G = e.G;
-            b.x0 = m.nodes.at(e.n1); b.x1 = m.nodes.at(e.n2);
-            const DenseMat Ke = b.stiffness();
+            DenseMat Ke;
+            if (!e.releases.empty() || m.shear3d) {
+                const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
+                const double L = (p2 - p1).norm();
+                Eigen::Matrix<double, 12, 12> Kl =
+                    beam3DStiffnessForElement(m, e, Eeff, L);
+                if (!e.releases.empty()) {
+                    const Eigen::Matrix<double, 12, 1> zero =
+                        Eigen::Matrix<double, 12, 1>::Zero();
+                    Kl = condenseBeamRelease3D(Kl, zero, e.releases).Kc;
+                }
+                const auto T = beam3DTransformation(p1, p2);
+                Ke = T.transpose() * Kl * T;
+            } else {
+                BeamElement b;
+                b.E = Eeff; b.A = e.A; b.Iy = e.Iy; b.Iz = e.Iz;
+                b.J = e.J; b.G = e.G;
+                b.x0 = m.nodes.at(e.n1); b.x1 = m.nodes.at(e.n2);
+                Ke = b.stiffness();
+            }
             const double scale = std::max(1.0, Ke.cwiseAbs().maxCoeff());
             for (int r = 0; r < 12; ++r)
                 for (int c = 0; c < 12; ++c)
@@ -1730,7 +1777,37 @@ inline SparseMat3D assembleMassMatrix3D(const Model3D& m, const DofMap3D& dm) {
         if (rhoA <= 0.0) continue;
         const std::vector<int> g = elementGdofs3D(dm, e);
         if (e.type == "BEAM") {
-            if (m.shear3d) {
+            if (!e.releases.empty()) {
+                // 与静力凝聚同一变换 C：一致质量 M 做 Guyan 静力凝聚
+                // M_c = Cᵀ·M·C，释放局部自由度行列严格为 0；
+                // 与刚度、几何刚度使用同一 Krr⁻¹Krf，保证特征问题一致。
+                const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
+                const double L = (p2 - p1).norm();
+                Eigen::Matrix<double, 12, 12> Mel;
+                if (m.shear3d) {
+                    Mel = beam3DTimoshenkoMassMatrix3D(m, e, L);
+                } else {
+                    BeamElement b;
+                    b.E = e.E; b.A = e.A; b.Iy = e.Iy; b.Iz = e.Iz;
+                    b.J = e.J; b.G = e.G; b.x0 = p1; b.x1 = p2;
+                    Mel = b.consistentMassMatrix(rhoA);
+                }
+                const double Eeff = effectiveModulus3D(m, e);
+                const Eigen::Matrix<double, 12, 12> Kl =
+                    beam3DStiffnessForElement(m, e, Eeff, L);
+                const Eigen::Matrix<double, 12, 1> zero =
+                    Eigen::Matrix<double, 12, 1>::Zero();
+                const auto rel = condenseBeamRelease3D(Kl, zero, e.releases);
+                const auto C = beamReleaseTransform3D(rel);
+                const Eigen::Matrix<double, 12, 12> Mc =
+                    C.transpose() * Mel * C;
+                const auto T = beam3DTransformation(p1, p2);
+                const Eigen::Matrix<double, 12, 12> Me =
+                    T.transpose() * Mc * T;
+                for (int r = 0; r < 12; ++r)
+                    for (int c = 0; c < 12; ++c)
+                        if (Me(r, c) != 0.0) trips.emplace_back(g[r], g[c], Me(r, c));
+            } else if (m.shear3d) {
                 // B3 opt-in：θ 独立插值的线性一致质量（ρA + ρIy/ρIz/ρIx）。
                 const double L = (m.nodes.at(e.n2) - m.nodes.at(e.n1)).norm();
                 const auto Mel = beam3DTimoshenkoMassMatrix3D(m, e, L);
@@ -1811,10 +1888,14 @@ inline ModalResult3D computeNaturalFrequencies3D(const Model3D& m, int nModes = 
     SparseMat3D Kown;
     const SparseMat3D* Kp = Kt;
     if (!Kp) {
-        Kown = assembleStiffness3D(m, dm);
+        Kown = assembleStiffness3D(m, dm, true);
         Kp = &Kown;
     } else {
         dm = buildDofMap3D(m);
+        for (const auto& e : m.elements)
+            if (!e.releases.empty())
+                throw std::runtime_error(
+                    "带梁端释放的模态分析不支持外部切线刚度 Kt");
     }
     const SparseMat3D& K = *Kp;
     const SparseMat3D M = assembleMassMatrix3D(m, dm);
@@ -1929,8 +2010,36 @@ inline SparseMat3D assembleGeometricStiffness3D(const Model3D& m,
                 ug(6 + k) = uget(e.n2, k);
             }
             const Eigen::VectorXd ul = T * ug;
-            const double N = e.E * e.A / L * (ul(6) - ul(0));
-            const DenseMat Kg = T.transpose() * b.geometricStiffness(N) * T;
+            Eigen::Matrix<double, 12, 12> Kg;
+            if (!e.releases.empty()) {
+                // 几何刚度与刚度/质量用同一释放变换：先按 Krr⁻¹Krf 恢复
+                // 释放局部位移，得到物理轴力 N（释放 N 时 N=0），再
+                // Kg_c = Cᵀ·Kg(N)·C 投影到自由局部自由度。
+                const double Eeff = effectiveModulus3D(m, e);
+                const Eigen::Matrix<double, 12, 12> Kl =
+                    beam3DStiffnessForElement(m, e, Eeff, L);
+                const Eigen::Matrix<double, 12, 1> zero =
+                    Eigen::Matrix<double, 12, 1>::Zero();
+                const auto rel = condenseBeamRelease3D(Kl, zero, e.releases);
+                const int nf = static_cast<int>(rel.freeLocal.size());
+                Eigen::VectorXd uf(nf);
+                for (int a = 0; a < nf; ++a)
+                    uf(a) = ul(rel.freeLocal[static_cast<std::size_t>(a)]);
+                const Eigen::VectorXd ur = rel.KrrInv * (-(rel.Krf * uf));
+                Eigen::Matrix<double, 12, 1> ulFull =
+                    Eigen::Matrix<double, 12, 1>::Zero();
+                for (int a = 0; a < nf; ++a)
+                    ulFull(rel.freeLocal[static_cast<std::size_t>(a)]) = uf(a);
+                for (int a = 0; a < static_cast<int>(rel.relLocal.size()); ++a)
+                    ulFull(rel.relLocal[static_cast<std::size_t>(a)]) = ur(a);
+                const double N = e.E * e.A / L * (ulFull(6) - ulFull(0));
+                const auto C = beamReleaseTransform3D(rel);
+                const Eigen::Matrix<double, 12, 12> Kgl = b.geometricStiffness(N);
+                Kg = T.transpose() * (C.transpose() * Kgl * C) * T;
+            } else {
+                const double N = e.E * e.A / L * (ul(6) - ul(0));
+                Kg = T.transpose() * b.geometricStiffness(N) * T;
+            }
             for (int r = 0; r < 12; ++r)
                 for (int c = 0; c < 12; ++c)
                     if (Kg(r, c) != 0.0) trips.emplace_back(g[r], g[c], Kg(r, c));
@@ -1974,7 +2083,7 @@ inline BucklingResult3D computeBucklingResult3D(const Model3D& m, int nModes = 3
     BucklingResult3D res;
     const std::vector<double> U = solveModel3D(m);   // 参考荷载下的线性位移
     DofMap3D dm;
-    const SparseMat3D K = assembleStiffness3D(m, dm);
+    const SparseMat3D K = assembleStiffness3D(m, dm, true);
     const SparseMat3D Ksg = assembleGeometricStiffness3D(m, dm, U);
     res.kgNonZeros = static_cast<int>(Ksg.nonZeros());
     for (int k = 0; k < Ksg.outerSize(); ++k)
@@ -3761,15 +3870,11 @@ struct LaneImpact3D {
 };
 
 inline LaneImpact3D resolveLaneImpact3D(const Model3D& mc, const SparseMat3D* Kt = nullptr) {
-    // 端部释放模型不能走模态基频自动冲击：assembleStiffness3D 明确拒绝释放，
-    // 若继续落入下方 catch 会静默按 IMPACT=1.0 出活载包络（偏不安全）。
-    // 调用方只在存在 IMPACT=1.0（自动冲击）车道时进入本函数；显式给
-    // IMPACT=1+μ（≠1.0）的释放模型不会经过这里，仍可正常扫描活载。
+    // 模态/屈曲现在通过释放凝聚支持端部释放；但若含释放模型的模态仍失败
+    // （例如无质量），不能沿用非释放模型的静默回退把 IMPACT 当成 1.0。
+    bool hasReleases = false;
     for (const auto& e : mc.elements)
-        if (!e.releases.empty())
-            throw std::runtime_error(
-                "三维梁端释放模型不能自动计算冲击系数（模态分析暂不支持梁端释放）；"
-                "请在 *LANE_3D 显式给出 IMPACT=1+μ（且不可为 1.0）");
+        if (!e.releases.empty()) { hasReleases = true; break; }
     LaneImpact3D autoImp;
     try {
         const ModalResult3D modal = computeNaturalFrequencies3D(mc, 8, Kt);
@@ -3783,8 +3888,13 @@ inline LaneImpact3D resolveLaneImpact3D(const Model3D& mc, const SparseMat3D* Kt
             autoImp.automatic = true;
         }
     } catch (const std::exception&) {
+        if (hasReleases) throw;
         autoImp.automatic = false;
     }
+    if (hasReleases && !autoImp.automatic)
+        throw std::runtime_error(
+            "三维梁端释放模型未能从模态分析得到有效基频，无法自动计算冲击系数；"
+            "请检查质量与约束，或在 *LANE_3D 显式给出 IMPACT=1+μ（且不等于 1.0）");
     return autoImp;
 }
 
