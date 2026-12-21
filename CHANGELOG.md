@@ -2,6 +2,27 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-21（3D 线性正装阶段单元分布荷载 / 按单元卸荷）
+
+### `*STAGE_ELEMENT_LOAD` / `*STAGE_UNLOAD ELEM=`
+
+- `fem_3d.hpp::Model3D::Stage3D` 新增 `elemLoads` 与 `unloadElems`；`readModel3D()` 解析
+  `*STAGE_ELEMENT_LOAD <阶段号> ELEM=<单元/区间/列表> DIR=<GX/GY/GZ/LX/LY/LZ> Q1=<N/m> Q2=<N/m>`，
+  按单元展开为逐单元条目；`*STAGE_UNLOAD` 新增 `ELEM=<...>` 形式（与 `NODE=/DOF=` 互斥），
+  预检阶段/单元存在、方向合法、Q 有限、同阶段不重复卸荷单元；BEAM7 与离散单元拒绝，
+  仅 BEAM/TRUSS/CABLE 支持。顶层 `*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT` 在含阶段模型中
+  仍显式拒绝（阶段分布荷载走 `*STAGE_ELEMENT_LOAD`）。默认不写两段时既有 `.dat`/数值逐位不变。
+- 语义：每阶段先按 `ELEM=` 移除此前累计在该单元上的阶段分布荷载（线性增量法叠加相反数），
+  再加入本阶段 `elemLoads`；分布荷载由静态装配 `elementEquivalentLoad3D`/`distributedLoadEquivalent3D`
+  转一致节点荷载，线性阶段沿用 BEAM 端部释放凝聚。`buildStageCumulative3D()` 同步保存
+  `elemLoadsAfter` 快照，3D 线性倒拆可复现各阶段累计分布荷载；`finalStageBucklingModel3D()`
+  的屈曲参考荷载同步累计/扣除阶段分布荷载。
+- 非线性边界：`solveModel3DStagesNonlinear()` 与 `solveModel3DStagesBackwardNonlinear()` 对
+  `*STAGE_ELEMENT_LOAD` / `*STAGE_UNLOAD ELEM=` 显式拒绝（请改线性阶段或前处理折算为阶段节点荷载）。
+- 回归：`test_3d` **257/257**（新增 8 项：解析、阶段分布荷载与直接静力/悬臂闭式解、按单元
+  卸荷回零、倒拆快照、屈曲参考荷载、同阶段先卸后加、非法输入拒绝）；`test_3d_nl` **136/136**
+  （新增 2 项：非线性正装/倒拆显式拒绝）。
+
 ## 2026-12-21（3D 正装阶段卸荷 / `*STAGE_UNLOAD`）
 
 ### `*STAGE_UNLOAD`

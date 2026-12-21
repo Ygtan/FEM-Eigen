@@ -5,6 +5,14 @@
 
 当前已支持：
 
+> **2026-12-21 3D 线性阶段单元分布荷载与按单元卸荷**：`fem_3d.hpp` 新增
+> `*STAGE_ELEMENT_LOAD <阶段号> ELEM=<单元/区间/列表> DIR=<GX/GY/GZ/LX/LY/LZ> Q1= Q2=`
+> 与 `*STAGE_UNLOAD ELEM=<...>`（与 NODE/DOF 互斥）；每阶段先按单元移除此前累计阶段分布荷载
+> 再加入本阶段荷载，线性阶段经 `elementEquivalentLoad3D` 转一致节点荷载（含 BEAM 端部释放凝聚），
+> `buildStageCumulative3D()` 保存 `elemLoadsAfter` 快照使线性倒拆可复现，`finalStageBucklingModel3D()`
+> 屈曲参考荷载同步累计/扣除。仅 BEAM/TRUSS/CABLE（BEAM7/离散单元拒绝）；非线性正装与非线性倒拆
+> 显式拒绝阶段分布荷载，顶层 `*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT` 在含阶段模型仍拒绝。
+> 回归见 `test_3d.cpp`（257/257）与 `test_3d_nl.cpp`（136/136）。
 > **2026-12-21 3D 正装阶段卸荷**：`fem_3d.hpp` 新增 `*STAGE_UNLOAD`
 > `<阶段号> NODE=<节点> DOF=<单值或 a-b>`，每阶段先按 `(node,dof)` 移除此前各阶段
 > 累计的 `*STAGE_LOAD`，再加入本阶段 `loads`（同阶段可先卸后加）。线性增量法按

@@ -1670,6 +1670,43 @@ void testNonlinearTemperatureProfile() {
     }
 }
 
+void testNonlinearStageElementLoadReject() {
+    std::printf("\n[非线性阶段分布荷载边界]\n");
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+    Element3D e;
+    e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+    e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
+    e.J = 0.1; e.G = 1.25e10;
+    m.elements.push_back(e);
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+    Model3D::Stage3D s;
+    s.id = 1; s.activate = {1};
+    s.elemLoads.push_back({1, 1, "GZ", -1000.0, -1000.0});
+    m.stages = {s};
+    bool fwd = false, unload = false;
+    try { (void)solveModel3DStagesNonlinear(m); }
+    catch (const std::exception& err) {
+        fwd = std::string(err.what()).find("STAGE_ELEMENT_LOAD") != std::string::npos;
+    }
+    Model3D mu = m;
+    Model3D::Stage3D s2;
+    s2.id = 2; s2.unloadElems.push_back(1);
+    mu.stages.push_back(s2);
+    try { (void)solveModel3DStagesNonlinear(mu); }
+    catch (const std::exception& err) {
+        unload = std::string(err.what()).find("STAGE_UNLOAD ELEM") != std::string::npos;
+    }
+    check("非线性 3D 阶段显式拒绝 *STAGE_ELEMENT_LOAD 与 ELEM= 卸荷",
+          fwd && unload ? 1.0 : 0.0, 1.0, 0.0);
+    bool back = false;
+    try { (void)solveModel3DStagesBackwardNonlinear(m); }
+    catch (const std::exception&) { back = true; }
+    check("非线性 3D 倒拆显式拒绝阶段分布荷载",
+          back ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 void testNonlinearStageUnload() {
     std::printf("\n[非线性阶段卸荷]\n");
     Model3D m;
@@ -1785,6 +1822,7 @@ int main() {
         testNonlinearStageCable();
         testNonlinearStagePrestress();
         testNonlinearTemperatureProfile();
+        testNonlinearStageElementLoadReject();
         testNonlinearStageUnload();
         testNonlinearStageBoundary();
     } catch (const std::exception& e) {

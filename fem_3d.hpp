@@ -473,6 +473,12 @@ struct Model3D {
         // 每对 (node,dof) 移除该自由度上此前各阶段累计的全部节点荷载；
         // 本阶段随后施加的 loads 仍按新荷载加入（先卸后加）。
         std::vector<std::pair<int, int>> unloadNodeDofs;
+        // 阶段内单元分布荷载（*STAGE_ELEMENT_LOAD，opt-in）：e1=e2=单元号。
+        // 与 2D *STAGE_ELEMENT_LOAD 同口径，仅在当前阶段增量施加；
+        // 线性阶段由静态装配按一致节点荷载处理（含 BEAM 端部释放凝聚）。
+        std::vector<ElemLoad3D> elemLoads;
+        // 阶段内按单元卸除此前累计的 *STAGE_ELEMENT_LOAD（*STAGE_UNLOAD ELEM=）。
+        std::vector<int> unloadElems;
         // ---- 本阶段的索张拉（施工阶段"调索"的唯一入口）----
         //
         // tensions:   单元号 → 目标索力 N（正为张拉）。求解时迭代无应力索长
@@ -2244,6 +2250,23 @@ inline std::vector<Constraint3D> stageConstraints3D(
     return out;
 }
 
+// 阶段分布荷载规范化为逐单元条目：输入可能用 e1..e2 区间（进程内调用），
+// 其余逻辑按 e1==e2 单号处理（与 2D *STAGE_ELEMENT_LOAD 展开口径一致）。
+inline std::vector<Model3D::ElemLoad3D> normalizedStageElemLoads3D(
+        const Model3D::Stage3D& st) {
+    std::vector<Model3D::ElemLoad3D> out;
+    for (const auto& el : st.elemLoads) {
+        const int lo = std::min(el.e1, el.e2);
+        const int hi = std::max(el.e1, el.e2);
+        for (int id = lo; id <= hi; ++id) {
+            Model3D::ElemLoad3D one = el;
+            one.e1 = one.e2 = id;
+            out.push_back(one);
+        }
+    }
+    return out;
+}
+
 // 逐阶段求解（增量法）。
 //
 // 语义（这条决定了下面所有事）：**每个阶段解的是"本阶段荷载在当前构型上的
@@ -2468,6 +2491,13 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         m.stages.begin(), m.stages.end(),
         [](const Model3D::Stage3D& s) { return !s.unloadNodeDofs.empty(); });
     std::map<std::pair<int, int>, double> cumStageLoads;
+    // 3D 阶段单元分布荷载（opt-in）：按单元累计/反号卸载，与节点荷载同理。
+    const bool hasStageElemLoads = std::any_of(
+        m.stages.begin(), m.stages.end(),
+        [](const Model3D::Stage3D& s) {
+            return !s.elemLoads.empty() || !s.unloadElems.empty();
+        });
+    std::map<int, std::vector<Model3D::ElemLoad3D>> cumStageElemLoads;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevStageTime)
@@ -2509,6 +2539,43 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 cumStageLoads[{node, dof}] += val;
         }
         mc.loads = stageDeltaLoads;
+        std::vector<Model3D::ElemLoad3D> stageDeltaElemLoads;
+        if (hasStageElemLoads) {
+            const auto stageElems = normalizedStageElemLoads3D(st);
+            auto activeOf = [&](int eid) {
+                for (std::size_t i = 0; i < m.elements.size(); ++i)
+                    if (m.elements[i].id == eid) return active[i] != 0;
+                return false;
+            };
+            for (const auto& el : stageElems) {
+                if (!activeOf(el.e1))
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_LOAD 引用了本阶段未激活的单元 "
+                        + std::to_string(el.e1));
+            }
+            for (int eid : st.unloadElems) {
+                if (!activeOf(eid))
+                    throw std::runtime_error(
+                        "三维 *STAGE_UNLOAD ELEM= 引用了本阶段未激活的单元 "
+                        + std::to_string(eid));
+                const auto it = cumStageElemLoads.find(eid);
+                if (it == cumStageElemLoads.end()) continue;
+                for (const auto& el : it->second) {
+                    Model3D::ElemLoad3D neg = el;
+                    neg.q1 = -el.q1;
+                    neg.q2 = -el.q2;
+                    stageDeltaElemLoads.push_back(neg);
+                }
+                cumStageElemLoads.erase(it);
+            }
+            for (const auto& el : stageElems) {
+                stageDeltaElemLoads.push_back(el);
+                cumStageElemLoads[el.e1].push_back(el);
+            }
+        } else {
+            stageDeltaElemLoads = normalizedStageElemLoads3D(st);
+        }
+        mc.elemLoads = stageDeltaElemLoads;
         mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi; mc.shrinkageEcs = 0.0;
         mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
         mc.creepBetaH = m.creepBetaH; mc.creepPower = m.creepPower;
@@ -3226,6 +3293,7 @@ struct StageCumulative3D {
     std::vector<Model3D::Stage3D> stages;                      // 已按 id 升序
     std::vector<std::vector<char>> activeAfter;                // [k][单元下标]
     std::vector<std::vector<std::tuple<int, int, double>>> loadsAfter;
+    std::vector<std::vector<Model3D::ElemLoad3D>> elemLoadsAfter;
     std::map<int, std::vector<std::pair<int, double>>> l0Decl;  // 单元 -> [(k, L0)]
 };
 
@@ -3248,8 +3316,10 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
 
     c.activeAfter.resize(n);
     c.loadsAfter.resize(n);
+    c.elemLoadsAfter.resize(n);
     std::vector<char> act(m.elements.size(), 0);
     std::vector<std::tuple<int, int, double>> ld;
+    std::vector<Model3D::ElemLoad3D> ldElem;
 
     for (int k = 0; k < n; ++k) {
         const auto& st = c.stages[k];
@@ -3281,6 +3351,34 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
                                     }), ld.end());
         }
         ld.insert(ld.end(), st.loads.begin(), st.loads.end());
+        // *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM=：阶段末累计单元分布荷载快照。
+        for (int eid : st.unloadElems) {
+            auto it = eIdx.find(eid);
+            if (it == eIdx.end())
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 的 ELEM= 卸荷引用了不存在单元 "
+                                         + std::to_string(eid));
+            if (!act[it->second])
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 的 ELEM= 卸荷引用了未激活单元 "
+                                         + std::to_string(eid));
+            ldElem.erase(std::remove_if(ldElem.begin(), ldElem.end(),
+                                        [eid](const Model3D::ElemLoad3D& el) {
+                                            return el.e1 == eid || el.e2 == eid;
+                                        }), ldElem.end());
+        }
+        for (const auto& el : normalizedStageElemLoads3D(st)) {
+            auto it = eIdx.find(el.e1);
+            if (it == eIdx.end())
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 的单元分布荷载引用了不存在单元 "
+                                         + std::to_string(el.e1));
+            if (!act[it->second])
+                throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
+                                         + " 的单元分布荷载引用了未激活单元 "
+                                         + std::to_string(el.e1));
+            ldElem.push_back(el);
+        }
         for (const auto& [eid, v] : st.unstrained) {
             if (v <= 0.0)
                 throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
@@ -3289,6 +3387,7 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
         }
         c.activeAfter[k] = act;
         c.loadsAfter[k] = ld;
+        c.elemLoadsAfter[k] = ldElem;
     }
     return c;
 }
@@ -3299,6 +3398,7 @@ inline Model3D stageModelAt3D(const Model3D& m, const StageCumulative3D& c, int 
     mc.nodes = m.nodes;
     mc.constraints = m.constraints;
     mc.loads = c.loadsAfter[k];
+    mc.elemLoads = c.elemLoadsAfter[k];
     mc.shear3d = m.shear3d;
     mc.g = m.g;
     for (std::size_t i = 0; i < m.elements.size(); ++i) {
@@ -4192,11 +4292,21 @@ inline Model3D finalStageBucklingModel3D(const Model3D& m) {
     if (m.stages.empty()) {
         for (const auto& [node, dof, val] : m.loads) acc[{node, dof}] += val;
     } else {
+        std::vector<Model3D::ElemLoad3D> accElem;
         for (const auto& st : m.stages) {
             for (const auto& [node, dof] : st.unloadNodeDofs)
                 acc.erase({node, dof});
             for (const auto& [node, dof, val] : st.loads) acc[{node, dof}] += val;
+            for (int eid : st.unloadElems)
+                accElem.erase(std::remove_if(
+                    accElem.begin(), accElem.end(),
+                    [eid](const Model3D::ElemLoad3D& el) {
+                        return el.e1 == eid || el.e2 == eid;
+                    }), accElem.end());
+            for (const auto& el : normalizedStageElemLoads3D(st))
+                accElem.push_back(el);
         }
+        ref.elemLoads = accElem;
     }
     for (const auto& [key, val] : acc)
         if (val != 0.0) ref.loads.push_back({key.first, key.second, val});
@@ -5460,7 +5570,8 @@ inline Model3D readModel3D(const std::string& path) {
                 throw std::runtime_error("3D *STAGE_UNLOAD 引用了不存在的阶段 "
                                          + std::to_string(stageId));
             int node = 0, d1 = 0, d2 = 0;
-            bool hasNode = false, hasDof = false;
+            bool hasNode = false, hasDof = false, hasElem = false;
+            std::vector<int> unloadElems;
             std::string kv;
             while (ss >> kv) {
                 if (kv.rfind("NODE=", 0) == 0) {
@@ -5472,19 +5583,27 @@ inline Model3D readModel3D(const std::string& path) {
                     else { d1 = std::stoi(ds.substr(0, dash)); d2 = std::stoi(ds.substr(dash + 1)); }
                     hasDof = true;
                 } else if (kv.rfind("ELEM=", 0) == 0) {
-                    throw std::runtime_error(
-                        "3D *STAGE_UNLOAD 仅支持 NODE=/DOF=；3D 阶段求解不支持 *ELEMENT_LOAD，"
-                        "不能用 ELEM= 卸除单元荷载");
+                    unloadElems = parseElemRange3(kv.substr(5));
+                    hasElem = true;
                 } else {
                     throw std::runtime_error("3D *STAGE_UNLOAD 未知字段: " + kv);
                 }
             }
-            if (!hasNode || !hasDof)
-                throw std::runtime_error("3D *STAGE_UNLOAD 需要 NODE= 与 DOF=");
-            if (d1 <= 0 || d2 < d1 || d2 > 7)
-                throw std::runtime_error("3D *STAGE_UNLOAD 的 DOF 只允许 1~7");
-            for (int d = d1; d <= d2; ++d)
-                sit->unloadNodeDofs.push_back({node, d});
+            if (hasElem) {
+                if (hasNode || hasDof)
+                    throw std::runtime_error(
+                        "3D *STAGE_UNLOAD 的 ELEM= 与 NODE=/DOF= 只能取一");
+                if (unloadElems.empty())
+                    throw std::runtime_error("3D *STAGE_UNLOAD 的 ELEM= 不能为空");
+                for (int id : unloadElems) sit->unloadElems.push_back(id);
+            } else {
+                if (!hasNode || !hasDof)
+                    throw std::runtime_error("3D *STAGE_UNLOAD 需要 NODE=/DOF= 或 ELEM=");
+                if (d1 <= 0 || d2 < d1 || d2 > 7)
+                    throw std::runtime_error("3D *STAGE_UNLOAD 的 DOF 只允许 1~7");
+                for (int d = d1; d <= d2; ++d)
+                    sit->unloadNodeDofs.push_back({node, d});
+            }
         } else if (section == "*TEMP_SECTION") {
             int rid = 0; double z = 0.0, w = 0.0;
             if (!(ss >> rid >> z >> w))
@@ -5551,6 +5670,47 @@ inline Model3D readModel3D(const std::string& path) {
             }
             if (stageId>=1 && stageId<=static_cast<int>(m.stages.size()))
                 m.stages[stageId-1].loads.push_back({node,dof,val});
+        } else if (section == "*STAGE_ELEMENT_LOAD") {
+            // <阶段号> ELEM=<n|a-b|列表> DIR=<GX/GY/GZ/LX/LY/LZ> Q1=<N/m> Q2=<N/m>
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            std::string es, dir;
+            double q1 = 0.0, q2 = 0.0;
+            bool hasElem = false, hasDir = false, hasQ1 = false, hasQ2 = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("ELEM=", 0) == 0) {
+                    es = kv.substr(5); hasElem = true;
+                } else if (kv.rfind("DIR=", 0) == 0) {
+                    dir = upperAscii3(kv.substr(4)); hasDir = true;
+                } else if (kv.rfind("Q1=", 0) == 0) {
+                    q1 = std::stod(kv.substr(3)); hasQ1 = true;
+                } else if (kv.rfind("Q2=", 0) == 0) {
+                    q2 = std::stod(kv.substr(3)); hasQ2 = true;
+                } else {
+                    throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 未知字段: " + kv);
+                }
+            }
+            if (!hasElem || !hasDir || !hasQ1 || !hasQ2)
+                throw std::runtime_error(
+                    "3D *STAGE_ELEMENT_LOAD 需要 ELEM=、DIR=、Q1=、Q2=");
+            if (!std::isfinite(q1) || !std::isfinite(q2))
+                throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 的 Q1/Q2 必须为有限数");
+            if (dir != "GX" && dir != "GY" && dir != "GZ" &&
+                dir != "LX" && dir != "LY" && dir != "LZ")
+                throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 的 DIR 不支持: " + dir +
+                                         "（仅支持 GX/GY/GZ/LX/LY/LZ）");
+            const auto elems = parseElemRange3(es);
+            if (elems.empty())
+                throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 的 ELEM= 不能为空");
+            for (int id : elems)
+                sit->elemLoads.push_back({id, id, dir, q1, q2});
         } else if (section == "*INFLUENCE_3D") {
             int node,dof; if (ss >> node >> dof) m.influences.push_back({node,dof});
         } else if (section == "*ELEMENT_INFLUENCE_3D") {
@@ -5617,8 +5777,9 @@ inline Model3D readModel3D(const std::string& path) {
         (!m.elemLoads.empty() || !m.selfWeights.empty() || m.g.squaredNorm() > 0.0 ||
          m.uniformTemp != 0.0 || !m.elemTemps.empty() || !m.tempProfiles.empty()))
         throw std::runtime_error(
-            "3D 阶段求解暂不支持 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
-            "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
+            "3D 阶段求解不接受顶层 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
+            "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；阶段分布荷载请用逐阶段 "
+            "*STAGE_ELEMENT_LOAD，温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
     for (auto& [eid, dofs] : pendingReleases) {
         auto it = std::find_if(m.elements.begin(), m.elements.end(),
             [eid](const Element3D& e) { return e.id == eid; });
@@ -5687,6 +5848,48 @@ inline Model3D readModel3D(const std::string& path) {
                     throw std::runtime_error("三维 *STAGE_UNLOAD 重复卸荷节点 "
                                              + std::to_string(p.first) + " DOF"
                                              + std::to_string(p.second));
+            }
+            std::set<int> unloadedElems;
+            for (int eid : st.unloadElems) {
+                auto it = std::find_if(
+                    m.elements.begin(), m.elements.end(),
+                    [eid](const Element3D& e) { return e.id == eid; });
+                if (it == m.elements.end())
+                    throw std::runtime_error(
+                        "三维 *STAGE_UNLOAD ELEM= 引用了不存在的单元 "
+                        + std::to_string(eid));
+                if (!unloadedElems.insert(eid).second)
+                    throw std::runtime_error(
+                        "三维 *STAGE_UNLOAD 重复卸荷单元 " + std::to_string(eid));
+            }
+            for (const auto& rawEl : st.elemLoads) {
+                if (!std::isfinite(rawEl.q1) || !std::isfinite(rawEl.q2))
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_LOAD 的 Q1/Q2 必须为有限数");
+                const std::string d = upperAscii3(rawEl.dir);
+                if (d != "GX" && d != "GY" && d != "GZ" &&
+                    d != "LX" && d != "LY" && d != "LZ")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_LOAD 的 DIR 不支持: " + rawEl.dir);
+                const int lo = std::min(rawEl.e1, rawEl.e2);
+                const int hi = std::max(rawEl.e1, rawEl.e2);
+                if (lo <= 0)
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_LOAD 的单元号必须为正整数");
+                for (int eid = lo; eid <= hi; ++eid) {
+                    auto it = std::find_if(
+                        m.elements.begin(), m.elements.end(),
+                        [eid](const Element3D& e) { return e.id == eid; });
+                    if (it == m.elements.end())
+                        throw std::runtime_error(
+                            "三维 *STAGE_ELEMENT_LOAD 引用了不存在的单元 "
+                            + std::to_string(eid));
+                    if (it->type != "BEAM" && it->type != "TRUSS" &&
+                        it->type != "CABLE")
+                        throw std::runtime_error(
+                            "三维 *STAGE_ELEMENT_LOAD 仅支持 BEAM/TRUSS/CABLE 单元；单元 "
+                            + std::to_string(eid) + " 是 " + it->type);
+                }
             }
         }
     }

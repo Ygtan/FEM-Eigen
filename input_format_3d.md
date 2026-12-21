@@ -430,27 +430,57 @@ CE6: UZ(C) − UZ(T) = 0     ! 主缆竖向力传塔
 
 ### 阶段卸荷：`*STAGE_UNLOAD`
 
-临时堆载、张拉设备反力等已施加节点荷载可在后续阶段撤销。3D 通过 opt-in 段
-`*STAGE_UNLOAD` 表达，阶段号对应 `*STAGE` 编号，`DOF` 可写单值或闭区间 `a-b`
-（普通节点 1~6，BEAM7 节点 1~7）：
+临时堆载、张拉设备反力等已施加节点荷载或单元分布荷载可在后续阶段撤销。3D
+通过 opt-in 段 `*STAGE_UNLOAD` 表达，阶段号对应 `*STAGE` 编号；支持两种互斥写法：
+`NODE=` + `DOF=`（`DOF` 单值或闭区间 `a-b`，普通节点 1~6，BEAM7 节点 1~7）或
+`ELEM=`（单元号/区间/逗号列表）：
 
 ```text
 *STAGE_LOAD
 1 NODE=3 DOF=3 VALUE=-10000
+*STAGE_ELEMENT_LOAD
+1 ELEM=1,2 DIR=GZ Q1=-10000 Q2=-10000
 *STAGE_UNLOAD
 2 NODE=3 DOF=3
+3 ELEM=1,2
 ```
 
-- 每阶段先按 `(node,dof)` 移除此前各阶段累计的**全部** `*STAGE_LOAD`，再加入
-  本阶段 `*STAGE_LOAD`；同一阶段可先卸旧载再加新载。
-- 卸荷只作用于累计阶段节点荷载，不改变阶段预应力等效荷载或支座约束。
-- 线性正装按“被卸除累计值的相反数”在本阶段叠加卸载增量；非线性正装在全量
-  平衡的累计荷载中同步移除；`buildStageCumulative3D()` 的阶段累计荷载快照与
-  `finalStageBucklingModel3D()` 的屈曲参考荷载同步扣除卸荷，因此 3D 线性/非线性
-  倒拆也可直接消费 `*STAGE_UNLOAD`。
-- 校验：阶段、节点必须存在，DOF 不超节点自由度，同阶段不得重复卸荷；`NODE=`
-  与 `DOF=` 必填。3D 阶段求解不支持 `*ELEMENT_LOAD`，故 `ELEM=` 显式拒绝。
-  未写该段时既有 `.dat` 与默认数值路径逐位不变。
+- 每阶段先按 `(node,dof)` 移除此前各阶段累计的**全部** `*STAGE_LOAD`、按 `ELEM=`
+  移除此前累计在该单元上的全部 `*STAGE_ELEMENT_LOAD`，再加入本阶段荷载；同一
+  阶段可先卸旧载再加新载。
+- 卸荷只作用于累计阶段节点/单元分布荷载，不改变阶段预应力等效荷载或支座约束。
+- 节点卸荷在线性正装按“被卸除累计值的相反数”叠加卸载增量，非线性正装在
+  累计 `loadSum` 中同步移除；阶段单元分布荷载及其 `ELEM=` 卸荷仅线性阶段支持，
+  非线性正装与非线性倒拆显式拒绝。线性 `buildStageCumulative3D()` 的阶段累计
+  荷载/单元分布荷载快照与 `finalStageBucklingModel3D()` 屈曲参考荷载同步扣除卸荷，
+  因此 3D 线性倒拆可直接消费。
+- 校验：阶段、节点、单元必须存在，DOF 不超节点自由度，同阶段不得重复卸荷；
+  `ELEM=` 与 `NODE=/DOF=` 互斥，`NODE=`/`DOF=` 成对必填。未写该段时既有 `.dat`
+  与默认数值路径逐位不变。
+
+### 阶段单元分布荷载：`*STAGE_ELEMENT_LOAD`
+
+施工阶段内作用在梁/杆单元上的分布荷载（如临时堆载、湿混凝土、铺装）用 opt-in
+段 `*STAGE_ELEMENT_LOAD` 表达，语法与 2D 一致：
+
+```text
+*STAGE_ELEMENT_LOAD
+1 ELEM=5-8 DIR=GZ Q1=-5000 Q2=-5000
+```
+
+- `<阶段号>` 必须指向已有 `*STAGE`；`ELEM=` 支持单号、区间与逗号列表；`DIR` 取
+  `GX/GY/GZ`（全局轴）或 `LX/LY/LZ`（单元局部轴）；`Q1/Q2` 为单元 i/j 端线荷载
+  强度（N/m），必须为有限数。
+- 仅支持 `BEAM` / `TRUSS` / `CABLE` 单元；`BEAM7` 与离散单元显式拒绝。分布荷载
+  引用的单元必须在本阶段已激活，否则求解期报错。
+- 线性阶段：每阶段增量施加本阶段 `elemLoads`，由静态装配 `elementEquivalentLoad3D`
+  转为一致节点荷载，BEAM 端部释放沿用释放凝聚；`*STAGE_UNLOAD ELEM=` 按被卸除
+  累计分布荷载的相反数叠加。`buildStageCumulative3D()` 保存各阶段末累计分布荷载
+  快照，线性倒拆可复现；`finalStageBucklingModel3D()` 的屈曲参考荷载同步累计/扣除。
+- 非线性正装与非线性倒拆不支持阶段分布荷载（显式拒绝）；顶层 `*ELEMENT_LOAD` /
+  `*GRAVITY` / `*SELF_WEIGHT` 在含施工阶段的模型中仍显式拒绝，请改用逐阶段
+  `*STAGE_ELEMENT_LOAD` 或前处理折算为 `*STAGE_LOAD` 节点荷载。
+- 未写该段时既有 `.dat` 与结果路径逐位不变。
 
 ### 阶段调索：`TENSION=` / `L0=`
 

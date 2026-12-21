@@ -2848,6 +2848,11 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
         if (!st.addedConstraints.empty() || !st.removedConstraints.empty())
             throw std::runtime_error(
                 "三维非线性倒拆暂不支持 *STAGE_BOUNDARY/*STAGE_UNBOUNDARY（阶段支座变换需按正装阶段输入）");
+    for (const auto& st : m.stages)
+        if (!st.elemLoads.empty() || !st.unloadElems.empty())
+            throw std::runtime_error(
+                "三维非线性阶段暂不支持 *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM="
+                "（请使用线性阶段或折算为节点荷载）");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -2902,6 +2907,11 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
+    for (const auto& st : m.stages)
+        if (!st.elemLoads.empty() || !st.unloadElems.empty())
+            throw std::runtime_error(
+                "三维非线性阶段暂不支持 *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM="
+                "（请使用线性阶段或折算为节点荷载）");
     std::vector<char> active(m.elements.size(), 0);
     std::map<int, double> L0state;
     std::map<std::pair<int, int>, double> loadSum;
