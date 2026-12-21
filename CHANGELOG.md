@@ -2,6 +2,39 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-21（3D 线性正装阶段重力/自重、倒拆/屈曲同步与杆端内力修复）
+
+### `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT`
+
+- `fem_3d.hpp::Model3D::Stage3D` 新增 `hasGravity` / `gravity` / `selfWeights`；
+  `Model3D` 新增内部 `GravityLoad3D` 列表 `gravityLoads`（按单元展开的单位方向 + 线荷载
+  N/m，顶层 `g`/`selfWeights` 路径保持原样）。`readModel3D()` 解析：
+  - `*STAGE_GRAVITY <阶段号> GX=<gx> GY=<gy> GZ=<gz>`（m/s²；三列必填、有限、同阶段
+    不得重复定义）；
+  - `*STAGE_SELF_WEIGHT <阶段号> ELEM=<ALL|单元/区间/列表> RULE=<RHO|MASS> VALUE=<数值>`
+    （`RHO` 为密度 kg/m³ 乘 `g·A`，`MASS` 为线质量 kg/m 乘 `g`；`ELEM=` 重复/非正单元、
+    不存在/非 BEAM/TRUSS/CABLE/本阶段未激活单元、未知规则或非有限值均报错）。
+- 语义：重力自声明阶段起生效并延续到后续阶段；**自动密度自重**（`(DENS·A+ADDMASS)·|g|`）
+  对每个单元只在首次处于有重力阶段时计一次（重复写同重力或分阶段激活新单元不重复计重）；
+  **显式自重** `*STAGE_SELF_WEIGHT` 为本阶段增量叠加（可做二期铺装），即使该单元已计过
+  自动自重仍生效，但必须有本阶段或更早阶段的非零重力。两者与顶层 `*GRAVITY`/`*SELF_WEIGHT`
+  同式，任意方向重力按单位向量施加，BEAM7（非零荷载）与离散单元不参与静力自重。
+- 求解链：线性 `solveModel3DStages()` 按阶段推进并交给既有装配 `elementEquivalentLoad3D`
+  （含 BEAM 端部释放凝聚）；`buildStageCumulative3D()` / `stageModelAt3D()` 保存
+  `gravityLoadsAfter` 累计快照，线性倒拆可复现；`finalStageBucklingModel3D()` 屈曲参考
+  荷载同步累计阶段重力/自重。非线性 `solveModel3DStagesNonlinear()` 与
+  `solveModel3DStagesBackwardNonlinear()` 对 `*STAGE_GRAVITY`/`*STAGE_SELF_WEIGHT` 显式拒绝。
+- **杆端内力修复**：`StageResult3D` 现携带本阶段净增量 `elemLoads`（含 `ELEM=` 卸荷反号）
+  与 `gravityLoads`；`compute3DFinalStageBeamForces()`、`compute3DStageEnvelope()`、
+  `compute3DBeamEnvelope()` 回算杆端力时用同一批等效荷载扣除固端力。修复前第 91 批阶段
+  单元分布荷载虽能正确求解位移，但成桥/阶段杆端内力漏扣固端项（悬臂端内力明显偏离静力解）。
+  默认未写新段时 `elemLoads`/`gravityLoads` 为空，既有 `.dat` 与数值路径逐位不变。
+- 回归：`test_3d` **270/270**（新增 13 项：阶段分布荷载成桥杆端内力与静力对拍；阶段重力/
+  自重解析、自动密度自重与直接静力/悬臂闭式解、成桥杆端内力闭式、任意方向重力、分阶段
+  只计新激活、重复重力不重复计重、显式自重增量叠加、线性倒拆、屈曲参考荷载、无重力/
+  BEAM7 拒绝、两段非法输入拒绝）；`test_3d_nl` **138/138**（新增 2 项：非线性正装/倒拆
+  显式拒绝阶段重力与自重）。
+
 ## 2026-12-21（3D 线性正装阶段单元分布荷载 / 按单元卸荷）
 
 ### `*STAGE_ELEMENT_LOAD` / `*STAGE_UNLOAD ELEM=`

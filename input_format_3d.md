@@ -479,8 +479,41 @@ CE6: UZ(C) − UZ(T) = 0     ! 主缆竖向力传塔
   快照，线性倒拆可复现；`finalStageBucklingModel3D()` 的屈曲参考荷载同步累计/扣除。
 - 非线性正装与非线性倒拆不支持阶段分布荷载（显式拒绝）；顶层 `*ELEMENT_LOAD` /
   `*GRAVITY` / `*SELF_WEIGHT` 在含施工阶段的模型中仍显式拒绝，请改用逐阶段
-  `*STAGE_ELEMENT_LOAD` 或前处理折算为 `*STAGE_LOAD` 节点荷载。
+  `*STAGE_ELEMENT_LOAD`、`*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT` 或前处理折算为
+  `*STAGE_LOAD` 节点荷载。
 - 未写该段时既有 `.dat` 与结果路径逐位不变。
+
+### 阶段重力与自重：`*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT`
+
+施工阶段内按单元自动计算或显式施加自重（opt-in，3D 线性阶段内核原生）：
+
+```text
+*STAGE_GRAVITY
+1 GX=0 GY=0 GZ=-9.81
+*STAGE_SELF_WEIGHT
+2 ELEM=ALL RULE=MASS VALUE=12000
+3 ELEM=5-8 RULE=RHO VALUE=2500
+```
+
+- `*STAGE_GRAVITY <阶段号> GX=<gx> GY=<gy> GZ=<gz>`：重力加速度向量（m/s²），
+  三列必填且必须有限；同一阶段只能定义一次。自声明阶段起生效并延续到后续阶段
+  （后续阶段可再次声明覆盖，写全零可关闭自动计重）。
+- `*STAGE_SELF_WEIGHT <阶段号> ELEM=<ALL|单元/区间/列表> RULE=<RHO|MASS> VALUE=<数值>`：
+  本阶段**增量**显式自重。`RHO` 为密度 kg/m³（线荷载 `value·|g|·A`），`MASS` 为线
+  质量 kg/m（`value·|g|`）；`ELEM=` 支持 `ALL` 或单号/区间/逗号列表；显式引用的
+  单元必须存在、为 `BEAM`/`TRUSS`/`CABLE` 且在本阶段已激活；规则必须有本阶段或更早
+  阶段的非零重力。未写重力就写自重、重复单元、非有限值或未知规则均在读入期报错。
+- 自动密度自重：`(DENS·A+ADDMASS)·|g|`（与顶层 `*GRAVITY` 同式）对每个单元只在
+  **首次处于有重力阶段**时计一次——重复声明同一重力或分阶段激活新单元不会重复计重；
+  显式 `*STAGE_SELF_WEIGHT` 每次声明均按本阶段增量叠加（可与自动自重并存，用于二期铺装）。
+  任意方向重力按单位向量施加；离散单元不参与静力自重，`BEAM7` 出现非零自重时显式拒绝。
+- 线性正装由静态装配 `elementEquivalentLoad3D` 转一致节点荷载（含 BEAM 端部释放凝聚）；
+  `buildStageCumulative3D()` 保存 `gravityLoadsAfter` 累计快照，线性倒拆可复现；
+  `finalStageBucklingModel3D()` 屈曲参考荷载同步累计阶段重力/自重。阶段/成桥杆端内力回算
+  使用同一批 `elemLoads`/`gravityLoads` 扣除固端力。
+- 非线性正装与非线性倒拆对 `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT` 显式拒绝（请使用
+  线性阶段或折算为阶段节点荷载）。顶层 `*GRAVITY` / `*SELF_WEIGHT` 在含施工阶段模型中
+  仍显式拒绝。未写这两段时既有 `.dat` 与数值路径逐位不变。
 
 ### 阶段调索：`TENSION=` / `L0=`
 

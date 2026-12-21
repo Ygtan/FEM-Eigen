@@ -207,6 +207,34 @@ void test3DStageElementLoad() {
           && std::abs(uStage - uExact) < 1e-12 * std::max(1.0, std::abs(uExact)) ? 1.0 : 0.0,
           1.0, 0.0);
 
+    // 阶段杆端内力回算必须携带本阶段分布荷载增量并扣除固端力，
+    // 与同一分布荷载的直接静力杆端内力逐分量一致（第 94 批修复）。
+    const DofMap3D dmStatic = buildDofMap3D(ms);
+    const Eigen::VectorXd flStatic =
+        beam3DLocalEndForces(ms, dmStatic, ms.elements[0], Ustatic);
+    const BeamEndForces expEnd1 = beamEndForcesAt(flStatic, 12, 1);
+    const BeamEndForces expEnd2 = beamEndForcesAt(flStatic, 12, 2);
+    Model3D mOne = m;
+    mOne.stages.pop_back();   // 仅保留受载阶段 1，无卸荷
+    const auto rsOne = solveModel3DStages(mOne);
+    const auto finOne = compute3DFinalStageBeamForces(mOne, rsOne);
+    auto sameForce = [](const BeamEndForces3D& a, const BeamEndForces& b) {
+        const double vals[6][2] = {{a.N, b.N}, {a.Vy, b.Vy}, {a.Vz, b.Vz},
+                                   {a.T, b.T}, {a.My, b.My}, {a.Mz, b.Mz}};
+        for (const auto& p : vals)
+            if (std::abs(p[0] - p[1]) > 1e-8 * std::max(1.0, std::abs(p[1])))
+                return false;
+        return true;
+    };
+    bool stageForceOk = finOne.size() == 2;
+    for (const auto& f : finOne) {
+        if (f.elem != 1) { stageForceOk = false; continue; }
+        stageForceOk = stageForceOk &&
+            sameForce(f, f.end == 1 ? expEnd1 : expEnd2);
+    }
+    check("3D 线性阶段单元分布荷载成桥杆端内力扣固端力与静力一致",
+          stageForceOk && std::abs(expEnd1.Vz) > 1.0 ? 1.0 : 0.0, 1.0, 0.0);
+
     double finalUz = 1e9;
     for (const auto& dsp : compute3DFinalStageDisplacement(m, rs))
         if (dsp.node == 2 && dsp.dof == 3) finalUz = dsp.maxVal;
@@ -264,6 +292,247 @@ void test3DStageElementLoad() {
           && rejects("dup", baseStage + "*STAGE_UNLOAD\n2 ELEM=1\n2 ELEM=1")
           && rejects("missing2", baseStage + "*STAGE_UNLOAD\n2 ELEM=999") ? 1.0 : 0.0,
           1.0, 0.0);
+    std::error_code ec;
+    std::filesystem::remove(p_ok, ec);
+}
+
+void test3DStageGravity() {
+    std::printf("\n[3D-12d] 施工阶段重力/自重（*STAGE_GRAVITY / *STAGE_SELF_WEIGHT）\n");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::temp_directory_path();
+    const double L = 10.0, E = 3.0e10, A = 0.25, I = 1.0, dens = 2500.0;
+    const double gmag = 9.81, w = dens * A * gmag;
+    const std::string head =
+        "*NODE\n1 0 0 0\n2 10 0 0\n3 20 0 0\n"
+        "*ET\n1 BEAM\n*MP\n1 E=3e10 DENS=2500\n"
+        "*R\n1 A=0.25 IY=1 IZ=1 J=0.1 G=1.25e10\n"
+        "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+        "*BOUNDARY\n1 1-6 0\n";
+    auto writeModel = [&](const std::string& tag, const std::string& tail) {
+        const auto p = dir / ("stage_gravity_" + tag + "_" + std::to_string(stamp) + ".dat");
+        { std::ofstream out(p); out << head << tail << "\n*END\n"; }
+        return p;
+    };
+    const std::string stages2 = "*STAGE\n1 ACTIVE=1\n2 ACTIVE=2\n";
+    const auto p_ok = writeModel("ok", stages2 +
+        "*STAGE_GRAVITY\n1 GX=0 GY=0 GZ=-9.81\n"
+        "*STAGE_SELF_WEIGHT\n2 ELEM=1 RULE=MASS VALUE=1000\n");
+    Model3D mFile = readModel3D(p_ok.string());
+    check("3D *STAGE_GRAVITY / *STAGE_SELF_WEIGHT 解析",
+          mFile.stages.size() == 2
+          && mFile.stages[0].hasGravity
+          && std::abs(mFile.stages[0].gravity.z() + gmag) < 1e-12
+          && mFile.stages[1].selfWeights.size() == 1
+          && mFile.stages[1].selfWeights[0].elem == 1
+          && mFile.stages[1].selfWeights[0].rule == "MASS"
+          && std::abs(mFile.stages[1].selfWeights[0].value - 1000.0) < 1e-12
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto sameForce = [](const BeamEndForces3D& a, const BeamEndForces& b) {
+        const double vals[6][2] = {{a.N, b.N}, {a.Vy, b.Vy}, {a.Vz, b.Vz},
+                                   {a.T, b.T}, {a.My, b.My}, {a.Mz, b.Mz}};
+        for (const auto& p : vals)
+            if (std::abs(p[0] - p[1]) > 1e-8 * std::max(1.0, std::abs(p[1])))
+                return false;
+        return true;
+    };
+    auto maxDiff = [](const std::vector<double>& a, const std::vector<double>& b) {
+        if (a.size() != b.size()) return 1e300;
+        double d = 0.0;
+        for (std::size_t i = 0; i < a.size(); ++i) d = std::max(d, std::abs(a[i] - b[i]));
+        return d;
+    };
+    auto maxAbs = [](const std::vector<double>& a) {
+        double d = 0.0;
+        for (double v : a) d = std::max(d, std::abs(v));
+        return d;
+    };
+
+    // ---- 单阶段闭式解 / 静力对拍，以及成桥杆端内力扣固端力 ----
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(L, 0.0, 0.0);
+    Element3D e; e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+    e.E = E; e.A = A; e.Iy = I; e.Iz = I; e.J = 0.1; e.G = 1.25e10; e.dens = dens;
+    m.elements = {e};
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0});
+    Model3D::Stage3D st1; st1.id = 1; st1.activate = {1};
+    st1.hasGravity = true; st1.gravity = Vec3(0.0, 0.0, -gmag);
+    m.stages = {st1};
+    Model3D ms = m; ms.stages.clear(); ms.g = Vec3(0.0, 0.0, -gmag);
+    const auto Ustat = solveModel3D(ms);
+    const auto rstat = solveModel3DStages(m);
+    const double uExact = -w * L * L * L * L / (8.0 * E * I);
+    const int tipDof = rstat[0].dm.safeDof(2, 2);
+    const double uStage = tipDof >= 0 ? rstat[0].U[tipDof] : 0.0;
+    check("3D 阶段自动密度自重与直接静力/悬臂闭式解一致",
+          maxDiff(rstat[0].U, Ustat) <= 1e-12 * std::max(1.0, maxAbs(Ustat))
+          && std::abs(uStage - uExact) <= 1e-12 * std::max(1.0, std::abs(uExact))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    const DofMap3D dmStat = buildDofMap3D(ms);
+    const Eigen::VectorXd flStat = beam3DLocalEndForces(ms, dmStat, ms.elements[0], Ustat);
+    const BeamEndForces exp1 = beamEndForcesAt(flStat, 12, 1);
+    const BeamEndForces exp2 = beamEndForcesAt(flStat, 12, 2);
+    bool forceOk = std::abs(exp1.Vz - w * L) < 1e-6
+                   && std::abs(exp1.My - w * L * L / 2.0) < 1e-6;
+    const auto finStat = compute3DFinalStageBeamForces(m, rstat);
+    forceOk = forceOk && finStat.size() == 2;
+    for (const auto& f : finStat) {
+        if (f.elem != 1) { forceOk = false; continue; }
+        forceOk = forceOk && sameForce(f, f.end == 1 ? exp1 : exp2);
+    }
+    check("3D 阶段自重成桥杆端内力扣固端力与静力/闭式一致",
+          forceOk ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 任意方向重力：与顶层 *GRAVITY 直接静力逐自由度一致
+    const Vec3 gInc(1.5, -0.4, -9.81);
+    Model3D mInc = m;
+    mInc.stages[0].gravity = gInc;
+    Model3D msInc = ms;
+    msInc.g = gInc;
+    const auto rInc = solveModel3DStages(mInc);
+    const auto Uinc = solveModel3D(msInc);
+    check("3D 阶段任意方向重力与顶层 *GRAVITY 静力一致",
+          maxDiff(rInc[0].U, Uinc) <= 1e-12 * std::max(1.0, maxAbs(Uinc))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    // ---- 两阶段：重力场延续，自动自重每个单元只计一次 ----
+    Model3D m2;
+    m2.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m2.nodes[2] = Vec3(L, 0.0, 0.0);
+    m2.nodes[3] = Vec3(2.0 * L, 0.0, 0.0);
+    Element3D e1 = e; e1.id = 1; e1.n1 = 1; e1.n2 = 2;
+    Element3D e2 = e; e2.id = 2; e2.n1 = 2; e2.n2 = 3;
+    m2.elements = {e1, e2};
+    for (int d = 1; d <= 6; ++d) m2.constraints.push_back({1, d, 0.0});
+    Model3D::Stage3D s21; s21.id = 1; s21.activate = {1};
+    s21.hasGravity = true; s21.gravity = Vec3(0.0, 0.0, -gmag);
+    Model3D::Stage3D s22; s22.id = 2; s22.activate = {2};
+    m2.stages = {s21, s22};
+    const auto r2 = solveModel3DStages(m2);
+
+    Model3D ctrl2;
+    ctrl2.nodes = m2.nodes;
+    Element3D e1n = e1; e1n.dens = 0.0;
+    Element3D e2n = e2; e2n.dens = dens;
+    ctrl2.elements = {e1n, e2n};
+    ctrl2.constraints = m2.constraints;
+    ctrl2.g = Vec3(0.0, 0.0, -gmag);
+    const auto Uctrl2 = solveModel3D(ctrl2);
+    bool stage1Match = true;
+    for (int k = 0; k < 6; ++k) {
+        const int d1 = r2[0].dm.safeDof(2, k), d0 = dmStat.safeDof(2, k);
+        if (d1 < 0 || d0 < 0 || std::abs(r2[0].U[d1] - Ustat[d0]) > 1e-12)
+            stage1Match = false;
+    }
+    check("3D 阶段重力延续：阶段1仅计本阶段单元、阶段2只计新激活单元",
+          stage1Match
+          && maxDiff(r2[1].U, Uctrl2) <= 1e-12 * std::max(1.0, maxAbs(Uctrl2))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    Model3D m2same = m2;
+    m2same.stages[1].hasGravity = true;
+    m2same.stages[1].gravity = Vec3(0.0, 0.0, -gmag);
+    const auto r2same = solveModel3DStages(m2same);
+    check("3D 阶段重复声明同一重力不重复计重",
+          maxDiff(r2same[1].U, r2[1].U) <= 1e-12
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 显式 *STAGE_SELF_WEIGHT 为本阶段增量，即使单元已计过自动自重仍叠加。
+    Model3D m2sw = m2;
+    Model3D::SelfWeight3D sw;
+    sw.all = false; sw.elem = 1; sw.rule = "MASS"; sw.value = 1000.0;
+    m2sw.stages[1].selfWeights.push_back(sw);
+    const auto r2sw = solveModel3DStages(m2sw);
+    Model3D ctrlSw;
+    ctrlSw.nodes = m2.nodes;
+    Element3D e1z = e1; e1z.dens = 0.0;
+    Element3D e2z = e2; e2z.dens = 0.0;
+    ctrlSw.elements = {e1z, e2z};
+    ctrlSw.constraints = m2.constraints;
+    ctrlSw.elemLoads.push_back({1, 1, "GZ", -1000.0 * gmag, -1000.0 * gmag});
+    const auto UctrlSw = solveModel3D(ctrlSw);
+    std::vector<double> dInc(r2sw[1].U.size(), 0.0);
+    for (std::size_t i = 0; i < dInc.size() && i < r2[1].U.size(); ++i)
+        dInc[i] = r2sw[1].U[i] - r2[1].U[i];
+    check("3D *STAGE_SELF_WEIGHT 显式自重按阶段增量叠加",
+          maxDiff(dInc, UctrlSw) <= 1e-10 * std::max(1.0, maxAbs(UctrlSw))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    // ---- 线性倒拆与屈曲参考荷载 ----
+    Model3D fullStatic;
+    fullStatic.nodes = m2.nodes;
+    fullStatic.elements = {e1, e2};
+    fullStatic.constraints = m2.constraints;
+    fullStatic.g = Vec3(0.0, 0.0, -gmag);
+    const auto Ufull = solveModel3D(fullStatic);
+    const auto rb2 = solveModel3DStagesBackward(m2);
+    bool backStage1 = true;
+    for (int k = 0; k < 6; ++k) {
+        const int d1 = rb2[1].dm.safeDof(2, k), d0 = dmStat.safeDof(2, k);
+        if (d1 < 0 || d0 < 0 || std::abs(rb2[1].U[d1] - Ustat[d0]) > 1e-12)
+            backStage1 = false;
+    }
+    check("3D 倒拆消费阶段重力/自重累计快照",
+          rb2.size() == 2 && rb2[0].stage == 2 && rb2[1].stage == 1
+          && maxDiff(rb2[0].U, Ufull) <= 1e-12 * std::max(1.0, maxAbs(Ufull))
+          && backStage1 ? 1.0 : 0.0, 1.0, 0.0);
+
+    const Model3D refG = finalStageBucklingModel3D(m2);
+    bool refOk = refG.gravityLoads.size() == 2 && refG.elemLoads.empty();
+    double refSum = 0.0;
+    for (const auto& gl : refG.gravityLoads) {
+        refOk = refOk && gl.q > 0.0 && gl.dir.z() < -0.9999;
+        refSum += gl.q;
+    }
+    const auto UrefG = solveModel3D(refG);
+    check("3D 屈曲参考荷载消费阶段重力/自重累计",
+          refOk && std::abs(refSum - 2.0 * w) < 1e-9
+          && maxDiff(UrefG, Ufull) <= 1e-12 * std::max(1.0, maxAbs(Ufull))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    // ---- 默认零污染 / 拒绝非法输入 ----
+    Model3D mNoG = m;
+    mNoG.stages[0].hasGravity = false;
+    mNoG.stages[0].selfWeights.push_back(sw);
+    bool noGravityThrew = false;
+    try { (void)solveModel3DStages(mNoG); }
+    catch (const std::exception&) { noGravityThrew = true; }
+    Model3D mB7 = m;
+    mB7.elements[0].type = "BEAM7";
+    mB7.elements[0].Iw = 0.01;
+    bool beam7Threw = false;
+    try { (void)solveModel3DStages(mB7); }
+    catch (const std::exception&) { beam7Threw = true; }
+    check("3D 阶段自重无重力拒绝 / BEAM7 显式拒绝",
+          noGravityThrew && beam7Threw ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto rejects = [&](const std::string& tag, const std::string& tail) {
+        const auto p = writeModel(tag, tail);
+        bool threw = false;
+        try { (void)readModel3D(p.string()); }
+        catch (const std::exception&) { threw = true; }
+        std::error_code ec; std::filesystem::remove(p, ec);
+        return threw;
+    };
+    const std::string g1 = stages2 + "*STAGE_GRAVITY\n1 GX=0 GY=0 GZ=-9.81\n";
+    check("3D *STAGE_GRAVITY 拒绝坏阶段/重复/缺分量/非有限/未知字段",
+          rejects("gstage", stages2 + "*STAGE_GRAVITY\n9 GX=0 GY=0 GZ=-9.81")
+          && rejects("gdup", g1 + "*STAGE_GRAVITY\n1 GX=0 GY=0 GZ=-9.81")
+          && rejects("gmiss", stages2 + "*STAGE_GRAVITY\n1 GX=0 GY=0")
+          && rejects("gnan", stages2 + "*STAGE_GRAVITY\n1 GX=0 GY=0 GZ=nan")
+          && rejects("gunk", stages2 + "*STAGE_GRAVITY\n1 GX=0 GY=0 GZ=-9.81 XX=1")
+          ? 1.0 : 0.0, 1.0, 0.0);
+    check("3D *STAGE_SELF_WEIGHT 拒绝无重力/坏规则/坏阶段/坏单元/未激活/重复/非有限",
+          rejects("swnog", stages2 + "*STAGE_SELF_WEIGHT\n1 ELEM=ALL RULE=RHO VALUE=2500")
+          && rejects("swrule", g1 + "*STAGE_SELF_WEIGHT\n1 ELEM=ALL RULE=WEIGHT VALUE=1")
+          && rejects("swstage", g1 + "*STAGE_SELF_WEIGHT\n9 ELEM=ALL RULE=RHO VALUE=1")
+          && rejects("swmiss", g1 + "*STAGE_SELF_WEIGHT\n1 ELEM=999 RULE=RHO VALUE=1")
+          && rejects("swinact", g1 + "*STAGE_SELF_WEIGHT\n1 ELEM=2 RULE=RHO VALUE=1")
+          && rejects("swdup", g1 + "*STAGE_SELF_WEIGHT\n1 ELEM=1,1 RULE=RHO VALUE=1")
+          && rejects("swnan", g1 + "*STAGE_SELF_WEIGHT\n1 ELEM=ALL RULE=RHO VALUE=nan")
+          ? 1.0 : 0.0, 1.0, 0.0);
     std::error_code ec;
     std::filesystem::remove(p_ok, ec);
 }
@@ -3100,6 +3369,7 @@ int main() {
         test3DPrestressLossSection();
         test3DTemperatureProfile();
         test3DStageElementLoad();
+        test3DStageGravity();
         test3DStageUnload();
         test3DStageBoundaryChanges();
         test3DStageCreepShrinkageAge();

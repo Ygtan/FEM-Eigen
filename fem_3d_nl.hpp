@@ -2853,6 +2853,11 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
             throw std::runtime_error(
                 "三维非线性阶段暂不支持 *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM="
                 "（请使用线性阶段或折算为节点荷载）");
+    for (const auto& st : m.stages)
+        if (st.hasGravity || !st.selfWeights.empty())
+            throw std::runtime_error(
+                "三维非线性阶段暂不支持 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT"
+                "（请使用线性阶段或折算为节点荷载）");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -2911,6 +2916,11 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
         if (!st.elemLoads.empty() || !st.unloadElems.empty())
             throw std::runtime_error(
                 "三维非线性阶段暂不支持 *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM="
+                "（请使用线性阶段或折算为节点荷载）");
+    for (const auto& st : m.stages)
+        if (st.hasGravity || !st.selfWeights.empty())
+            throw std::runtime_error(
+                "三维非线性阶段暂不支持 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT"
                 "（请使用线性阶段或折算为节点荷载）");
     std::vector<char> active(m.elements.size(), 0);
     std::map<int, double> L0state;

@@ -414,6 +414,16 @@ struct Model3D {
     };
     std::vector<SelfWeight3D> selfWeights;
 
+    // 阶段重力/自重按单元展开的内部线荷载（opt-in）：dir 为单位方向，q 为
+    // 沿该方向的线荷载强度 N/m。顶层 *GRAVITY/*SELF_WEIGHT 仍走 m.g/m.selfWeights；
+    // 该列表只由阶段重力/自重状态生成，默认空时既有路径逐位不变。
+    struct GravityLoad3D {
+        int elem = 0;
+        Vec3 dir = Vec3(0.0, 0.0, 0.0);
+        double q = 0.0;
+    };
+    std::vector<GravityLoad3D> gravityLoads;
+
     Vec3 g = Vec3(0.0, 0.0, 0.0);    // 重力加速度向量 m/s^2（默认 0 = 关闭）
 
     // 第四十七次 B3 opt-in：3D Timoshenko 剪切变形梁总开关。
@@ -479,6 +489,13 @@ struct Model3D {
         std::vector<ElemLoad3D> elemLoads;
         // 阶段内按单元卸除此前累计的 *STAGE_ELEMENT_LOAD（*STAGE_UNLOAD ELEM=）。
         std::vector<int> unloadElems;
+        // 阶段重力/自重（*STAGE_GRAVITY / *STAGE_SELF_WEIGHT，opt-in，3D 线性阶段）。
+        // hasGravity=true 时 gravity 自本阶段起生效并延续到后续阶段；自动密度
+        // 自重对每个单元只在首次处于有重力阶段时计一次。selfWeights 为本阶段
+        // 增量显式自重规则（与自动自重叠加，作用于本阶段已激活单元）。
+        bool hasGravity = false;
+        Vec3 gravity = Vec3(0.0, 0.0, 0.0);
+        std::vector<SelfWeight3D> selfWeights;
         // ---- 本阶段的索张拉（施工阶段"调索"的唯一入口）----
         //
         // tensions:   单元号 → 目标索力 N（正为张拉）。求解时迭代无应力索长
@@ -1353,6 +1370,15 @@ inline Eigen::VectorXd elementEquivalentLoad3D(const Model3D& m, const Element3D
             hasLoad = true;
         }
     }
+    // 阶段重力/自重（opt-in，内核内部按单元展开）：与顶层 *GRAVITY/*SELF_WEIGHT
+    // 同式（q 为沿单位方向 dir 的线荷载 N/m）；列表为空时既有路径逐位不变。
+    for (const auto& gl : m.gravityLoads) {
+        if (gl.elem != e.id) continue;
+        const double dn = gl.dir.norm();
+        if (dn <= 0.0 || gl.q == 0.0) continue;
+        fe += distributedLoadEquivalent3D(e, p1, p2, gl.dir / dn, gl.q, gl.q);
+        hasLoad = true;
+    }
     // 第五十一次 opt-in：3D 温度荷载。m.uniformTemp=0 且 elemTemps 空时整段早退，
     // 既有算例逐字节不变；alpha=0 的单元也不会产生力。
     if (m.uniformTemp != 0.0 || !m.elemTemps.empty() || !m.tempProfiles.empty()) {
@@ -2204,6 +2230,11 @@ struct StageResult3D {
     std::map<int, std::array<double, 12>> creepRelax;
     // 本阶段施加的温度梯度（用于内端力扣除温度固端力，避免静定梁出假内力）。
     std::vector<Model3D::TempProfile3D> tempProfiles;
+    // 本阶段施加的单元分布荷载增量（含卸荷反号）与阶段重力/自重增量。
+    // 成桥/包络杆端力回算必须用同一批等效荷载从 K·Δu 中扣除固端力；
+    // 否则分布荷载/自重会在杆端内力里多出等效节点荷载项。
+    std::vector<Model3D::ElemLoad3D> elemLoads;
+    std::vector<Model3D::GravityLoad3D> gravityLoads;
 };
 
 // 给未参与任何激活单元的节点补齐约束（否则这些节点自由度零刚度）。
@@ -2263,6 +2294,89 @@ inline std::vector<Model3D::ElemLoad3D> normalizedStageElemLoads3D(
             one.e1 = one.e2 = id;
             out.push_back(one);
         }
+    }
+    return out;
+}
+
+// 阶段重力/自重状态（opt-in，3D 线性阶段）。
+// g 自最后一次 *STAGE_GRAVITY 起生效并延续到后续阶段；autoWeighted 记录已
+// 计过“密度+附加质量”自动自重的单元号，保证增量法下每个单元只计一次自重：
+// 同一重力重复写、分阶段激活新单元、先钝化后再激活都不会重复计重。
+// 显式 *STAGE_SELF_WEIGHT 则是本阶段增量规则，每次声明都叠加在指定单元上。
+struct StageGravityState3D {
+    Vec3 g = Vec3(0.0, 0.0, 0.0);
+    std::set<int> autoWeighted;
+};
+
+// 推进一个阶段的阶段重力/自重，返回本阶段新增的按单元展开线荷载。
+// 与顶层 *GRAVITY/*SELF_WEIGHT 同式：自动自重 w=(DENS*A+ADDMASS)*|g|，
+// RHO 规则 w=value*|g|*A，MASS 规则 w=value*|g|，均沿 g 的单位方向。
+inline std::vector<Model3D::GravityLoad3D> advanceStageGravity3D(
+        const Model3D& m, const std::vector<char>& active,
+        const Model3D::Stage3D& st, StageGravityState3D& state,
+        const std::string& tag) {
+    if (st.hasGravity) state.g = st.gravity;
+    const double gmag = state.g.norm();
+    for (const auto& sw : st.selfWeights) {
+        if (sw.rule != "RHO" && sw.rule != "MASS")
+            throw std::runtime_error(tag + " 的 *STAGE_SELF_WEIGHT 未知规则: " + sw.rule);
+        if (!std::isfinite(sw.value))
+            throw std::runtime_error(tag + " 的 *STAGE_SELF_WEIGHT VALUE 必须为有限数");
+        if (!sw.all) {
+            auto it = std::find_if(
+                m.elements.begin(), m.elements.end(),
+                [&](const Element3D& e) { return e.id == sw.elem; });
+            if (it == m.elements.end())
+                throw std::runtime_error(tag + " 的 *STAGE_SELF_WEIGHT 引用了不存在的单元 "
+                                         + std::to_string(sw.elem));
+            if (it->type != "BEAM" && it->type != "TRUSS" && it->type != "CABLE")
+                throw std::runtime_error(
+                    tag + " 的 *STAGE_SELF_WEIGHT 仅支持 BEAM/TRUSS/CABLE 单元；单元 "
+                    + std::to_string(sw.elem) + " 是 " + it->type);
+            const std::size_t idx = static_cast<std::size_t>(
+                std::distance(m.elements.begin(), it));
+            if (idx >= active.size() || !active[idx])
+                throw std::runtime_error(
+                    tag + " 的 *STAGE_SELF_WEIGHT 引用了本阶段未激活的单元 "
+                    + std::to_string(sw.elem));
+        }
+    }
+    if (!st.selfWeights.empty() && !(gmag > 0.0))
+        throw std::runtime_error(
+            tag + " 的 *STAGE_SELF_WEIGHT 需要本阶段或更早阶段给出非零 *STAGE_GRAVITY");
+    if (!(gmag > 0.0)) return {};
+    const Vec3 ghat = state.g / gmag;
+    std::map<int, double> wOf;
+    for (std::size_t i = 0; i < m.elements.size(); ++i) {
+        if (i >= active.size() || !active[i]) continue;
+        const Element3D& e = m.elements[i];
+        if (isDiscrete3D(e)) continue;   // 离散单元不参与静力自重
+        double w = 0.0;
+        if (!state.autoWeighted.count(e.id)) {
+            state.autoWeighted.insert(e.id);
+            w += (e.dens * e.A + e.addmass) * gmag;
+        }
+        for (const auto& sw : st.selfWeights) {
+            if (!sw.all && sw.elem != e.id) continue;
+            if (sw.rule == "RHO") w += sw.value * gmag * e.A;
+            else if (sw.rule == "MASS") w += sw.value * gmag;
+        }
+        if (w != 0.0) {
+            if (e.type == "BEAM7")
+                throw std::runtime_error(
+                    tag + " 的阶段重力/自重暂不支持 BEAM7 单元 " + std::to_string(e.id)
+                    + "；请改用 BEAM 或显式节点荷载");
+            wOf[e.id] += w;
+        }
+    }
+    std::vector<Model3D::GravityLoad3D> out;
+    out.reserve(wOf.size());
+    for (const auto& [eid, w] : wOf) {
+        Model3D::GravityLoad3D gl;
+        gl.elem = eid;
+        gl.dir = ghat;
+        gl.q = w;
+        out.push_back(gl);
     }
     return out;
 }
@@ -2498,6 +2612,14 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             return !s.elemLoads.empty() || !s.unloadElems.empty();
         });
     std::map<int, std::vector<Model3D::ElemLoad3D>> cumStageElemLoads;
+    // 3D 阶段重力/自重（opt-in）：按阶段推进重力场与自动计重集合；
+    // 默认无该段时 hasStageGravity=false，既有路径逐位不变。
+    const bool hasStageGravity = std::any_of(
+        m.stages.begin(), m.stages.end(),
+        [](const Model3D::Stage3D& s) {
+            return s.hasGravity || !s.selfWeights.empty();
+        });
+    StageGravityState3D gravityState;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevStageTime)
@@ -2522,6 +2644,10 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         for (std::size_t i = 0; i < m.elements.size(); ++i)
             if (active[i] && !shrinkBirth.count(m.elements[i].id))
                 shrinkBirth[m.elements[i].id] = st.time > 0.0 ? st.time : m.creepT0;
+        std::vector<Model3D::GravityLoad3D> stageDeltaGravity;
+        if (hasStageGravity)
+            stageDeltaGravity = advanceStageGravity3D(
+                m, active, st, gravityState, "三维 *STAGE " + std::to_string(st.id));
         Model3D mc;
         mc.nodes = m.nodes;
         mc.constraints = stageConstraints3D(m, st, false);
@@ -2576,6 +2702,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
             stageDeltaElemLoads = normalizedStageElemLoads3D(st);
         }
         mc.elemLoads = stageDeltaElemLoads;
+        mc.gravityLoads = stageDeltaGravity;
         mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi; mc.shrinkageEcs = 0.0;
         mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
         mc.creepBetaH = m.creepBetaH; mc.creepPower = m.creepPower;
@@ -3184,6 +3311,8 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         sr.dm = dm;
         sr.U = U;
         sr.tempProfiles = mc.tempProfiles;
+        sr.elemLoads = stageDeltaElemLoads;
+        sr.gravityLoads = stageDeltaGravity;
         sr.prestressStates = std::move(stagePrestressStates);
         for (const auto& e : mc.elements) {
             if (e.type != "CABLE") continue;
@@ -3294,6 +3423,7 @@ struct StageCumulative3D {
     std::vector<std::vector<char>> activeAfter;                // [k][单元下标]
     std::vector<std::vector<std::tuple<int, int, double>>> loadsAfter;
     std::vector<std::vector<Model3D::ElemLoad3D>> elemLoadsAfter;
+    std::vector<std::vector<Model3D::GravityLoad3D>> gravityLoadsAfter;
     std::map<int, std::vector<std::pair<int, double>>> l0Decl;  // 单元 -> [(k, L0)]
 };
 
@@ -3317,9 +3447,12 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
     c.activeAfter.resize(n);
     c.loadsAfter.resize(n);
     c.elemLoadsAfter.resize(n);
+    c.gravityLoadsAfter.resize(n);
     std::vector<char> act(m.elements.size(), 0);
     std::vector<std::tuple<int, int, double>> ld;
     std::vector<Model3D::ElemLoad3D> ldElem;
+    std::vector<Model3D::GravityLoad3D> ldGravity;
+    StageGravityState3D gravityState;
 
     for (int k = 0; k < n; ++k) {
         const auto& st = c.stages[k];
@@ -3379,6 +3512,11 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
                                          + std::to_string(el.e1));
             ldElem.push_back(el);
         }
+        // *STAGE_GRAVITY / *STAGE_SELF_WEIGHT：各阶段末累计重力/自重快照。
+        for (const auto& gl : advanceStageGravity3D(
+                 m, act, st, gravityState,
+                 "倒拆：阶段 " + std::to_string(st.id)))
+            ldGravity.push_back(gl);
         for (const auto& [eid, v] : st.unstrained) {
             if (v <= 0.0)
                 throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
@@ -3388,6 +3526,7 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
         c.activeAfter[k] = act;
         c.loadsAfter[k] = ld;
         c.elemLoadsAfter[k] = ldElem;
+        c.gravityLoadsAfter[k] = ldGravity;
     }
     return c;
 }
@@ -3399,8 +3538,11 @@ inline Model3D stageModelAt3D(const Model3D& m, const StageCumulative3D& c, int 
     mc.constraints = m.constraints;
     mc.loads = c.loadsAfter[k];
     mc.elemLoads = c.elemLoadsAfter[k];
+    mc.gravityLoads = c.gravityLoadsAfter[k];
     mc.shear3d = m.shear3d;
-    mc.g = m.g;
+    // 阶段模型不接受顶层 *GRAVITY/*SELF_WEIGHT；阶段重力/自重已由上面
+    // gravityLoadsAfter 按单元展开，不能再用 m.g 对当前激活单元整体重算。
+    mc.g = Vec3(0.0, 0.0, 0.0);
     for (std::size_t i = 0; i < m.elements.size(); ++i) {
         if (!c.activeAfter[k][i]) continue;
         Element3D e = m.elements[i];
@@ -3484,6 +3626,10 @@ inline std::vector<Envelope3D> compute3DStageEnvelope(const Model3D& m,
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
         Model3D ms = m;
         ms.tempProfiles = sr.tempProfiles;
+        ms.elemLoads = sr.elemLoads;
+        ms.gravityLoads = sr.gravityLoads;
+        ms.g = Vec3(0.0, 0.0, 0.0);
+        ms.selfWeights.clear();
         for (const auto& e : m.elements) {
             const int d1 = dm.safeDof(e.n1, 0), d2 = dm.safeDof(e.n2, 0);
             if (d1 < 0 || d2 < 0) continue;
@@ -3632,6 +3778,10 @@ inline std::vector<BeamEnvelope3D> compute3DBeamEnvelope(
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
         Model3D ms = m;
         ms.tempProfiles = sr.tempProfiles;
+        ms.elemLoads = sr.elemLoads;
+        ms.gravityLoads = sr.gravityLoads;
+        ms.g = Vec3(0.0, 0.0, 0.0);
+        ms.selfWeights.clear();
         for (const auto& e : m.elements) {
             if (e.type != "BEAM" && e.type != "BEAM7") continue;
             // 本阶段该梁是否激活：两端节点都得有转动自由度（6 自由度）才算。
@@ -4184,6 +4334,10 @@ inline std::vector<BeamEndForces3D> compute3DFinalStageBeamForces(
         const DofMap3D& dm = sr.dm;                       // 每阶段必用自己的映射
         Model3D ms = m;
         ms.tempProfiles = sr.tempProfiles;
+        ms.elemLoads = sr.elemLoads;
+        ms.gravityLoads = sr.gravityLoads;
+        ms.g = Vec3(0.0, 0.0, 0.0);
+        ms.selfWeights.clear();
         for (const auto& e : m.elements) {
             if (e.type != "BEAM" && e.type != "BEAM7") continue;
             // 该阶段此单元尚未接入（节点自由度不存在）→ 本阶段无贡献
@@ -4293,7 +4447,21 @@ inline Model3D finalStageBucklingModel3D(const Model3D& m) {
         for (const auto& [node, dof, val] : m.loads) acc[{node, dof}] += val;
     } else {
         std::vector<Model3D::ElemLoad3D> accElem;
+        std::vector<Model3D::GravityLoad3D> accGravity;
+        std::vector<char> actG(m.elements.size(), 0);
+        std::map<int, std::size_t> eIdx;
+        for (std::size_t i = 0; i < m.elements.size(); ++i)
+            eIdx[m.elements[i].id] = i;
+        StageGravityState3D gravityState;
         for (const auto& st : m.stages) {
+            for (int id : st.activate) {
+                auto it = eIdx.find(id);
+                if (it != eIdx.end()) actG[it->second] = 1;
+            }
+            for (int id : st.deactivate) {
+                auto it = eIdx.find(id);
+                if (it != eIdx.end()) actG[it->second] = 0;
+            }
             for (const auto& [node, dof] : st.unloadNodeDofs)
                 acc.erase({node, dof});
             for (const auto& [node, dof, val] : st.loads) acc[{node, dof}] += val;
@@ -4305,8 +4473,13 @@ inline Model3D finalStageBucklingModel3D(const Model3D& m) {
                     }), accElem.end());
             for (const auto& el : normalizedStageElemLoads3D(st))
                 accElem.push_back(el);
+            for (const auto& gl : advanceStageGravity3D(
+                     m, actG, st, gravityState,
+                     "三维屈曲参考荷载 *STAGE " + std::to_string(st.id)))
+                accGravity.push_back(gl);
         }
         ref.elemLoads = accElem;
+        ref.gravityLoads = accGravity;
     }
     for (const auto& [key, val] : acc)
         if (val != 0.0) ref.loads.push_back({key.first, key.second, val});
@@ -5711,6 +5884,96 @@ inline Model3D readModel3D(const std::string& path) {
                 throw std::runtime_error("3D *STAGE_ELEMENT_LOAD 的 ELEM= 不能为空");
             for (int id : elems)
                 sit->elemLoads.push_back({id, id, dir, q1, q2});
+        } else if (section == "*STAGE_GRAVITY") {
+            // <阶段号> GX=<gx> GY=<gy> GZ=<gz>（m/s^2；自本阶段起生效并延续）。
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_GRAVITY 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_GRAVITY 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            if (sit->hasGravity)
+                throw std::runtime_error("3D *STAGE_GRAVITY 阶段 " + std::to_string(stageId)
+                                         + " 重复定义");
+            double gx = 0.0, gy = 0.0, gz = 0.0;
+            bool hasGx = false, hasGy = false, hasGz = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("GX=", 0) == 0) {
+                    gx = std::stod(kv.substr(3)); hasGx = true;
+                } else if (kv.rfind("GY=", 0) == 0) {
+                    gy = std::stod(kv.substr(3)); hasGy = true;
+                } else if (kv.rfind("GZ=", 0) == 0) {
+                    gz = std::stod(kv.substr(3)); hasGz = true;
+                } else {
+                    throw std::runtime_error("3D *STAGE_GRAVITY 未知字段: " + kv);
+                }
+            }
+            if (!hasGx || !hasGy || !hasGz)
+                throw std::runtime_error("3D *STAGE_GRAVITY 需要 GX=、GY=、GZ=");
+            if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz))
+                throw std::runtime_error("3D *STAGE_GRAVITY 含非有限数");
+            sit->hasGravity = true;
+            sit->gravity = Vec3(gx, gy, gz);
+        } else if (section == "*STAGE_SELF_WEIGHT") {
+            // <阶段号> ELEM=<ALL|n|a-b|列表> RULE=<RHO|MASS> VALUE=<value>
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_SELF_WEIGHT 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_SELF_WEIGHT 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            std::string es, rule;
+            double value = 0.0;
+            bool hasElem = false, hasRule = false, hasValue = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("ELEM=", 0) == 0) {
+                    es = kv.substr(5); hasElem = true;
+                } else if (kv.rfind("RULE=", 0) == 0) {
+                    rule = upperAscii3(kv.substr(5)); hasRule = true;
+                } else if (kv.rfind("VALUE=", 0) == 0) {
+                    value = std::stod(kv.substr(6)); hasValue = true;
+                } else {
+                    throw std::runtime_error("3D *STAGE_SELF_WEIGHT 未知字段: " + kv);
+                }
+            }
+            if (!hasElem || !hasRule || !hasValue)
+                throw std::runtime_error(
+                    "3D *STAGE_SELF_WEIGHT 需要 ELEM=、RULE=、VALUE=");
+            if (!std::isfinite(value))
+                throw std::runtime_error("3D *STAGE_SELF_WEIGHT 的 VALUE 必须为有限数");
+            if (rule != "RHO" && rule != "MASS")
+                throw std::runtime_error("3D *STAGE_SELF_WEIGHT 的 RULE 不支持: " + rule
+                                         + "（仅支持 RHO/MASS）");
+            Model3D::SelfWeight3D sw;
+            sw.rule = rule;
+            sw.value = value;
+            if (upperAscii3(es) == "ALL") {
+                sw.all = true;
+                sit->selfWeights.push_back(sw);
+            } else {
+                const auto elems = parseElemRange3(es);
+                if (elems.empty())
+                    throw std::runtime_error("3D *STAGE_SELF_WEIGHT 的 ELEM= 不能为空");
+                std::set<int> seen;
+                for (int id : elems) {
+                    if (id <= 0)
+                        throw std::runtime_error(
+                            "3D *STAGE_SELF_WEIGHT 的单元号必须为正整数");
+                    if (!seen.insert(id).second)
+                        throw std::runtime_error(
+                            "3D *STAGE_SELF_WEIGHT 的 ELEM= 含重复单元 "
+                            + std::to_string(id));
+                    sw.all = false;
+                    sw.elem = id;
+                    sit->selfWeights.push_back(sw);
+                }
+            }
         } else if (section == "*INFLUENCE_3D") {
             int node,dof; if (ss >> node >> dof) m.influences.push_back({node,dof});
         } else if (section == "*ELEMENT_INFLUENCE_3D") {
@@ -5779,7 +6042,8 @@ inline Model3D readModel3D(const std::string& path) {
         throw std::runtime_error(
             "3D 阶段求解不接受顶层 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
             "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；阶段分布荷载请用逐阶段 "
-            "*STAGE_ELEMENT_LOAD，温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
+            "*STAGE_ELEMENT_LOAD，阶段重力/自重请用 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT，"
+            "温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
     for (auto& [eid, dofs] : pendingReleases) {
         auto it = std::find_if(m.elements.begin(), m.elements.end(),
             [eid](const Element3D& e) { return e.id == eid; });
@@ -5891,6 +6155,52 @@ inline Model3D readModel3D(const std::string& path) {
                             + std::to_string(eid) + " 是 " + it->type);
                 }
             }
+        }
+    }
+    // 阶段重力/自重引用完整性：显式自重的单元必须存在、为可分布加载的
+    // BEAM/TRUSS/CABLE 且在本阶段已激活；显式自重规则必须有非零当前重力。
+    {
+        std::map<int, std::size_t> eIdx;
+        for (std::size_t i = 0; i < m.elements.size(); ++i)
+            eIdx[m.elements[i].id] = i;
+        std::vector<char> active(m.elements.size(), 0);
+        Vec3 curG(0.0, 0.0, 0.0);
+        for (const auto& st : m.stages) {
+            for (int id : st.activate) {
+                auto it = eIdx.find(id);
+                if (it != eIdx.end()) active[it->second] = 1;
+            }
+            for (int id : st.deactivate) {
+                auto it = eIdx.find(id);
+                if (it != eIdx.end()) active[it->second] = 0;
+            }
+            if (st.hasGravity) curG = st.gravity;
+            for (const auto& sw : st.selfWeights) {
+                if (sw.rule != "RHO" && sw.rule != "MASS")
+                    throw std::runtime_error(
+                        "三维 *STAGE_SELF_WEIGHT 的 RULE 不支持: " + sw.rule);
+                if (!std::isfinite(sw.value))
+                    throw std::runtime_error("三维 *STAGE_SELF_WEIGHT 的 VALUE 必须为有限数");
+                if (sw.all) continue;
+                if (sw.elem <= 0)
+                    throw std::runtime_error("三维 *STAGE_SELF_WEIGHT 的单元号必须为正整数");
+                auto it = eIdx.find(sw.elem);
+                if (it == eIdx.end())
+                    throw std::runtime_error("三维 *STAGE_SELF_WEIGHT 引用了不存在的单元 "
+                                             + std::to_string(sw.elem));
+                const Element3D& e = m.elements[it->second];
+                if (e.type != "BEAM" && e.type != "TRUSS" && e.type != "CABLE")
+                    throw std::runtime_error(
+                        "三维 *STAGE_SELF_WEIGHT 仅支持 BEAM/TRUSS/CABLE 单元；单元 "
+                        + std::to_string(sw.elem) + " 是 " + e.type);
+                if (!active[it->second])
+                    throw std::runtime_error(
+                        "三维 *STAGE_SELF_WEIGHT 引用了本阶段未激活的单元 "
+                        + std::to_string(sw.elem));
+            }
+            if (!st.selfWeights.empty() && !(curG.norm() > 0.0))
+                throw std::runtime_error(
+                    "三维 *STAGE_SELF_WEIGHT 需要在本阶段或更早阶段给出非零 *STAGE_GRAVITY");
         }
     }
     // 温度梯度选择器引用完整性（阶段内/顶层都检查）并拒绝非 BEAM 的显式选择。

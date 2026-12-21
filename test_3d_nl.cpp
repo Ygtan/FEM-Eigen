@@ -1707,6 +1707,47 @@ void testNonlinearStageElementLoadReject() {
           back ? 1.0 : 0.0, 1.0, 0.0);
 }
 
+void testNonlinearStageGravityReject() {
+    std::printf("\n[非线性阶段重力/自重边界]\n");
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+    Element3D e;
+    e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+    e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
+    e.J = 0.1; e.G = 1.25e10; e.dens = 2500.0;
+    m.elements.push_back(e);
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+    Model3D::Stage3D s;
+    s.id = 1; s.activate = {1};
+    s.hasGravity = true; s.gravity = Vec3(0.0, 0.0, -9.81);
+    m.stages = {s};
+    bool fwd = false;
+    try { (void)solveModel3DStagesNonlinear(m); }
+    catch (const std::exception& err) {
+        fwd = std::string(err.what()).find("STAGE_GRAVITY") != std::string::npos;
+    }
+    Model3D msw = m;
+    msw.stages[0].hasGravity = false;
+    Model3D::SelfWeight3D sw;
+    sw.all = true; sw.rule = "RHO"; sw.value = 2500.0;
+    msw.stages[0].selfWeights.push_back(sw);
+    bool swRejected = false;
+    try { (void)solveModel3DStagesNonlinear(msw); }
+    catch (const std::exception& err) {
+        swRejected = std::string(err.what()).find("STAGE_SELF_WEIGHT") != std::string::npos;
+    }
+    check("非线性 3D 阶段显式拒绝 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT",
+          fwd && swRejected ? 1.0 : 0.0, 1.0, 0.0);
+    bool back = false;
+    try { (void)solveModel3DStagesBackwardNonlinear(m); }
+    catch (const std::exception& err) {
+        back = std::string(err.what()).find("STAGE_GRAVITY") != std::string::npos;
+    }
+    check("非线性 3D 倒拆显式拒绝阶段重力/自重",
+          back ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 void testNonlinearStageUnload() {
     std::printf("\n[非线性阶段卸荷]\n");
     Model3D m;
@@ -1823,6 +1864,7 @@ int main() {
         testNonlinearStagePrestress();
         testNonlinearTemperatureProfile();
         testNonlinearStageElementLoadReject();
+        testNonlinearStageGravityReject();
         testNonlinearStageUnload();
         testNonlinearStageBoundary();
     } catch (const std::exception& e) {
