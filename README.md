@@ -5,6 +5,12 @@
 
 当前已支持：
 
+> **2026-12-21 3D 正装阶段支座增减**：`fem_3d.hpp` 新增 `*STAGE_BOUNDARY` /
+> `*STAGE_UNBOUNDARY`，`solveModel3DStages()` 与 `solveModel3DStagesNonlinear()`
+> 按“基础约束 − 本阶段解除 + 本阶段新增（含 VALUE 强制位移）”的正装阶段
+> 局部语义装配；`finalStageModel3D()` 使用最终阶段约束并归零约束值，避免污染
+> 活载/模态基准。未写两段时默认 `.dat` 逐位不变；3D 倒拆显式拒绝。
+> 回归见 `test_3d.cpp`（242/242）与 `test_3d_nl.cpp`（132/132）。
 > **2026-12-21 3D 线性阶段龄期徐变与 JTG 收缩增量**：`fem_3d.hpp::solveModel3DStages()`
 > 支持 `*CREEP PHI0/T0/BETAH/POWER` 解析龄期曲线与 JTG 3362 `RH/H/FCM/T0`
 > 曲线按阶段 `TIME>0` 计算 `Δφ=φ(t)−φ(t_prev)` 并对已积累梁端应力施加徐变

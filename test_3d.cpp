@@ -156,6 +156,91 @@ void test3DTemperatureProfile() {
     for (const auto& p : {p_static, p_stage, p_simple, p_bad}) std::filesystem::remove(p, ec);
 }
 
+void test3DStageBoundaryChanges() {
+    std::printf("\n[3D-12b] 施工阶段支座增减（*STAGE_BOUNDARY / *STAGE_UNBOUNDARY）\n");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::temp_directory_path();
+    const std::string head =
+        "*NODE\n1 0 0 0\n2 5 0 0\n3 10 0 0\n"
+        "*ET\n1 BEAM\n*MP\n1 E=3e10 DENS=0\n"
+        "*R\n1 A=0.25 IY=1 IZ=1 J=0.1 G=1.25e10\n"
+        "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+        "*BOUNDARY\n1 1-6 0\n3 3 0\n";
+    const auto p_ok = dir / ("stage_boundary_ok_" + std::to_string(stamp) + ".dat");
+    {
+        std::ofstream out(p_ok);
+        out << head
+            << "*STAGE\n1 ACTIVE=1,2\n2\n"
+            << "*STAGE_LOAD\n1 NODE=2 DOF=3 VALUE=-10000\n"
+            << "*STAGE_BOUNDARY\n2 NODE=2 DOF=3 VALUE=-0.001\n"
+            << "*STAGE_UNBOUNDARY\n2 NODE=3 DOF=3\n*END\n";
+    }
+    Model3D m = readModel3D(p_ok.string());
+    check("3D *STAGE_BOUNDARY 解析节点/DOF/VALUE",
+          m.stages.size() == 2 && m.stages[1].addedConstraints.size() == 1
+          && m.stages[1].addedConstraints[0].node == 2
+          && m.stages[1].addedConstraints[0].dof == 3
+          && std::abs(m.stages[1].addedConstraints[0].value + 0.001) < 1e-15 ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("3D *STAGE_UNBOUNDARY 解析节点/DOF",
+          m.stages[1].removedConstraints.size() == 1
+          && m.stages[1].removedConstraints[0].first == 3
+          && m.stages[1].removedConstraints[0].second == 3 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    const auto rs = solveModel3DStages(m);
+    const int d2z = rs[1].dm.safeDof(2, 2);
+    check("3D 阶段新增支座强制位移 = VALUE",
+          d2z >= 0 ? rs[1].U[d2z] : 0.0, -0.001, 1e-9);
+    Model3D m0 = m;
+    m0.stages[1].addedConstraints.clear();
+    m0.stages[1].removedConstraints.clear();
+    const auto rs0 = solveModel3DStages(m0);
+    const int d2z0 = rs0[1].dm.safeDof(2, 2);
+    const double diff = std::abs((d2z >= 0 ? rs[1].U[d2z] : 0.0)
+                                 - (d2z0 >= 0 ? rs0[1].U[d2z0] : 0.0));
+    check("3D 阶段支座增减确实改变阶段解", diff > 1e-4 ? 1.0 : 0.0, 1.0, 0.0);
+
+    const Model3D mfin = finalStageModel3D(m);
+    bool hasAddedZero = false, hasRemoved = false;
+    for (const auto& c : mfin.constraints) {
+        if (c.node == 2 && c.dof == 3 && std::abs(c.value) < 1e-15) hasAddedZero = true;
+        if (c.node == 3 && c.dof == 3) hasRemoved = true;
+    }
+    check("3D 成桥构型沿用最终阶段约束且约束值归零",
+          hasAddedZero && !hasRemoved ? 1.0 : 0.0, 1.0, 0.0);
+    bool backRejected = false;
+    try { (void)solveModel3DStagesBackward(m); }
+    catch (const std::exception&) { backRejected = true; }
+    check("3D 倒拆显式拒绝阶段支座增减", backRejected ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto rejects = [&](const std::string& tag, const std::string& extra) {
+        const auto p = dir / ("stage_boundary_bad_" + tag + "_"
+                              + std::to_string(stamp) + ".dat");
+        { std::ofstream out(p); out << head << extra << "\n*END\n"; }
+        bool threw = false;
+        try { (void)readModel3D(p.string()); }
+        catch (const std::exception&) { threw = true; }
+        std::error_code ec; std::filesystem::remove(p, ec);
+        return threw ? 1.0 : 0.0;
+    };
+    check("3D *STAGE_UNBOUNDARY 解除不存在的基础约束拒绝",
+          rejects("rem", "*STAGE\n1 ACTIVE=1,2\n2\n"
+                          "*STAGE_UNBOUNDARY\n2 NODE=2 DOF=3"),
+          1.0, 0.0);
+    check("3D *STAGE_BOUNDARY 与未解除基础约束重复拒绝",
+          rejects("dupbase", "*STAGE\n1 ACTIVE=1,2\n2\n"
+                               "*STAGE_BOUNDARY\n2 NODE=1 DOF=2"),
+          1.0, 0.0);
+    check("3D *STAGE_BOUNDARY 同阶段重复新增拒绝",
+          rejects("dupsame", "*STAGE\n1 ACTIVE=1,2\n2\n"
+                               "*STAGE_BOUNDARY\n2 NODE=2 DOF=3\n"
+                               "2 NODE=2 DOF=3"),
+          1.0, 0.0);
+    std::error_code ec;
+    std::filesystem::remove(p_ok, ec);
+}
+
 DenseMat submatrix(const DenseMat& M, const int* idx, int n) {
     DenseMat S(n, n);
     for (int r = 0; r < n; ++r)
@@ -2809,6 +2894,7 @@ int main() {
         test3DBeamRelease();
         test3DPrestressLossSection();
         test3DTemperatureProfile();
+        test3DStageBoundaryChanges();
         test3DStageCreepShrinkageAge();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());

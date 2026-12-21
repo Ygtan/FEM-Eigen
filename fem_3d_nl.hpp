@@ -2844,6 +2844,10 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
     for (const auto& st : m.stages)
         if (!st.tempProfiles.empty())
             throw std::runtime_error("三维非线性倒拆暂不支持 *STAGE_TEMP_PROFILE（温度作用需按正装阶段输入）");
+    for (const auto& st : m.stages)
+        if (!st.addedConstraints.empty() || !st.removedConstraints.empty())
+            throw std::runtime_error(
+                "三维非线性倒拆暂不支持 *STAGE_BOUNDARY/*STAGE_UNBOUNDARY（阶段支座变换需按正装阶段输入）");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -2967,7 +2971,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
 
         Model3D mc;
         mc.nodes = m.nodes;
-        mc.constraints = m.constraints;
+        mc.constraints = stageConstraints3D(m, st, false);
         // ---- 分级顶推 opt-in：复制全局 CE，并把历阶段 δ 累加为累计 Δ ----
         mc.ces = m.ces;
         mc.cePenalty = m.cePenalty;

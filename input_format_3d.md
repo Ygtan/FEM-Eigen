@@ -403,6 +403,31 @@ CE6: UZ(C) − UZ(T) = 0     ! 主缆竖向力传塔
 `DEACTIVE` 对应支架拆除、合龙段置换、挂篮前移这类"构件退出"，
 不是"加反向荷载"——被置为不激活的单元不参与刚度组装。
 
+### 阶段支座增减：`*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`
+
+临时支墩、落架、支座体系转换通过两个 opt-in 段表达，阶段号对应 `*STAGE` 的
+编号；`DOF` 可写单值或闭区间 `a-b`（普通节点 1~6，BEAM7 节点 1~7）：
+
+```text
+*STAGE_BOUNDARY
+2 NODE=2 DOF=3 VALUE=-0.001
+*STAGE_UNBOUNDARY
+2 NODE=3 DOF=3
+```
+
+- 每个阶段都从基础 `*BOUNDARY` 重新开始：先移除本阶段 `*STAGE_UNBOUNDARY`
+  指定的基础约束，再追加本阶段 `*STAGE_BOUNDARY` 的新增约束。
+- `*STAGE_BOUNDARY` 只在**本阶段**有效，后续阶段不会自动继承；需要先解除
+  临时支墩时，应把它写入基础 `*BOUNDARY`，再在落架阶段用
+  `*STAGE_UNBOUNDARY` 解除（同一阶段可先解除再新增同一 `NODE/DOF` 来替换）。
+- `VALUE` 是该阶段的指定位移（缺省 0）；`*STAGE_UNBOUNDARY` 不接受 `VALUE`。
+- 校验：节点必须存在、DOF 不超节点自由度；同阶段无重复；`UNBOUNDARY` 必须
+  命中基础约束；`BOUNDARY` 不得与未解除的基础约束重复。违例在 `readModel3D()`
+  解析期报错。
+- 3D 线性与非线性正装阶段均消费本约束；`finalStageModel3D()` 为活载影响线/
+  模态/屈曲生成成桥构型时，使用最终阶段约束并把约束值归零，避免把施工阶段
+  强制位移重复带入活载基准。3D 线性/非线性倒拆显式拒绝阶段支座变换。
+
 ### 阶段调索：`TENSION=` / `L0=`
 
 同一行里还可以同时给出本阶段的索张拉规格，都是"单元号:数值"的逗号列表：

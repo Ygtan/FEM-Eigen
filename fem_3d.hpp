@@ -500,6 +500,11 @@ struct Model3D {
         std::vector<std::pair<int, double>> ceConstants;
         // 本阶段施加的规范竖向温度梯度（*STAGE_TEMP_PROFILE，opt-in）。
         std::vector<TempProfile3D> tempProfiles;
+        // 阶段内支座增减（*STAGE_BOUNDARY / *STAGE_UNBOUNDARY，opt-in）。
+        // 与 2D 同口径：每个阶段都从基础 constraints 重新开始，本阶段先移除
+        // removedConstraints，再追加 addedConstraints；added 仅本阶段有效。
+        std::vector<Constraint3D> addedConstraints;
+        std::vector<std::pair<int, int>> removedConstraints;
     };
     std::vector<Stage3D> stages;
     // *PRESTRESS_LOSS 表：编号 → JTG 3362-2018 §6.2 分项损失参数。
@@ -2213,6 +2218,28 @@ inline void constrainDisconnected3D(Model3D& mc) {
     }
 }
 
+// 某阶段的有效约束：基础 constraints 移除本阶段 removedConstraints 后，
+// 再追加本阶段 addedConstraints。zeroValues=true 用于成桥构型/影响线：
+// 支座位置仍按最终阶段约束，但把阶段强制位移归零，避免在活载/模态基准里
+// 重复施加施工阶段支座沉降。
+inline std::vector<Constraint3D> stageConstraints3D(
+        const Model3D& m, const Model3D::Stage3D& st, bool zeroValues = false) {
+    std::vector<Constraint3D> out;
+    out.reserve(m.constraints.size() + st.addedConstraints.size());
+    for (const auto& c : m.constraints) {
+        bool removed = false;
+        for (const auto& rd : st.removedConstraints)
+            if (c.node == rd.first && c.dof == rd.second) { removed = true; break; }
+        if (!removed) out.push_back(c);
+    }
+    for (const auto& c : st.addedConstraints) {
+        Constraint3D add = c;
+        if (zeroValues) add.value = 0.0;
+        out.push_back(add);
+    }
+    return out;
+}
+
 // 逐阶段求解（增量法）。
 //
 // 语义（这条决定了下面所有事）：**每个阶段解的是"本阶段荷载在当前构型上的
@@ -2456,7 +2483,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 shrinkBirth[m.elements[i].id] = st.time > 0.0 ? st.time : m.creepT0;
         Model3D mc;
         mc.nodes = m.nodes;
-        mc.constraints = m.constraints;
+        mc.constraints = stageConstraints3D(m, st, false);
         mc.loads = st.loads;
         mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi; mc.shrinkageEcs = 0.0;
         mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
@@ -3264,6 +3291,10 @@ inline std::vector<StageResult3D> solveModel3DStagesBackward(const Model3D& m) {
     for (const auto& st : m.stages)
         if (!st.tempProfiles.empty())
             throw std::runtime_error("三维倒拆暂不支持 *STAGE_TEMP_PROFILE（温度作用需按正装阶段输入）");
+    for (const auto& st : m.stages)
+        if (!st.addedConstraints.empty() || !st.removedConstraints.empty())
+            throw std::runtime_error(
+                "三维倒拆暂不支持 *STAGE_BOUNDARY/*STAGE_UNBOUNDARY（阶段支座变换需按正装阶段输入）");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -4097,7 +4128,8 @@ inline Model3D finalStageModel3D(const Model3D& m) {
                 if (m.elements[i].id == id) active[i] = 0;
     }
     Model3D mc;
-    mc.nodes = m.nodes; mc.constraints = m.constraints;
+    mc.nodes = m.nodes;
+    mc.constraints = stageConstraints3D(m, m.stages.back(), true);
     mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi;
     mc.shrinkageEcs = m.shrinkageEcs;
     for (std::size_t i = 0; i < m.elements.size(); ++i)
@@ -5315,6 +5347,73 @@ inline Model3D readModel3D(const std::string& path) {
                 }
                 m.stages.push_back(st);
             }
+        } else if (section == "*STAGE_BOUNDARY") {
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_BOUNDARY 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_BOUNDARY 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            int node = 0, d1 = 0, d2 = 0;
+            double value = 0.0;
+            bool hasNode = false, hasDof = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("NODE=", 0) == 0) {
+                    node = std::stoi(kv.substr(5)); hasNode = true;
+                } else if (kv.rfind("DOF=", 0) == 0) {
+                    const std::string ds = kv.substr(4);
+                    const std::size_t dash = ds.find('-');
+                    if (dash == std::string::npos) d1 = d2 = std::stoi(ds);
+                    else { d1 = std::stoi(ds.substr(0, dash)); d2 = std::stoi(ds.substr(dash + 1)); }
+                    hasDof = true;
+                } else if (kv.rfind("VALUE=", 0) == 0) {
+                    value = std::stod(kv.substr(6));
+                    if (!std::isfinite(value))
+                        throw std::runtime_error("3D *STAGE_BOUNDARY 的 VALUE 必须为有限数");
+                } else {
+                    throw std::runtime_error("3D *STAGE_BOUNDARY 未知字段: " + kv);
+                }
+            }
+            if (!hasNode || !hasDof)
+                throw std::runtime_error("3D *STAGE_BOUNDARY 需要 NODE= 与 DOF=");
+            if (d1 <= 0 || d2 < d1 || d2 > 7)
+                throw std::runtime_error("3D *STAGE_BOUNDARY 的 DOF 只允许 1~7");
+            for (int d = d1; d <= d2; ++d)
+                sit->addedConstraints.push_back({node, d, value, 0.0});
+        } else if (section == "*STAGE_UNBOUNDARY") {
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_UNBOUNDARY 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_UNBOUNDARY 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            int node = 0, d1 = 0, d2 = 0;
+            bool hasNode = false, hasDof = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("NODE=", 0) == 0) {
+                    node = std::stoi(kv.substr(5)); hasNode = true;
+                } else if (kv.rfind("DOF=", 0) == 0) {
+                    const std::string ds = kv.substr(4);
+                    const std::size_t dash = ds.find('-');
+                    if (dash == std::string::npos) d1 = d2 = std::stoi(ds);
+                    else { d1 = std::stoi(ds.substr(0, dash)); d2 = std::stoi(ds.substr(dash + 1)); }
+                    hasDof = true;
+                } else {
+                    throw std::runtime_error("3D *STAGE_UNBOUNDARY 未知字段: " + kv);
+                }
+            }
+            if (!hasNode || !hasDof)
+                throw std::runtime_error("3D *STAGE_UNBOUNDARY 需要 NODE= 与 DOF=");
+            if (d1 <= 0 || d2 < d1 || d2 > 7)
+                throw std::runtime_error("3D *STAGE_UNBOUNDARY 的 DOF 只允许 1~7");
+            for (int d = d1; d <= d2; ++d)
+                sit->removedConstraints.push_back({node, d});
         } else if (section == "*TEMP_SECTION") {
             int rid = 0; double z = 0.0, w = 0.0;
             if (!(ss >> rid >> z >> w))
@@ -5461,6 +5560,52 @@ inline Model3D readModel3D(const std::string& path) {
                 + std::to_string(eid) + " 是 " + it->type);
         std::sort(dofs.begin(), dofs.end());
         it->releases = dofs;
+    }
+    // 阶段支座增减：按内核阶段局部语义校核节点/DOF/重复项，解除项必须命中
+    // 基础 *BOUNDARY，新增项不得与未解除的基础约束冲突（同阶段先解除再新增允许）。
+    {
+        std::set<int> beam7Nodes;
+        for (const auto& e : m.elements)
+            if (e.type == "BEAM7") { beam7Nodes.insert(e.n1); beam7Nodes.insert(e.n2); }
+        auto maxDof = [&](int node) { return beam7Nodes.count(node) ? 7 : 6; };
+        std::set<std::pair<int, int>> baseDofs;
+        for (const auto& c : m.constraints) baseDofs.insert({c.node, c.dof});
+        for (const auto& st : m.stages) {
+            std::set<std::pair<int, int>> removed, added;
+            for (const auto& p : st.removedConstraints) {
+                if (!m.nodes.count(p.first))
+                    throw std::runtime_error("三维 *STAGE_UNBOUNDARY 引用了不存在的节点 "
+                                             + std::to_string(p.first));
+                if (p.second < 1 || p.second > maxDof(p.first))
+                    throw std::runtime_error("三维 *STAGE_UNBOUNDARY 的 DOF 超出节点自由度范围");
+                if (!removed.insert(p).second)
+                    throw std::runtime_error("三维 *STAGE_UNBOUNDARY 重复解除节点 "
+                                             + std::to_string(p.first) + " DOF"
+                                             + std::to_string(p.second));
+                if (!baseDofs.count(p))
+                    throw std::runtime_error(
+                        "三维 *STAGE_UNBOUNDARY 解除的约束不存在于基础 *BOUNDARY；"
+                        "*STAGE_BOUNDARY 仅本阶段有效，临时支墩应先写入基础约束");
+            }
+            for (const auto& c : st.addedConstraints) {
+                if (!m.nodes.count(c.node))
+                    throw std::runtime_error("三维 *STAGE_BOUNDARY 引用了不存在的节点 "
+                                             + std::to_string(c.node));
+                if (c.dof < 1 || c.dof > maxDof(c.node))
+                    throw std::runtime_error("三维 *STAGE_BOUNDARY 的 DOF 超出节点自由度范围");
+                if (!std::isfinite(c.value))
+                    throw std::runtime_error("三维 *STAGE_BOUNDARY 的 VALUE 必须为有限数");
+                const std::pair<int, int> p{c.node, c.dof};
+                if (!added.insert(p).second)
+                    throw std::runtime_error("三维 *STAGE_BOUNDARY 重复新增节点 "
+                                             + std::to_string(c.node) + " DOF"
+                                             + std::to_string(c.dof));
+                if (baseDofs.count(p) && !removed.count(p))
+                    throw std::runtime_error(
+                        "三维 *STAGE_BOUNDARY 新增约束已存在于基础 *BOUNDARY；"
+                        "如需替换请在同一阶段同时加入 *STAGE_UNBOUNDARY");
+            }
+        }
     }
     // 温度梯度选择器引用完整性（阶段内/顶层都检查）并拒绝非 BEAM 的显式选择。
     auto validateProfiles = [&](const std::vector<Model3D::TempProfile3D>& list) {

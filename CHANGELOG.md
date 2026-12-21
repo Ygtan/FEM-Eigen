@@ -2,6 +2,26 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-21（3D 正装阶段支座增减 / 体系转换）
+
+### `*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`
+
+- `fem_3d.hpp::Model3D::Stage3D` 新增 `addedConstraints` 与 `removedConstraints`；
+  `readModel3D()` 解析两个 opt-in 段（`<阶段号> NODE= DOF=[a-b] [VALUE=]`），
+  并预检节点存在、DOF 上限（BEAM7 节点 1~7，其余 1~6）、同阶段无重复、
+  `*STAGE_UNBOUNDARY` 必须命中基础 `*BOUNDARY`、`*STAGE_BOUNDARY` 不得与
+  未解除的基础约束冲突。未写这两个段时既有 `.dat` 逐位不变。
+- `solveModel3DStages()` 与 `solveModel3DStagesNonlinear()` 的每个正装阶段都先由
+  `stageConstraints3D()` 从基础 `constraints` 移除本阶段约束、再追加本阶段新增
+  约束；新增支座只在本阶段有效，`VALUE` 为该阶段强制位移。线性增量与非线性
+  全量平衡共用同一阶段约束口径。
+- `finalStageModel3D()` 构造成桥构型（影响线/模态/屈曲基准）时改用最终阶段约束
+  集合并把约束值归零，避免施工阶段强制位移污染活载影响线基准。
+- 3D 线性/非线性倒拆对阶段支座增减显式拒绝（与阶段温度一致）。
+- 回归：`test_3d` **242/242**（新增 9 项：解析/拒绝、阶段强制位移、阶段解差异、
+  成桥构型归零、倒拆拒绝及三类非法输入）；`test_3d_nl` **132/132**（新增 2 项：
+  非线性新增支座 VALUE 与解除支座释放）。
+
 ## 2026-12-21（3D 线性施工阶段龄期徐变与 JTG 收缩增量）
 
 ### `solveModel3DStages()` 按模型龄期曲线施加 Δφ 与收缩增量

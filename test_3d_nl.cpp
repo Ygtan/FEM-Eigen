@@ -1670,6 +1670,49 @@ void testNonlinearTemperatureProfile() {
     }
 }
 
+void testNonlinearStageBoundary() {
+    std::printf("\n[非线性阶段支座增减]\n");
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(5.0, 0.0, 0.0);
+    m.nodes[3] = Vec3(10.0, 0.0, 0.0);
+    for (int i = 1; i <= 2; ++i) {
+        Element3D e;
+        e.id = i; e.type = "BEAM"; e.n1 = i; e.n2 = i + 1;
+        e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
+        e.J = 0.1; e.G = 1.25e10;
+        m.elements.push_back(e);
+    }
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+    Model3D::Stage3D st;
+    st.id = 1; st.activate = {1, 2};
+    st.addedConstraints.push_back({2, 3, -0.001, 0.0});
+    m.stages = {st};
+    NonlinearOptions3D opt;
+    opt.loadSteps = 4;
+    const auto rs = solveModel3DStagesNonlinear(m, opt);
+    const int d2 = rs[0].dm.safeDof(2, 2);
+    const double uz = (d2 >= 0) ? rs[0].u[d2] : 0.0;
+    check("非线性阶段新增支座：位移=VALUE 且收敛",
+          rs[0].converged && std::abs(uz + 0.001) < 1e-8 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    Model3D mr = m;
+    mr.stages.clear();
+    mr.constraints.push_back({2, 3, 0.0, 0.0});
+    Model3D::Stage3D sr;
+    sr.id = 1; sr.activate = {1, 2};
+    sr.removedConstraints.push_back({2, 3});
+    sr.loads.push_back({3, 3, -1000.0});
+    mr.stages = {sr};
+    const auto rr = solveModel3DStagesNonlinear(mr, opt);
+    const int dr = rr[0].dm.safeDof(2, 2);
+    const double uzr = (dr >= 0) ? rr[0].u[dr] : 0.0;
+    check("非线性阶段解除支座：节点2竖向释放且收敛",
+          rr[0].converged && std::abs(uzr) > 1e-8 ? 1.0 : 0.0,
+          1.0, 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1698,6 +1741,7 @@ int main() {
         testNonlinearStageCable();
         testNonlinearStagePrestress();
         testNonlinearTemperatureProfile();
+        testNonlinearStageBoundary();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
         ++g_fail;
