@@ -2,6 +2,26 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-21（3D 正装阶段卸荷 / `*STAGE_UNLOAD`）
+
+### `*STAGE_UNLOAD`
+
+- `fem_3d.hpp::Model3D::Stage3D` 新增 `unloadNodeDofs`；`readModel3D()` 解析
+  `<阶段号> NODE=<节点> DOF=<单值或 a-b>`，并预检阶段存在、节点存在、DOF 上限
+  （BEAM7 节点 1~7，其余 1~6）、同阶段无重复；`ELEM=` 显式拒绝（3D 阶段求解
+  不消费 `*ELEMENT_LOAD`）。未写该段时既有 `.dat`、数值与黄金基线逐位不变。
+- 语义：每阶段先按 `(node,dof)` 移除此前各阶段累计的全部 `*STAGE_LOAD`，再加入
+  本阶段 `loads`（同阶段可先卸后加）；卸荷只作用于累计阶段节点荷载，不改预张拉
+  或支座约束。
+- `solveModel3DStages()` 线性增量法按“被卸除累计值的相反数”在本阶段叠加卸载
+  增量；`solveModel3DStagesNonlinear()` 在全量平衡的累计 `loadSum` 中先移除再
+  累加；`buildStageCumulative3D()` 同步维护各阶段末累计荷载快照，因此 3D 线性/
+  非线性倒拆可直接消费卸荷；`finalStageBucklingModel3D()` 的屈曲参考荷载同步
+  扣除卸荷。
+- 回归：`test_3d` **249/249**（新增 7 项：解析、线性卸载抵消、倒拆卸载、屈曲
+  参考荷载、同阶段卸荷再加载、非法输入与重复/坏阶段拒绝）；`test_3d_nl`
+  **134/134**（新增 2 项：非线性正装卸荷回零、非线性倒拆恢复加载态）。
+
 ## 2026-12-21（3D 正装阶段支座增减 / 体系转换）
 
 ### `*STAGE_BOUNDARY` / `*STAGE_UNBOUNDARY`

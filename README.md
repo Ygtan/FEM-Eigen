@@ -5,6 +5,14 @@
 
 当前已支持：
 
+> **2026-12-21 3D 正装阶段卸荷**：`fem_3d.hpp` 新增 `*STAGE_UNLOAD`
+> `<阶段号> NODE=<节点> DOF=<单值或 a-b>`，每阶段先按 `(node,dof)` 移除此前各阶段
+> 累计的 `*STAGE_LOAD`，再加入本阶段 `loads`（同阶段可先卸后加）。线性增量法按
+> 被卸除累计值的相反数叠加卸载增量，非线性正装在累计 `loadSum` 中同步移除；
+> `buildStageCumulative3D()` 的阶段荷载快照与 `finalStageBucklingModel3D()` 屈曲
+> 参考荷载均消费卸荷，3D 线性/非线性正装与倒拆一致。`ELEM=` 显式拒绝（3D 阶段
+> 不支持 `*ELEMENT_LOAD`）；未写该段时默认 `.dat` 与既有数值逐位不变。回归见
+> `test_3d.cpp`（249/249）与 `test_3d_nl.cpp`（134/134）。
 > **2026-12-21 3D 正装阶段支座增减**：`fem_3d.hpp` 新增 `*STAGE_BOUNDARY` /
 > `*STAGE_UNBOUNDARY`，`solveModel3DStages()` 与 `solveModel3DStagesNonlinear()`
 > 按“基础约束 − 本阶段解除 + 本阶段新增（含 VALUE 强制位移）”的正装阶段

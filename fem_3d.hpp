@@ -469,6 +469,10 @@ struct Model3D {
         std::vector<int> activate;
         std::vector<int> deactivate;
         std::vector<std::tuple<int, int, double>> loads;
+        // 阶段内卸除此前累计的 *STAGE_LOAD（*STAGE_UNLOAD，opt-in）。
+        // 每对 (node,dof) 移除该自由度上此前各阶段累计的全部节点荷载；
+        // 本阶段随后施加的 loads 仍按新荷载加入（先卸后加）。
+        std::vector<std::pair<int, int>> unloadNodeDofs;
         // ---- 本阶段的索张拉（施工阶段"调索"的唯一入口）----
         //
         // tensions:   单元号 → 目标索力 N（正为张拉）。求解时迭代无应力索长
@@ -2457,6 +2461,13 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         && (m.creepH > 0.0 || std::any_of(m.elements.begin(), m.elements.end(),
             [](const Element3D& el) { return el.hTheory > 0.0; }));
     const bool ageCreepModel = m.creepPhi0 > 0.0 || codeCreepModel;
+    // 3D 阶段卸荷（opt-in）：线性增量法下，卸除此前累计节点荷载等价于在本阶段
+    // 叠加 "被卸除累计值的相反数"。没有任何阶段写 *STAGE_UNLOAD 时不进入该
+    // 分支，mc.loads 仍是 st.loads 原样拷贝，既有模型逐位不变。
+    const bool hasStageUnloads = std::any_of(
+        m.stages.begin(), m.stages.end(),
+        [](const Model3D::Stage3D& s) { return !s.unloadNodeDofs.empty(); });
+    std::map<std::pair<int, int>, double> cumStageLoads;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevStageTime)
@@ -2484,7 +2495,20 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         Model3D mc;
         mc.nodes = m.nodes;
         mc.constraints = stageConstraints3D(m, st, false);
-        mc.loads = st.loads;
+        std::vector<std::tuple<int, int, double>> stageDeltaLoads = st.loads;
+        if (hasStageUnloads) {
+            for (const auto& [un, ud] : st.unloadNodeDofs) {
+                const auto it = cumStageLoads.find({un, ud});
+                if (it != cumStageLoads.end()) {
+                    if (it->second != 0.0)
+                        stageDeltaLoads.emplace_back(un, ud, -it->second);
+                    cumStageLoads.erase(it);
+                }
+            }
+            for (const auto& [node, dof, val] : st.loads)
+                cumStageLoads[{node, dof}] += val;
+        }
+        mc.loads = stageDeltaLoads;
         mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi; mc.shrinkageEcs = 0.0;
         mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
         mc.creepBetaH = m.creepBetaH; mc.creepPower = m.creepPower;
@@ -2976,7 +3000,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         std::vector<double> U;
         for (int round = 0; round <= tensionRounds; ++round) {
             Model3D mcs = mc;
-            mcs.loads = st.loads;
+            mcs.loads = mc.loads;
             // 预应力等效荷载：每个 round 都要叠加（mcs 每次都重建，不叠的话
             // 第二次迭代起预应力就"消失"了）。端节点是梁端、必有 6 自由度，
             // 不会落到无效 dof 上；曲线筋的均布节点化会作用到链的中间节点，
@@ -3246,6 +3270,15 @@ inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
                 throw std::runtime_error("倒拆：阶段 " + std::to_string(st.id)
                                          + " 钝化了不存在单元 " + std::to_string(id));
             act[it->second] = 0;
+        }
+        // *STAGE_UNLOAD：先按 (node,dof) 移除此前累计阶段荷载，再加入本阶段
+        // loads。倒拆按各阶段末累计荷载快照反求状态，因此这里处理卸荷后，
+        // 线性/非线性倒拆都自动沿用正确的阶段累计荷载。
+        for (const auto& [un, ud] : st.unloadNodeDofs) {
+            ld.erase(std::remove_if(ld.begin(), ld.end(),
+                                    [un, ud](const std::tuple<int, int, double>& t) {
+                                        return std::get<0>(t) == un && std::get<1>(t) == ud;
+                                    }), ld.end());
         }
         ld.insert(ld.end(), st.loads.begin(), st.loads.end());
         for (const auto& [eid, v] : st.unstrained) {
@@ -4159,8 +4192,11 @@ inline Model3D finalStageBucklingModel3D(const Model3D& m) {
     if (m.stages.empty()) {
         for (const auto& [node, dof, val] : m.loads) acc[{node, dof}] += val;
     } else {
-        for (const auto& st : m.stages)
+        for (const auto& st : m.stages) {
+            for (const auto& [node, dof] : st.unloadNodeDofs)
+                acc.erase({node, dof});
             for (const auto& [node, dof, val] : st.loads) acc[{node, dof}] += val;
+        }
     }
     for (const auto& [key, val] : acc)
         if (val != 0.0) ref.loads.push_back({key.first, key.second, val});
@@ -5414,6 +5450,41 @@ inline Model3D readModel3D(const std::string& path) {
                 throw std::runtime_error("3D *STAGE_UNBOUNDARY 的 DOF 只允许 1~7");
             for (int d = d1; d <= d2; ++d)
                 sit->removedConstraints.push_back({node, d});
+        } else if (section == "*STAGE_UNLOAD") {
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_UNLOAD 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_UNLOAD 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            int node = 0, d1 = 0, d2 = 0;
+            bool hasNode = false, hasDof = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("NODE=", 0) == 0) {
+                    node = std::stoi(kv.substr(5)); hasNode = true;
+                } else if (kv.rfind("DOF=", 0) == 0) {
+                    const std::string ds = kv.substr(4);
+                    const std::size_t dash = ds.find('-');
+                    if (dash == std::string::npos) d1 = d2 = std::stoi(ds);
+                    else { d1 = std::stoi(ds.substr(0, dash)); d2 = std::stoi(ds.substr(dash + 1)); }
+                    hasDof = true;
+                } else if (kv.rfind("ELEM=", 0) == 0) {
+                    throw std::runtime_error(
+                        "3D *STAGE_UNLOAD 仅支持 NODE=/DOF=；3D 阶段求解不支持 *ELEMENT_LOAD，"
+                        "不能用 ELEM= 卸除单元荷载");
+                } else {
+                    throw std::runtime_error("3D *STAGE_UNLOAD 未知字段: " + kv);
+                }
+            }
+            if (!hasNode || !hasDof)
+                throw std::runtime_error("3D *STAGE_UNLOAD 需要 NODE= 与 DOF=");
+            if (d1 <= 0 || d2 < d1 || d2 > 7)
+                throw std::runtime_error("3D *STAGE_UNLOAD 的 DOF 只允许 1~7");
+            for (int d = d1; d <= d2; ++d)
+                sit->unloadNodeDofs.push_back({node, d});
         } else if (section == "*TEMP_SECTION") {
             int rid = 0; double z = 0.0, w = 0.0;
             if (!(ss >> rid >> z >> w))
@@ -5604,6 +5675,18 @@ inline Model3D readModel3D(const std::string& path) {
                     throw std::runtime_error(
                         "三维 *STAGE_BOUNDARY 新增约束已存在于基础 *BOUNDARY；"
                         "如需替换请在同一阶段同时加入 *STAGE_UNBOUNDARY");
+            }
+            std::set<std::pair<int, int>> unloaded;
+            for (const auto& p : st.unloadNodeDofs) {
+                if (!m.nodes.count(p.first))
+                    throw std::runtime_error("三维 *STAGE_UNLOAD 引用了不存在的节点 "
+                                             + std::to_string(p.first));
+                if (p.second < 1 || p.second > maxDof(p.first))
+                    throw std::runtime_error("三维 *STAGE_UNLOAD 的 DOF 超出节点自由度范围");
+                if (!unloaded.insert(p).second)
+                    throw std::runtime_error("三维 *STAGE_UNLOAD 重复卸荷节点 "
+                                             + std::to_string(p.first) + " DOF"
+                                             + std::to_string(p.second));
             }
         }
     }

@@ -156,6 +156,100 @@ void test3DTemperatureProfile() {
     for (const auto& p : {p_static, p_stage, p_simple, p_bad}) std::filesystem::remove(p, ec);
 }
 
+void test3DStageUnload() {
+    std::printf("\n[3D-12a] 施工阶段卸荷（*STAGE_UNLOAD）\n");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::temp_directory_path();
+    const std::string head =
+        "*NODE\n1 0 0 0\n2 5 0 0\n3 10 0 0\n"
+        "*ET\n1 BEAM\n*MP\n1 E=3e10 DENS=0\n"
+        "*R\n1 A=0.25 IY=1 IZ=1 J=0.1 G=1.25e10\n"
+        "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n*EN,2,2,3\n"
+        "*BOUNDARY\n1 1-6 0\n";
+    auto writeModel = [&](const std::string& tag, const std::string& tail) {
+        const auto p = dir / ("stage_unload_" + tag + "_" + std::to_string(stamp) + ".dat");
+        { std::ofstream out(p); out << head << tail << "\n*END\n"; }
+        return p;
+    };
+    const std::string baseStage = "*STAGE\n1 ACTIVE=1,2\n2\n";
+    const auto p_ok = writeModel("ok", baseStage +
+        "*STAGE_LOAD\n1 NODE=3 DOF=3 VALUE=-10000\n"
+        "*STAGE_UNLOAD\n2 NODE=3 DOF=3");
+    Model3D m = readModel3D(p_ok.string());
+    check("3D *STAGE_UNLOAD 解析节点/DOF",
+          m.stages.size() == 2 && m.stages[1].unloadNodeDofs.size() == 1
+          && m.stages[1].unloadNodeDofs[0].first == 3
+          && m.stages[1].unloadNodeDofs[0].second == 3 ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto finalUz = [](const Model3D& mm, const std::vector<StageResult3D>& stages) {
+        for (const auto& e : compute3DFinalStageDisplacement(mm, stages))
+            if (e.node == 3 && e.dof == 3) return e.maxVal;
+        return 1e9;
+    };
+    const auto rs = solveModel3DStages(m);
+    const int d0 = rs[0].dm.safeDof(3, 2);
+    const int d1 = rs[1].dm.safeDof(3, 2);
+    const double u0 = d0 >= 0 ? rs[0].U[d0] : 0.0;
+    const double u1 = d1 >= 0 ? rs[1].U[d1] : 0.0;
+    const auto finalForces = compute3DFinalStageBeamForces(m, rs);
+    double maxFinalForce = 0.0;
+    for (const auto& f : finalForces)
+        maxFinalForce = std::max({maxFinalForce, std::abs(f.N), std::abs(f.Vy),
+                                  std::abs(f.Vz), std::abs(f.T), std::abs(f.My),
+                                  std::abs(f.Mz)});
+    check("3D 线性阶段卸荷：卸载增量抵消前阶段位移与成桥内力",
+          std::abs(u0) > 1e-6 && std::abs(u0 + u1) < 1e-12
+          && std::abs(finalUz(m, rs)) < 1e-12 && maxFinalForce < 1e-6 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    const auto rb = solveModel3DStagesBackward(m);
+    const int dbr0 = rb[0].dm.safeDof(3, 2);
+    const int dbr1 = rb[1].dm.safeDof(3, 2);
+    const double ubFinal = dbr0 >= 0 ? rb[0].U[dbr0] : 1e9;
+    const double ubFirst = dbr1 >= 0 ? rb[1].U[dbr1] : 0.0;
+    check("3D 倒拆消费阶段卸荷：成桥态零荷载、前一阶段恢复加载态",
+          rb.size() == 2 && rb[0].stage == 2 && rb[1].stage == 1
+          && std::abs(ubFinal) < 1e-12 && std::abs(ubFirst - u0) < 1e-12 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    const Model3D refB = finalStageBucklingModel3D(m);
+    check("3D 屈曲参考荷载消费阶段卸荷（末态无残余阶段荷载）",
+          refB.loads.empty() ? 1.0 : 0.0, 1.0, 0.0);
+
+    Model3D m_reload = m;
+    m_reload.stages[1].loads.push_back({3, 3, -4000.0});
+    const auto rs_reload = solveModel3DStages(m_reload);
+    Model3D m_direct = m;
+    m_direct.stages[0].loads.clear();
+    m_direct.stages[1].loads = {{3, 3, -4000.0}};
+    const auto rs_direct = solveModel3DStages(m_direct);
+    const double uzReload = finalUz(m_reload, rs_reload);
+    const double uzDirect = finalUz(m_direct, rs_direct);
+    check("3D 同阶段先卸荷再加载：最终累计位移等于直接施加新荷载",
+          std::abs(uzReload - uzDirect) < 1e-12
+          && std::abs(uzReload - 0.4 * u0) < 1e-12 ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto rejects = [&](const std::string& tag, const std::string& tail) {
+        const auto p = writeModel(tag, tail);
+        bool threw = false;
+        try { (void)readModel3D(p.string()); }
+        catch (const std::exception&) { threw = true; }
+        std::error_code ec; std::filesystem::remove(p, ec);
+        return threw;
+    };
+    check("3D *STAGE_UNLOAD 拒绝 ELEM=/越界 DOF/非 BEAM7 的 DOF7",
+          rejects("elem", baseStage + "*STAGE_UNLOAD\n2 ELEM=1")
+          && rejects("dof8", baseStage + "*STAGE_UNLOAD\n2 NODE=3 DOF=8")
+          && rejects("dof7", baseStage + "*STAGE_UNLOAD\n2 NODE=3 DOF=7") ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("3D *STAGE_UNLOAD 拒绝重复卸荷与不存在阶段",
+          rejects("dup", baseStage + "*STAGE_UNLOAD\n2 NODE=3 DOF=3\n2 NODE=3 DOF=3")
+          && rejects("badstage", baseStage + "*STAGE_UNLOAD\n9 NODE=3 DOF=3") ? 1.0 : 0.0,
+          1.0, 0.0);
+    std::error_code ec;
+    std::filesystem::remove(p_ok, ec);
+}
+
 void test3DStageBoundaryChanges() {
     std::printf("\n[3D-12b] 施工阶段支座增减（*STAGE_BOUNDARY / *STAGE_UNBOUNDARY）\n");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -2894,6 +2988,7 @@ int main() {
         test3DBeamRelease();
         test3DPrestressLossSection();
         test3DTemperatureProfile();
+        test3DStageUnload();
         test3DStageBoundaryChanges();
         test3DStageCreepShrinkageAge();
     } catch (const std::exception& e) {

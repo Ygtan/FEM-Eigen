@@ -2960,6 +2960,11 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             if (!found)
                 throw std::runtime_error("非线性阶段钝化了不存在单元 " + std::to_string(id));
         }
+        // *STAGE_UNLOAD：先按 (node,dof) 移除此前累计阶段节点荷载，再加入本阶段
+        // loads。非线性正装每阶段都解累计荷载下的全量平衡，因此这里直接维护
+        // loadSum 即可；无卸荷时 erase 不命中，结果与原路径一致。
+        for (const auto& [un, ud] : st.unloadNodeDofs)
+            loadSum.erase({un, ud});
         for (const auto& ld : st.loads)
             loadSum[{std::get<0>(ld), std::get<1>(ld)}] += std::get<2>(ld);
         for (std::size_t i = 0; i < m.elements.size(); ++i) {

@@ -1670,6 +1670,50 @@ void testNonlinearTemperatureProfile() {
     }
 }
 
+void testNonlinearStageUnload() {
+    std::printf("\n[非线性阶段卸荷]\n");
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(5.0, 0.0, 0.0);
+    m.nodes[3] = Vec3(10.0, 0.0, 0.0);
+    for (int i = 1; i <= 2; ++i) {
+        Element3D e;
+        e.id = i; e.type = "BEAM"; e.n1 = i; e.n2 = i + 1;
+        e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
+        e.J = 0.1; e.G = 1.25e10;
+        m.elements.push_back(e);
+    }
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+    Model3D::Stage3D s1;
+    s1.id = 1; s1.activate = {1, 2};
+    s1.loads.push_back({3, 3, -1000.0});
+    Model3D::Stage3D s2;
+    s2.id = 2;
+    s2.unloadNodeDofs.push_back({3, 3});
+    m.stages = {s1, s2};
+    NonlinearOptions3D opt;
+    opt.loadSteps = 4;
+    const auto rs = solveModel3DStagesNonlinear(m, opt);
+    const int d0 = rs[0].dm.safeDof(3, 2);
+    const int d1 = rs[1].dm.safeDof(3, 2);
+    const double u0 = d0 >= 0 ? rs[0].u[d0] : 0.0;
+    const double u1 = d1 >= 0 ? rs[1].u[d1] : 0.0;
+    check("非线性阶段卸荷：阶段1有位移、阶段2卸载后收敛回零",
+          rs.size() == 2 && rs[0].converged && rs[1].converged
+          && std::abs(u0) > 1e-7 && std::abs(u1) < 1e-8 ? 1.0 : 0.0,
+          1.0, 0.0);
+
+    const auto rb = solveModel3DStagesBackwardNonlinear(m, opt);
+    const int db0 = rb[0].dm.safeDof(3, 2);
+    const int db1 = rb[1].dm.safeDof(3, 2);
+    const double ub0 = db0 >= 0 ? rb[0].U[db0] : 1e9;
+    const double ub1 = db1 >= 0 ? rb[1].U[db1] : 0.0;
+    check("非线性倒拆消费阶段卸荷：成桥态回零、加载态恢复",
+          rb.size() == 2 && rb[0].stage == 2 && rb[1].stage == 1
+          && std::abs(ub0) < 1e-8 && std::abs(ub1 - u0) < 1e-8 ? 1.0 : 0.0,
+          1.0, 0.0);
+}
+
 void testNonlinearStageBoundary() {
     std::printf("\n[非线性阶段支座增减]\n");
     Model3D m;
@@ -1741,6 +1785,7 @@ int main() {
         testNonlinearStageCable();
         testNonlinearStagePrestress();
         testNonlinearTemperatureProfile();
+        testNonlinearStageUnload();
         testNonlinearStageBoundary();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
