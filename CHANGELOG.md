@@ -2,6 +2,31 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-22（3D 线性正装阶段均匀/线性温度与热固端力回扣）
+
+### `*STAGE_TEMPERATURE` / `*STAGE_ELEMENT_TEMPERATURE`
+
+- `fem_3d.hpp::Model3D::Stage3D` 新增 `hasUniformTemp`/`uniformTemp`/`elemTemps`，`StageResult3D`
+  新增 `uniformTemp`/`elemTemps`。`readModel3D()` 解析：
+  - `*STAGE_TEMPERATURE <阶段号> DT=<dT ℃>`（本阶段均匀温度增量；同阶段不得重复、DT 必须有限）；
+  - `*STAGE_ELEMENT_TEMPERATURE <阶段号> ELEM=<单元/区间/列表> KIND=<UNIFORM|GRADIENT> DT=<dT ℃>`
+    （显式 ELEM 不支持 ALL；KIND 仅 UNIFORM/GRADIENT；重复/非正单元、缺失、非有限、未知字段均报错）；
+  - 读入后校验阶段存在、显式单元存在且为 BEAM/TRUSS/CABLE、本阶段已激活、GRADIENT 仅 BEAM；
+    激活 BEAM7 遇非零均匀升温显式拒绝。
+- 语义：与 `*STAGE_TEMP_PROFILE` 同口径，均为本阶段增量施加到本阶段已激活单元，不跨阶段继承
+  （后阶段写反向增量可表达降温/卸载）；任意方向重力/自重不受影响。顶层 `*TEMPERATURE` /
+  `*ELEMENT_TEMPERATURE` 在含阶段模型中仍显式拒绝，提示改用两段阶段温度或 `Stage3D` 字段。
+- 线性正装：`solveModel3DStages()` 把本阶段均匀/逐单元温度写入阶段模型 `mc.uniformTemp`/`mc.elemTemps`，
+  复用既有 `temperatureEquivalent3D` 与 BEAM 端部释放凝聚；`StageResult3D` 保存阶段温度增量，
+  `compute3DFinalStageBeamForces()`、`compute3DStageEnvelope()`、`compute3DBeamEnvelope()` 回算杆端力时
+  同步扣热固端力；`compute3DStageEnvelope()` 对非 BEAM 轴向单元扣除 `α·ΔT` 热应变，避免自由 TRUSS/CABLE
+  输出虚假热轴力。线性倒拆（`buildStageCumulative3D()` / `solveModel3DStagesBackward()`）对阶段温度显式拒绝；
+  非线性正装与非线性倒拆对新增两段显式拒绝（既有 `*STAGE_TEMP_PROFILE` 非线性能力不变）。
+- 回归：`test_3d` **280/280**（新增 10 项：解析、固端均匀热轴压闭式、固端线性梯度热弯矩闭式、
+  悬臂自由膨胀与后阶段增量、悬臂自由梯度弯曲、自由 TRUSS 包络热应变、倒拆拒绝、非 BEAM 梯度/
+  BEAM7 拒绝、两段非法输入拒绝）；`test_3d_nl` **140/140**（新增 2 项：非线性正装/倒拆显式拒绝）。
+
+
 ## 2026-12-21（3D 线性正装阶段重力/自重、倒拆/屈曲同步与杆端内力修复）
 
 ### `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT`

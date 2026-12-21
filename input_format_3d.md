@@ -515,6 +515,31 @@ CE6: UZ(C) − UZ(T) = 0     ! 主缆竖向力传塔
   线性阶段或折算为阶段节点荷载）。顶层 `*GRAVITY` / `*SELF_WEIGHT` 在含施工阶段模型中
   仍显式拒绝。未写这两段时既有 `.dat` 与数值路径逐位不变。
 
+### 阶段均匀/逐单元温度：`*STAGE_TEMPERATURE` / `*STAGE_ELEMENT_TEMPERATURE`
+
+施工阶段内的均匀温度变化与逐单元均匀/线性梯度温度（opt-in，3D 线性阶段）：
+
+```text
+*STAGE_TEMPERATURE
+1 DT=15
+*STAGE_ELEMENT_TEMPERATURE
+2 ELEM=5-8 KIND=GRADIENT DT=10
+```
+
+- `*STAGE_TEMPERATURE <阶段号> DT=<dT ℃>`：本阶段**均匀温度增量**，作用于本阶段全部已激活单元；
+  同一阶段只能定义一次，DT 必须为有限数。
+- `*STAGE_ELEMENT_TEMPERATURE <阶段号> ELEM=<单元/区间/列表> KIND=<UNIFORM|GRADIENT> DT=<dT ℃>`：
+  本阶段逐单元温度增量；`ELEM=` 必须显式给出（不支持 `ALL`，全单元均匀升温请用 `*STAGE_TEMPERATURE`）；
+  `KIND` 取 `UNIFORM`（轴力 `E·A·α·ΔT`）或 `GRADIENT`（绕局部 y 弯曲 `E·Iy·α·ΔT/H`，仅 `BEAM` 且需梁高 `H`）；
+  显式单元须存在、为 `BEAM`/`TRUSS`/`CABLE` 且在本阶段已激活；同一阶段可写多条，对同一单元累加。
+- 语义与 `*STAGE_TEMP_PROFILE` 一致：均为**本阶段增量**，只施加到当前已激活单元，不跨阶段继承
+  （后续阶段可写反向 `DT` 表达降温/卸载）；`ALPHA=0` 或 `DT=0` 时该单元不产生温度荷载。
+- 线性正装经既有 `temperatureEquivalent3D` 转一致节点荷载（含 BEAM 端部释放凝聚）；`StageResult3D`
+  保存本阶段 `uniformTemp`/`elemTemps`，成桥/阶段杆端内力回算时扣除热固端力；`compute3DStageEnvelope()`
+  对非 BEAM 轴向单元同步扣 `α·ΔT` 热应变。线性倒拆与非线性正装/倒拆对阶段温度显式拒绝。
+- 激活 `BEAM7` 出现非零均匀升温、或显式梯度指向非 BEAM 单元时显式拒绝。顶层 `*TEMPERATURE` /
+  `*ELEMENT_TEMPERATURE` 在含施工阶段模型中仍显式拒绝。未写两段时既有 `.dat` 与数值路径逐位不变。
+
 ### 阶段调索：`TENSION=` / `L0=`
 
 同一行里还可以同时给出本阶段的索张拉规格，都是"单元号:数值"的逗号列表：

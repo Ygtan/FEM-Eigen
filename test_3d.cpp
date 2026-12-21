@@ -537,6 +537,213 @@ void test3DStageGravity() {
     std::filesystem::remove(p_ok, ec);
 }
 
+void test3DStageTemperature() {
+    std::printf("\n[3D-12e] 施工阶段均匀/线性温度（*STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE）\n");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = std::filesystem::temp_directory_path();
+    const double L = 10.0, E = 3.0e10, A = 0.25, I = 1.0, alpha = 1.0e-5, H = 2.0;
+    const std::string head =
+        "*NODE\n1 0 0 0\n2 10 0 0\n"
+        "*ET\n1 BEAM\n*MP\n1 E=3e10 DENS=0\n"
+        "*R\n1 A=0.25 IY=1 IZ=1 J=0.1 G=1.25e10 ALPHA=1e-5 H=2\n"
+        "*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n"
+        "*BOUNDARY\n1 1-6 0\n2 1-6 0\n";
+    auto writeModel = [&](const std::string& tag, const std::string& tail) {
+        const auto p = dir / ("stage_temperature_" + tag + "_" + std::to_string(stamp) + ".dat");
+        { std::ofstream out(p); out << head << tail << "\n*END\n"; }
+        return p;
+    };
+    const auto p_ok = writeModel("ok",
+        "*STAGE\n1 ACTIVE=1\n"
+        "*STAGE_TEMPERATURE\n1 DT=15\n"
+        "*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=1 KIND=GRADIENT DT=10\n");
+    Model3D mFile = readModel3D(p_ok.string());
+    check("3D *STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE 解析",
+          mFile.stages.size() == 1
+          && mFile.stages[0].hasUniformTemp
+          && std::abs(mFile.stages[0].uniformTemp - 15.0) < 1e-12
+          && mFile.stages[0].elemTemps.size() == 1
+          && mFile.stages[0].elemTemps[0].elem == 1
+          && mFile.stages[0].elemTemps[0].kind == "GRADIENT"
+          && std::abs(mFile.stages[0].elemTemps[0].dT - 10.0) < 1e-12
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto makeBeam = [&](bool cantilever) {
+        Model3D m;
+        m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+        m.nodes[2] = Vec3(L, 0.0, 0.0);
+        Element3D e; e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+        e.E = E; e.A = A; e.Iy = I; e.Iz = I; e.J = 0.1; e.G = 1.25e10;
+        e.alpha = alpha; e.h = H;
+        m.elements = {e};
+        for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0});
+        if (!cantilever)
+            for (int d = 1; d <= 6; ++d) m.constraints.push_back({2, d, 0.0});
+        return m;
+    };
+
+    // 固端梁均匀升温：轴压 N=E·A·α·ΔT，阶段与直接静力/闭式一致。
+    Model3D ms = makeBeam(false);
+    ms.uniformTemp = 15.0;
+    const auto Us = solveModel3D(ms);
+    const DofMap3D dms = buildDofMap3D(ms);
+    const BeamEndForces fs =
+        beamEndForcesAt(beam3DLocalEndForces(ms, dms, ms.elements[0], Us), 12, 1);
+    const double N_theory = E * A * alpha * 15.0;
+    Model3D msu = makeBeam(false);
+    Model3D::Stage3D sU; sU.id = 1; sU.activate = {1};
+    sU.hasUniformTemp = true; sU.uniformTemp = 15.0;
+    msu.stages = {sU};
+    const auto rsu = solveModel3DStages(msu);
+    double nStageU = 0.0;
+    for (const auto& f : compute3DFinalStageBeamForces(msu, rsu))
+        if (f.elem == 1 && f.end == 1) nStageU = f.N;
+    check("3D 阶段均匀温度轴压 = -E·A·α·ΔT 且与静力杆端力一致",
+          std::abs(std::abs(fs.N) - N_theory) < 1e-6 * N_theory
+          && std::abs(nStageU - fs.N) < 1e-6 * std::max(1.0, std::abs(fs.N))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 固端梁梯度升温：固端弯矩 M=E·I·α·ΔT/H，阶段回扣热固端力。
+    Model3D mg = makeBeam(false);
+    mg.elemTemps.push_back({1, "GRADIENT", 10.0});
+    const auto Ug = solveModel3D(mg);
+    const DofMap3D dmg = buildDofMap3D(mg);
+    const BeamEndForces fg =
+        beamEndForcesAt(beam3DLocalEndForces(mg, dmg, mg.elements[0], Ug), 12, 1);
+    const double M_theory = E * I * alpha * 10.0 / H;
+    Model3D mgs = makeBeam(false);
+    Model3D::Stage3D sG; sG.id = 1; sG.activate = {1};
+    sG.elemTemps.push_back({1, "GRADIENT", 10.0});
+    mgs.stages = {sG};
+    const auto rsg = solveModel3DStages(mgs);
+    double myStageG = 0.0;
+    for (const auto& f : compute3DFinalStageBeamForces(mgs, rsg))
+        if (f.elem == 1 && f.end == 1) myStageG = f.My;
+    check("3D 阶段梯度温度弯矩 = E·I·α·ΔT/H 且与静力杆端力一致",
+          std::abs(std::abs(fg.My) - M_theory) < 1e-6 * M_theory
+          && std::abs(myStageG - fg.My) < 1e-6 * std::max(1.0, std::abs(fg.My))
+          ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 悬臂均匀温度自由膨胀 + 后续阶段反向温度增量（阶段增量口径）。
+    const double uFree = alpha * 15.0 * L;
+    Model3D mc = makeBeam(true);
+    Model3D::Stage3D c1; c1.id = 1; c1.activate = {1};
+    c1.hasUniformTemp = true; c1.uniformTemp = 15.0;
+    Model3D::Stage3D c2; c2.id = 2;
+    c2.elemTemps.push_back({1, "UNIFORM", -5.0});
+    mc.stages = {c1, c2};
+    const auto rmc = solveModel3DStages(mc);
+    const int tx = rmc[0].dm.safeDof(2, 0);
+    const int tx2 = rmc[1].dm.safeDof(2, 0);
+    const double u1 = tx >= 0 ? rmc[0].U[tx] : 0.0;
+    const double u2 = tx2 >= 0 ? rmc[1].U[tx2] : 0.0;
+    Model3D mcStatic = makeBeam(true);
+    mcStatic.elemTemps.push_back({1, "UNIFORM", -5.0});
+    const auto UcStatic = solveModel3D(mcStatic);
+    double maxIncDiff = 0.0;
+    for (int d = 0; d < static_cast<int>(rmc[1].U.size()) && d < static_cast<int>(UcStatic.size()); ++d)
+        maxIncDiff = std::max(maxIncDiff, std::abs(rmc[1].U[d] - UcStatic[d]));
+    check("3D 阶段均匀温度为增量：悬臂自由膨胀 u=αΔT·L，后阶段 -5℃ 增量与静力一致",
+          std::abs(u1 - uFree) < 1e-12
+          && std::abs((u1 + u2) - alpha * 10.0 * L) < 1e-12
+          && maxIncDiff < 1e-12 ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 悬臂梯度自由弯曲：阶段位移与直接静力一致，自由端无热固端力。
+    Model3D mgc = makeBeam(true);
+    mgc.elemTemps.push_back({1, "GRADIENT", 10.0});
+    const auto Ugc = solveModel3D(mgc);
+    Model3D mgcs = makeBeam(true);
+    Model3D::Stage3D scg; scg.id = 1; scg.activate = {1};
+    scg.elemTemps.push_back({1, "GRADIENT", 10.0});
+    mgcs.stages = {scg};
+    const auto rmgc = solveModel3DStages(mgcs);
+    double maxDispDiff = 0.0;
+    for (int d = 0; d < static_cast<int>(rmgc[0].U.size()) && d < static_cast<int>(Ugc.size()); ++d)
+        maxDispDiff = std::max(maxDispDiff, std::abs(rmgc[0].U[d] - Ugc[d]));
+    double maxFreeForce = 0.0;
+    for (const auto& f : compute3DFinalStageBeamForces(mgcs, rmgc))
+        maxFreeForce = std::max({maxFreeForce, std::abs(f.N), std::abs(f.Vz), std::abs(f.My)});
+    check("3D 阶段梯度温度悬臂自由弯曲位移与静力一致、杆端力≈0",
+          maxDispDiff < 1e-12 && maxFreeForce < 1e-6 ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 自由 TRUSS 均匀升温：compute3DStageEnvelope 不得输出虚假热轴力。
+    Model3D mt;
+    mt.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    mt.nodes[2] = Vec3(L, 0.0, 0.0);
+    Element3D te; te.id = 1; te.type = "TRUSS"; te.n1 = 1; te.n2 = 2;
+    te.E = E; te.A = A; te.alpha = alpha;
+    mt.elements = {te};
+    for (int d = 1; d <= 3; ++d) mt.constraints.push_back({1, d, 0.0});
+    mt.constraints.push_back({2, 2, 0.0});
+    mt.constraints.push_back({2, 3, 0.0});
+    Model3D::Stage3D st; st.id = 1; st.activate = {1};
+    st.hasUniformTemp = true; st.uniformTemp = 10.0;
+    mt.stages = {st};
+    const auto rmt = solveModel3DStages(mt);
+    const auto envT = compute3DStageEnvelope(mt, rmt);
+    double maxNTruss = 0.0;
+    for (const auto& row : envT)
+        maxNTruss = std::max({maxNTruss, std::abs(row.Nmin), std::abs(row.Nmax)});
+    check("3D 阶段自由 TRUSS 均匀升温轴力≈0（包络扣热应变）",
+          maxNTruss < 1e-6 ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 线性倒拆对阶段温度显式拒绝。
+    bool backU = false, backG = false;
+    try { (void)solveModel3DStagesBackward(msu); }
+    catch (const std::exception& err) {
+        backU = std::string(err.what()).find("STAGE_TEMPERATURE") != std::string::npos;
+    }
+    try { (void)solveModel3DStagesBackward(mgs); }
+    catch (const std::exception&) { backG = true; }
+    check("3D 线性倒拆显式拒绝阶段均匀/逐单元温度",
+          backU && backG ? 1.0 : 0.0, 1.0, 0.0);
+
+    // 非 BEAM 梯度温度与 BEAM7 均匀温度显式拒绝。
+    Model3D mtruss = mt;
+    mtruss.stages[0].hasUniformTemp = false;
+    mtruss.stages[0].elemTemps.push_back({1, "GRADIENT", 5.0});
+    bool gradTrussThrew = false;
+    try { (void)solveModel3DStages(mtruss); }
+    catch (const std::exception&) { gradTrussThrew = true; }
+    Model3D mb7 = makeBeam(false);
+    mb7.elements[0].type = "BEAM7"; mb7.elements[0].Iw = 0.01;
+    Model3D::Stage3D sb7; sb7.id = 1; sb7.activate = {1};
+    sb7.hasUniformTemp = true; sb7.uniformTemp = 10.0;
+    mb7.stages = {sb7};
+    bool b7Threw = false;
+    try { (void)solveModel3DStages(mb7); }
+    catch (const std::exception&) { b7Threw = true; }
+    check("3D 阶段温度拒绝非 BEAM 梯度与 BEAM7 均匀升温",
+          gradTrussThrew && b7Threw ? 1.0 : 0.0, 1.0, 0.0);
+
+    auto rejects = [&](const std::string& tag, const std::string& tail) {
+        const auto p = writeModel(tag, tail);
+        bool threw = false;
+        try { (void)readModel3D(p.string()); }
+        catch (const std::exception&) { threw = true; }
+        std::error_code ec; std::filesystem::remove(p, ec);
+        return threw;
+    };
+    check("3D *STAGE_TEMPERATURE 拒绝坏阶段/重复/缺 DT/非有限/未知字段",
+          rejects("ustage", "*STAGE\n1 ACTIVE=1\n*STAGE_TEMPERATURE\n9 DT=15")
+          && rejects("udup", "*STAGE\n1 ACTIVE=1\n*STAGE_TEMPERATURE\n1 DT=15\n1 DT=20")
+          && rejects("umiss", "*STAGE\n1 ACTIVE=1\n*STAGE_TEMPERATURE\n1")
+          && rejects("unan", "*STAGE\n1 ACTIVE=1\n*STAGE_TEMPERATURE\n1 DT=nan")
+          && rejects("uunk", "*STAGE\n1 ACTIVE=1\n*STAGE_TEMPERATURE\n1 DT=15 XX=1")
+          ? 1.0 : 0.0, 1.0, 0.0);
+    check("3D *STAGE_ELEMENT_TEMPERATURE 拒绝坏阶段/缺字段/坏 KIND/ALL/重复/非有限/不存在",
+          rejects("estage", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n9 ELEM=1 KIND=UNIFORM DT=1")
+          && rejects("emiss", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=1 KIND=UNIFORM")
+          && rejects("ekind", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=1 KIND=XX DT=1")
+          && rejects("eall", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=ALL KIND=UNIFORM DT=1")
+          && rejects("edup", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=1,1 KIND=UNIFORM DT=1")
+          && rejects("enan", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=1 KIND=UNIFORM DT=nan")
+          && rejects("emiss2", "*STAGE\n1 ACTIVE=1\n*STAGE_ELEMENT_TEMPERATURE\n1 ELEM=999 KIND=UNIFORM DT=1")
+          ? 1.0 : 0.0, 1.0, 0.0);
+    std::error_code ec;
+    std::filesystem::remove(p_ok, ec);
+}
+
 void test3DStageUnload() {
     std::printf("\n[3D-12a] 施工阶段卸荷（*STAGE_UNLOAD）\n");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -3370,6 +3577,7 @@ int main() {
         test3DTemperatureProfile();
         test3DStageElementLoad();
         test3DStageGravity();
+        test3DStageTemperature();
         test3DStageUnload();
         test3DStageBoundaryChanges();
         test3DStageCreepShrinkageAge();

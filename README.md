@@ -93,9 +93,16 @@
 > 阶段分布荷载导致成桥/阶段杆端内力漏扣固端力的问题。非线性正装/倒拆显式拒绝；顶层
 > `*GRAVITY`/`*SELF_WEIGHT` 在含阶段模型仍拒绝。默认不写新段时既有 `.dat`/结果逐位不变。
 
+> **2026-12-22 三维线性施工阶段均匀/逐单元温度**：新增 opt-in `*STAGE_TEMPERATURE
+> <阶段> DT=<dT>` 与 `*STAGE_ELEMENT_TEMPERATURE <阶段> ELEM=<列表> KIND=<UNIFORM|GRADIENT>
+> DT=<dT>`，与 `*STAGE_TEMP_PROFILE` 同为阶段增量、不跨阶段继承。线性正装经既有温度等效节点荷载
+> （含 BEAM 端部释放凝聚）求解，`StageResult3D` 携带阶段温度增量使成桥/阶段杆端内力回扣热固端力，
+> 非 BEAM 包络同步扣除 `α·ΔT` 热应变；非线性正装/倒拆与线性倒拆显式拒绝阶段温度。顶层
+> `*TEMPERATURE`/`*ELEMENT_TEMPERATURE` 在含阶段模型仍拒绝。未写新段时既有 .dat/结果逐位不变。
+
 - 单元：一维/二维/三维桁架（杆）、二维平面应力三角形（CST）、三维四面体（T4）、二维欧拉梁、
   只受拉索（CABLE）、只受压杆（STRUT）。
-- 三维梁格：三维桁架/梁、混合自由度、施工阶段（含阶段调索 `TENSION=` / `L0=`、阶段分布荷载 `*STAGE_ELEMENT_LOAD`、阶段重力/自重 `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT`）、预应力（含阶段束逐节点 `PROFILE=`）、徐变收缩、梁端释放（`*RELEASE`，线性静力/阶段、模态/屈曲；自动/显式冲击活载可用）、影响线/面、多车道活载和包络。
+- 三维梁格：三维桁架/梁、混合自由度、施工阶段（含阶段调索 `TENSION=` / `L0=`、阶段分布荷载 `*STAGE_ELEMENT_LOAD`、阶段重力/自重 `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT`、阶段均匀/线性温度 `*STAGE_TEMPERATURE` / `*STAGE_ELEMENT_TEMPERATURE`）、预应力（含阶段束逐节点 `PROFILE=`）、徐变收缩、梁端释放（`*RELEASE`，线性静力/阶段、模态/屈曲；自动/显式冲击活载可用）、影响线/面、多车道活载和包络。
 - 三维输入格式：`input_format_3d.md`。
 - 自动测试脚本：`run_tests.ps1`。
 - 多自由度组装：每个节点可带 1~3 个自由度，自动映射到全局自由度编号。

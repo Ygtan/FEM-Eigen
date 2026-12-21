@@ -496,6 +496,13 @@ struct Model3D {
         bool hasGravity = false;
         Vec3 gravity = Vec3(0.0, 0.0, 0.0);
         std::vector<SelfWeight3D> selfWeights;
+        // 阶段温度增量（*STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE，opt-in，
+        // 3D 线性阶段）：与 *STAGE_TEMP_PROFILE 同口径，本阶段增量施加到当前
+        // 已激活单元，不跨阶段继承；顶层 *TEMPERATURE/*ELEMENT_TEMPERATURE 与
+        // 阶段模型仍互斥。
+        bool hasUniformTemp = false;
+        double uniformTemp = 0.0;
+        std::vector<ElemTemp3D> elemTemps;
         // ---- 本阶段的索张拉（施工阶段"调索"的唯一入口）----
         //
         // tensions:   单元号 → 目标索力 N（正为张拉）。求解时迭代无应力索长
@@ -2235,6 +2242,9 @@ struct StageResult3D {
     // 否则分布荷载/自重会在杆端内力里多出等效节点荷载项。
     std::vector<Model3D::ElemLoad3D> elemLoads;
     std::vector<Model3D::GravityLoad3D> gravityLoads;
+    // 本阶段施加的均匀/逐单元温度增量（回算杆端力时扣除热固端力）。
+    double uniformTemp = 0.0;
+    std::vector<Model3D::ElemTemp3D> elemTemps;
 };
 
 // 给未参与任何激活单元的节点补齐约束（否则这些节点自由度零刚度）。
@@ -2296,6 +2306,11 @@ inline std::vector<Model3D::ElemLoad3D> normalizedStageElemLoads3D(
         }
     }
     return out;
+}
+
+// 阶段是否含任何温度作用（规范折线、均匀或逐单元线性/均匀温度）。
+inline bool stageHasTemperature3D(const Model3D::Stage3D& st) {
+    return !st.tempProfiles.empty() || st.hasUniformTemp || !st.elemTemps.empty();
 }
 
 // 阶段重力/自重状态（opt-in，3D 线性阶段）。
@@ -2648,6 +2663,56 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         if (hasStageGravity)
             stageDeltaGravity = advanceStageGravity3D(
                 m, active, st, gravityState, "三维 *STAGE " + std::to_string(st.id));
+        // 阶段均匀/逐单元温度增量（*STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE）。
+        // 与 *STAGE_TEMP_PROFILE 同口径：仅本阶段增量，作用于本阶段已激活单元。
+        const double stageUniformTemp = st.hasUniformTemp ? st.uniformTemp : 0.0;
+        if (!std::isfinite(stageUniformTemp))
+            throw std::runtime_error("三维 *STAGE_TEMPERATURE 的 DT 必须为有限数");
+        std::vector<Model3D::ElemTemp3D> stageElemTemps;
+        if (!st.elemTemps.empty()) {
+            for (const auto& rawEt : st.elemTemps) {
+                auto it = std::find_if(
+                    m.elements.begin(), m.elements.end(),
+                    [&](const Element3D& e) { return e.id == rawEt.elem; });
+                if (it == m.elements.end())
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 引用了不存在的单元 "
+                        + std::to_string(rawEt.elem));
+                const std::size_t idx = static_cast<std::size_t>(
+                    std::distance(m.elements.begin(), it));
+                if (idx >= active.size() || !active[idx])
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 引用了本阶段未激活的单元 "
+                        + std::to_string(rawEt.elem));
+                Model3D::ElemTemp3D et = rawEt;
+                et.kind = upperAscii3(et.kind);
+                if (et.kind != "UNIFORM" && et.kind != "GRADIENT")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 未知 KIND: " + et.kind
+                        + "（仅 UNIFORM/GRADIENT）");
+                if (!std::isfinite(et.dT))
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的 DT 必须为有限数");
+                if (it->type != "BEAM" && it->type != "TRUSS" && it->type != "CABLE")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 仅支持 BEAM/TRUSS/CABLE；单元 "
+                        + std::to_string(et.elem) + " 是 " + it->type);
+                if (et.kind == "GRADIENT" && it->type != "BEAM")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的 GRADIENT 只支持 BEAM 单元；单元 "
+                        + std::to_string(et.elem) + " 是 " + it->type);
+                stageElemTemps.push_back(et);
+            }
+        }
+        if (stageUniformTemp != 0.0) {
+            for (std::size_t i = 0; i < m.elements.size(); ++i) {
+                if (i >= active.size() || !active[i]) continue;
+                if (m.elements[i].type == "BEAM7" && m.elements[i].alpha != 0.0)
+                    throw std::runtime_error(
+                        "三维 *STAGE_TEMPERATURE 暂不支持 BEAM7 单元 "
+                        + std::to_string(m.elements[i].id));
+            }
+        }
         Model3D mc;
         mc.nodes = m.nodes;
         mc.constraints = stageConstraints3D(m, st, false);
@@ -2703,6 +2768,8 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         }
         mc.elemLoads = stageDeltaElemLoads;
         mc.gravityLoads = stageDeltaGravity;
+        mc.uniformTemp = stageUniformTemp;
+        mc.elemTemps = stageElemTemps;
         mc.creepPhi = m.creepPhi; mc.creepChi = m.creepChi; mc.shrinkageEcs = 0.0;
         mc.creepPhi0 = m.creepPhi0; mc.creepT0 = m.creepT0;
         mc.creepBetaH = m.creepBetaH; mc.creepPower = m.creepPower;
@@ -3311,6 +3378,8 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         sr.dm = dm;
         sr.U = U;
         sr.tempProfiles = mc.tempProfiles;
+        sr.uniformTemp = stageUniformTemp;
+        sr.elemTemps = stageElemTemps;
         sr.elemLoads = stageDeltaElemLoads;
         sr.gravityLoads = stageDeltaGravity;
         sr.prestressStates = std::move(stagePrestressStates);
@@ -3430,6 +3499,11 @@ struct StageCumulative3D {
 inline StageCumulative3D buildStageCumulative3D(const Model3D& m) {
     if (m.stages.empty())
         throw std::runtime_error("倒拆需要施工阶段 *STAGE");
+    for (const auto& st : m.stages)
+        if (stageHasTemperature3D(st))
+            throw std::runtime_error(
+                "三维倒拆暂不支持阶段温度（*STAGE_TEMP_PROFILE / *STAGE_TEMPERATURE / "
+                "*STAGE_ELEMENT_TEMPERATURE）；温度作用需按正装阶段输入");
     for (const auto& st : m.stages)
         if (!st.prestressRelease.empty() || !st.prestressReactivate.empty())
             throw std::runtime_error(
@@ -3564,8 +3638,10 @@ inline std::vector<StageResult3D> solveModel3DStagesBackward(const Model3D& m) {
     if (!m.tempProfiles.empty())
         throw std::runtime_error("三维倒拆不支持顶层 *TEMP_PROFILE");
     for (const auto& st : m.stages)
-        if (!st.tempProfiles.empty())
-            throw std::runtime_error("三维倒拆暂不支持 *STAGE_TEMP_PROFILE（温度作用需按正装阶段输入）");
+        if (stageHasTemperature3D(st))
+            throw std::runtime_error(
+                "三维倒拆暂不支持阶段温度（*STAGE_TEMP_PROFILE / *STAGE_TEMPERATURE / "
+                "*STAGE_ELEMENT_TEMPERATURE）；温度作用需按正装阶段输入");
     for (const auto& st : m.stages)
         if (!st.addedConstraints.empty() || !st.removedConstraints.empty())
             throw std::runtime_error(
@@ -3626,6 +3702,8 @@ inline std::vector<Envelope3D> compute3DStageEnvelope(const Model3D& m,
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
         Model3D ms = m;
         ms.tempProfiles = sr.tempProfiles;
+        ms.uniformTemp = sr.uniformTemp;
+        ms.elemTemps = sr.elemTemps;
         ms.elemLoads = sr.elemLoads;
         ms.gravityLoads = sr.gravityLoads;
         ms.g = Vec3(0.0, 0.0, 0.0);
@@ -3644,7 +3722,11 @@ inline std::vector<Envelope3D> compute3DStageEnvelope(const Model3D& m,
                 const Vec3 c = d / L;
                 for (int k = 0; k < 3; ++k)
                     dL += (sr.U[d2 + k] - sr.U[d1 + k]) * c(k);
-                N = e.E * e.A / L * dL;
+                double thermalStrain = e.alpha * ms.uniformTemp;
+                for (const auto& et : ms.elemTemps)
+                    if (et.elem == e.id && upperAscii3(et.kind) == "UNIFORM")
+                        thermalStrain += e.alpha * et.dT;
+                N = e.E * e.A / L * dL - e.E * e.A * thermalStrain;
             }
             auto& r = env[e.id]; r.id = e.id;
             r.Nmin = std::min(r.Nmin, N); r.Nmax = std::max(r.Nmax, N);
@@ -3778,6 +3860,8 @@ inline std::vector<BeamEnvelope3D> compute3DBeamEnvelope(
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
         Model3D ms = m;
         ms.tempProfiles = sr.tempProfiles;
+        ms.uniformTemp = sr.uniformTemp;
+        ms.elemTemps = sr.elemTemps;
         ms.elemLoads = sr.elemLoads;
         ms.gravityLoads = sr.gravityLoads;
         ms.g = Vec3(0.0, 0.0, 0.0);
@@ -4334,6 +4418,8 @@ inline std::vector<BeamEndForces3D> compute3DFinalStageBeamForces(
         const DofMap3D& dm = sr.dm;                       // 每阶段必用自己的映射
         Model3D ms = m;
         ms.tempProfiles = sr.tempProfiles;
+        ms.uniformTemp = sr.uniformTemp;
+        ms.elemTemps = sr.elemTemps;
         ms.elemLoads = sr.elemLoads;
         ms.gravityLoads = sr.gravityLoads;
         ms.g = Vec3(0.0, 0.0, 0.0);
@@ -5974,6 +6060,86 @@ inline Model3D readModel3D(const std::string& path) {
                     sit->selfWeights.push_back(sw);
                 }
             }
+        } else if (section == "*STAGE_TEMPERATURE") {
+            // <阶段号> DT=<dT ℃>：本阶段均匀温度增量（作用于本阶段已激活单元）。
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_TEMPERATURE 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_TEMPERATURE 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            if (sit->hasUniformTemp)
+                throw std::runtime_error("3D *STAGE_TEMPERATURE 阶段 " + std::to_string(stageId)
+                                         + " 重复定义");
+            double dT = 0.0;
+            bool hasDT = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("DT=", 0) == 0) {
+                    dT = std::stod(kv.substr(3)); hasDT = true;
+                } else {
+                    throw std::runtime_error("3D *STAGE_TEMPERATURE 未知字段: " + kv);
+                }
+            }
+            if (!hasDT)
+                throw std::runtime_error("3D *STAGE_TEMPERATURE 需要 DT=");
+            if (!std::isfinite(dT))
+                throw std::runtime_error("3D *STAGE_TEMPERATURE 含非有限数");
+            sit->hasUniformTemp = true;
+            sit->uniformTemp = dT;
+        } else if (section == "*STAGE_ELEMENT_TEMPERATURE") {
+            // <阶段号> ELEM=<单元/区间/列表> KIND=<UNIFORM|GRADIENT> DT=<dT ℃>
+            int stageId = 0;
+            if (!(ss >> stageId))
+                throw std::runtime_error("3D *STAGE_ELEMENT_TEMPERATURE 行格式错误: " + line);
+            auto sit = std::find_if(m.stages.begin(), m.stages.end(),
+                                    [stageId](const Model3D::Stage3D& s) { return s.id == stageId; });
+            if (sit == m.stages.end())
+                throw std::runtime_error("3D *STAGE_ELEMENT_TEMPERATURE 引用了不存在的阶段 "
+                                         + std::to_string(stageId));
+            std::string es, kind;
+            double dT = 0.0;
+            bool hasElem = false, hasKind = false, hasDT = false;
+            std::string kv;
+            while (ss >> kv) {
+                if (kv.rfind("ELEM=", 0) == 0) {
+                    es = kv.substr(5); hasElem = true;
+                } else if (kv.rfind("KIND=", 0) == 0) {
+                    kind = upperAscii3(kv.substr(5)); hasKind = true;
+                } else if (kv.rfind("DT=", 0) == 0) {
+                    dT = std::stod(kv.substr(3)); hasDT = true;
+                } else {
+                    throw std::runtime_error("3D *STAGE_ELEMENT_TEMPERATURE 未知字段: " + kv);
+                }
+            }
+            if (!hasElem || !hasKind || !hasDT)
+                throw std::runtime_error(
+                    "3D *STAGE_ELEMENT_TEMPERATURE 需要 ELEM=、KIND=、DT=");
+            if (!std::isfinite(dT))
+                throw std::runtime_error("3D *STAGE_ELEMENT_TEMPERATURE 的 DT 必须为有限数");
+            if (kind != "UNIFORM" && kind != "GRADIENT")
+                throw std::runtime_error("3D *STAGE_ELEMENT_TEMPERATURE 的 KIND 不支持: "
+                                         + kind + "（仅 UNIFORM/GRADIENT）");
+            if (upperAscii3(es) == "ALL")
+                throw std::runtime_error(
+                    "3D *STAGE_ELEMENT_TEMPERATURE 的 ELEM= 不支持 ALL；"
+                    "全单元均匀温度请用 *STAGE_TEMPERATURE");
+            const auto elems = parseElemRange3(es);
+            if (elems.empty())
+                throw std::runtime_error("3D *STAGE_ELEMENT_TEMPERATURE 的 ELEM= 不能为空");
+            std::set<int> seen;
+            for (int id : elems) {
+                if (id <= 0)
+                    throw std::runtime_error(
+                        "3D *STAGE_ELEMENT_TEMPERATURE 的单元号必须为正整数");
+                if (!seen.insert(id).second)
+                    throw std::runtime_error(
+                        "3D *STAGE_ELEMENT_TEMPERATURE 的 ELEM= 含重复单元 "
+                        + std::to_string(id));
+                sit->elemTemps.push_back({id, kind, dT});
+            }
         } else if (section == "*INFLUENCE_3D") {
             int node,dof; if (ss >> node >> dof) m.influences.push_back({node,dof});
         } else if (section == "*ELEMENT_INFLUENCE_3D") {
@@ -6043,6 +6209,7 @@ inline Model3D readModel3D(const std::string& path) {
             "3D 阶段求解不接受顶层 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
             "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；阶段分布荷载请用逐阶段 "
             "*STAGE_ELEMENT_LOAD，阶段重力/自重请用 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT，"
+            "阶段温度请用 *STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE，"
             "温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
     for (auto& [eid, dofs] : pendingReleases) {
         auto it = std::find_if(m.elements.begin(), m.elements.end(),
@@ -6201,6 +6368,48 @@ inline Model3D readModel3D(const std::string& path) {
             if (!st.selfWeights.empty() && !(curG.norm() > 0.0))
                 throw std::runtime_error(
                     "三维 *STAGE_SELF_WEIGHT 需要在本阶段或更早阶段给出非零 *STAGE_GRAVITY");
+            if (st.hasUniformTemp) {
+                if (!std::isfinite(st.uniformTemp))
+                    throw std::runtime_error("三维 *STAGE_TEMPERATURE 的 DT 必须为有限数");
+                if (st.uniformTemp != 0.0) {
+                    for (std::size_t i = 0; i < m.elements.size(); ++i)
+                        if (active[i] && m.elements[i].type == "BEAM7"
+                                && m.elements[i].alpha != 0.0)
+                            throw std::runtime_error(
+                                "三维 *STAGE_TEMPERATURE 暂不支持 BEAM7 单元 "
+                                + std::to_string(m.elements[i].id));
+                }
+            }
+            for (const auto& et : st.elemTemps) {
+                const std::string kk = upperAscii3(et.kind);
+                if (kk != "UNIFORM" && kk != "GRADIENT")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 未知 KIND: " + et.kind);
+                if (!std::isfinite(et.dT))
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的 DT 必须为有限数");
+                if (et.elem <= 0)
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的单元号必须为正整数");
+                auto it = eIdx.find(et.elem);
+                if (it == eIdx.end())
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 引用了不存在的单元 "
+                        + std::to_string(et.elem));
+                const Element3D& e = m.elements[it->second];
+                if (e.type != "BEAM" && e.type != "TRUSS" && e.type != "CABLE")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 仅支持 BEAM/TRUSS/CABLE；单元 "
+                        + std::to_string(et.elem) + " 是 " + e.type);
+                if (kk == "GRADIENT" && e.type != "BEAM")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的 GRADIENT 只支持 BEAM 单元；单元 "
+                        + std::to_string(et.elem) + " 是 " + e.type);
+                if (!active[it->second])
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 引用了本阶段未激活的单元 "
+                        + std::to_string(et.elem));
+            }
         }
     }
     // 温度梯度选择器引用完整性（阶段内/顶层都检查）并拒绝非 BEAM 的显式选择。
