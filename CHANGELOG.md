@@ -2,6 +2,32 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-22（3D 非阶段静力模型经阶段主链输出回退）
+
+### 无 `*STAGE` 顶层荷载经 `example_3d_grillage` / `solveModel3DStages`
+
+- `fem_3d.hpp` 新增 `solveModel3DStaticAsStages3D()`：`solveModel3DStages()` 在
+  `m.stages.empty()` 时调用静态 `solveModel3D(m)`，并把结果包装成单阶段
+  `StageResult3D`（`stage=1`、`staticFallback=true`、全模型 `dm/U`、顶层
+  `elemLoads/tempProfiles/uniformTemp/elemTemps`、全单元 `activeElems`）。此前
+  `example_3d_grillage` 遍历空的阶段列表，导致顶层 `*CLOAD` / `*ELEMENT_LOAD` /
+  `*GRAVITY` / `*SELF_WEIGHT` / 温度虽然可被静态装配消费，摘要却输出为空或静默全零。
+- 回算一致性：`compute3DStageEnvelope()`、`compute3DBeamEnvelope()`、
+  `compute3DFinalStageBeamForces()` 对 `staticFallback` 保留 `m` 的顶层
+  `g`/`selfWeights`/`gravityLoads`/`elemLoads`/温度上下文（正常阶段仍使用阶段快照），
+  并按 `activeElems` 过滤本阶段未激活单元；`compute3DStageLiveEnvelope()` 对无阶段
+  模型以全模型求一次并返回 `STAGE1`；`compute3DLiveBeamEnvelope()` 与
+  `compute3DLiveBeamStateInfluences()` 取消 `m.stages.empty()` 早退，从而输出
+  活载梁包络与完整状态影响线。
+- 边界不变：仅 `m.stages.empty()` 走静态回退；含 `*STAGE` 的模型仍显式拒绝混用顶层
+  `*ELEMENT_LOAD` / `*GRAVITY` / `*SELF_WEIGHT` / `*TEMPERATURE` /
+  `*ELEMENT_TEMPERATURE` / `*TEMP_PROFILE`（顶层 `*CLOAD` 保留线性报告双写通道）。
+  新增字段追加在 `StageResult3D` 末尾，保持既有成员顺序与聚合初始化兼容。
+- 回归：`test_3d` **285/285**（新增 5 项：静态回退单阶段与 `U` 对拍、成桥杆端力
+  回扣、阶段/梁包络、成桥与包络位移、活载梁包络/完整状态影响线/`STAGE1` 活载位移）；
+  `test_3d_nl` **140/140** 保持通过。BridgeStudio 新增守卫
+  `cases/verify_nonstage_static_3d.py` 本机 **7/7** / 无内核 **2/2**。
+
 ## 2026-12-22（3D 线性正装阶段均匀/线性温度与热固端力回扣）
 
 ### `*STAGE_TEMPERATURE` / `*STAGE_ELEMENT_TEMPERATURE`

@@ -191,6 +191,42 @@ ENABLE=1
 10 2 0.0 K=2.0e6    ! 节点10 的 v 由竖向弹簧支承
 ```
 
+### 非阶段静力荷载（无 `*STAGE` 模型）
+
+不含 `*STAGE` 的三维静力模型可直接使用下列顶层荷载段；`solveModel3D()` 全量消费，
+`example_3d_grillage` 会自动回退为静态求解并把结果包装成单阶段 `STAGE1` 输出，
+不再因阶段列表为空而写出空摘要或静默全零。
+
+```text
+*CLOAD
+2 3 -5000.0                         # <节点> <dof> <F>
+
+*ELEMENT_LOAD
+1 GZ -1000.0 -1000.0                # <单元/区间> <GX|GY|GZ|LX|LY|LZ> <q_i> <q_j> (N/m)
+
+*GRAVITY
+0 0 -9.81                           # <gx> <gy> <gz> (m/s²)
+
+*SELF_WEIGHT
+ALL MASS 100.0                      # <ALL|单元号> <RHO|MASS> <value>；RHO 为 kg/m³，MASS 为 kg/m
+
+*TEMPERATURE
+10.0                                # 全模型均匀温差 ℃
+
+*ELEMENT_TEMPERATURE
+1 GRADIENT 5.0                      # <单元/区间> <UNIFORM|GRADIENT> <dT ℃>
+```
+
+- `*CLOAD`、`*ELEMENT_LOAD`、`*GRAVITY`、`*SELF_WEIGHT` 与温度/折线温度梯度可同时
+  出现并叠加；`*TEMP_PROFILE` 仍按「规范折线温度梯度」节的顶层写法使用。
+- 该组顶层荷载只在无 `*STAGE` 模型中进入阶段求解主链。含 `*STAGE` 时，顶层
+  `*ELEMENT_LOAD` / `*GRAVITY` / `*SELF_WEIGHT` / `*TEMPERATURE` /
+  `*ELEMENT_TEMPERATURE` / `*TEMP_PROFILE` 在 `readModel3D()` 读完整份文件后显式拒绝，
+  请改用逐阶段的 `*STAGE_ELEMENT_LOAD` / `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT` /
+  `*STAGE_TEMPERATURE` / `*STAGE_ELEMENT_TEMPERATURE` / `*STAGE_TEMP_PROFILE`。
+- 顶层 `*CLOAD` 在含 `*STAGE` 的单阶段一次成桥模型中可作为线性报告器双写通道保留；
+  阶段求解器只读各阶段 `*STAGE_LOAD`，不会把顶层 `*CLOAD` 重复叠加进阶段结果。
+
 ### 三维梁端释放 `*RELEASE`（opt-in，对标 Midas `FRAME-RLS`）
 
 对三维 `BEAM` 单元端部自由度做静力凝聚，使被释放的杆端内力恒为 0。
@@ -251,9 +287,12 @@ Fc = Ff  − Kfr·Krr⁻¹·Fr
 `assembleStiffness3D()` 的高级路径仍显式拒绝 `*RELEASE`（模态/屈曲专用入口
 显式允许释放）；默认不写 `*RELEASE` 时
 `.dat` 输出与既有数值结果不变。3D 释放当前通过闭式解与独立静力对拍验证，
-尚未做 Midas `*FRAME-RLS` 本体逐值对拍。三维阶段仍沿用既有荷载边界：顶层
-`*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT`/`*TEMPERATURE` 不在阶段模型中使用，
-阶段荷载用 `*STAGE_LOAD`，阶段温度用 `*STAGE_TEMP_PROFILE`。车道活载方面，
+尚未做 Midas `*FRAME-RLS` 本体逐值对拍。三维含阶段模型仍沿用既有荷载边界：顶层
+`*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT`/`*TEMPERATURE`/`*ELEMENT_TEMPERATURE`/
+`*TEMP_PROFILE` 不在阶段模型中使用，阶段分布荷载用 `*STAGE_ELEMENT_LOAD`、阶段重力/
+自重用 `*STAGE_GRAVITY`/`*STAGE_SELF_WEIGHT`、阶段温度用 `*STAGE_TEMPERATURE`/
+`*STAGE_ELEMENT_TEMPERATURE`/`*STAGE_TEMP_PROFILE`。无 `*STAGE` 的非阶段静力模型则
+消费顶层荷载并由 `example_3d_grillage` 静态回退输出单阶段摘要（见「非阶段静力荷载」）。车道活载方面，
 释放模型可使用显式 `IMPACT=1+μ`，也可缺省/写 1.0 由释放模态基频自动求
 冲击，计算活载内力包络与完整状态影响线。
 
@@ -583,6 +622,13 @@ CE6: UZ(C) − UZ(T) = 0     ! 主缆竖向力传塔
 **阶段是增量法**：每阶段解的是"本阶段荷载**增量**在当前构型上的响应"
 （`mc.loads = st.loads`，不累计），成桥态 = Σ 各阶段增量——见
 `compute3DFinalStageBeamForces`。索力则相反，是**状态量、不累加**。
+
+**无 `*STAGE` 的静态回退**：`solveModel3DStages()` 在 `m.stages.empty()` 时调用
+`solveModel3D()`，将静态解包装为 `stage=1`、`staticFallback=true` 的单阶段结果。
+`example_3d_grillage` 的 `stage displacement envelope`、`beam force envelope`、
+`final stage beam force/displacement` 与活载输出因此全部正常产出；杆端力回算保留顶层
+`*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT`/温度上下文，不能按阶段增量清零。该回退不改变
+含 `*STAGE` 模型的增量法口径，也不会接受阶段模型中的顶层分布/重力/自重/温度荷载。
 
 阶段求解输出（`example_3d_grillage.exe`）形如：
 

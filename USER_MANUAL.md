@@ -61,6 +61,13 @@ cmake --build build -j8
 .\build\example_3d_grillage.exe bridge.dat # 梁格 + 施工阶段包络
 ```
 
+`example_3d_grillage` 对没有 `*STAGE` 的非阶段静力模型会自动调用 `solveModel3D()`，
+并把结果包装为 `STAGE1` 单阶段摘要：顶层 `*CLOAD` / `*ELEMENT_LOAD` / `*GRAVITY` /
+`*SELF_WEIGHT` / `*TEMPERATURE` / `*ELEMENT_TEMPERATURE` / `*TEMP_PROFILE` 均进入
+成桥位移、六分量杆端力、阶段/梁包络与活载输出，不再静默输出全零。含 `*STAGE` 的模型
+仍只接受阶段荷载段，混用顶层分布/重力/自重/温度会显式报错；顶层 `*CLOAD` 仅保留
+给单阶段一次成桥模型与线性报告器共用的双写通道，不会被阶段求解器重复叠加。
+
 ### 2.3 回归测试
 
 ```powershell
@@ -362,6 +369,7 @@ NODES=1,2,3 DOF=2 CODE=JTG_D60
 - **3D 线性阶段单元分布荷载（opt-in）**：`*STAGE_ELEMENT_LOAD` 写 `<阶段号> ELEM=<单元/区间/列表> DIR=<GX/GY/GZ/LX/LY/LZ> Q1=<N/m> Q2=<N/m>`（`Q1/Q2` 为单元 i/j 端线荷载强度，`BEAM/TRUSS/CABLE` 支持，`BEAM7`/离散单元拒绝）；每阶段按单元增量施加，线性阶段由静态装配转换为一致节点荷载并沿用 `BEAM` 端部释放凝聚。可与 `*STAGE_UNLOAD ELEM=` 搭配实现临时堆载卸载；线性倒拆按阶段累计快照复现，屈曲参考荷载同步累计/扣除。非线性正装与非线性倒拆对阶段分布荷载显式拒绝；顶层 `*ELEMENT_LOAD`/`*GRAVITY`/`*SELF_WEIGHT` 在含阶段模型仍拒绝。未写该段时既有 `.dat`/数值逐位不变。
 - **3D 阶段重力/自重（opt-in，线性阶段）**：`*STAGE_GRAVITY` 写 `<阶段号> GX=<gx> GY=<gy> GZ=<gz>`（m/s²，三列必填，自声明阶段起延续；写全零可关闭）；`*STAGE_SELF_WEIGHT` 写 `<阶段号> ELEM=<ALL|单元/区间/列表> RULE=<RHO|MASS> VALUE=<数值>`，为本阶段增量显式自重，`RHO` 乘 `|g|·A`、`MASS` 乘 `|g|`，单元须存在且在本阶段已激活，并须有本阶段或更早阶段的非零重力。自动密度自重 `(DENS·A+ADDMASS)·|g|` 对每个单元只在首次处于有重力阶段计一次，重复写同一重力或分阶段激活新单元不重复计重；显式自重每次声明叠加（可用于二期铺装）。线性正装经一致节点荷载（含 BEAM 端部释放凝聚）求解，`buildStageCumulative3D()` 保存 `gravityLoadsAfter` 使线性倒拆可复现，`finalStageBucklingModel3D()` 屈曲参考荷载同步累计；`StageResult3D` 携带阶段净增量 `elemLoads`/`gravityLoads`，成桥/阶段杆端内力回扣固端力。非线性正装/倒拆与 BEAM7（非零荷载）显式拒绝；顶层 `*GRAVITY`/*SELF_WEIGHT 在含阶段模型仍拒绝。未写两段时既有 .dat/数值逐位不变。
 - **3D 阶段均匀/逐单元温度（opt-in，线性阶段）**：`*STAGE_TEMPERATURE` 写 `<阶段号> DT=<dT ℃>`（本阶段均匀温度增量）；`*STAGE_ELEMENT_TEMPERATURE` 写 `<阶段号> ELEM=<单元/区间/列表> KIND=<UNIFORM|GRADIENT> DT=<dT ℃>`（显式 ELEM，不支持 ALL）。与 `*STAGE_TEMP_PROFILE` 同口径，均为本阶段增量施加到当前已激活单元、不跨阶段继承；显式单元须存在、为 BEAM/TRUSS/CABLE 且本阶段已激活，GRADIENT 仅 BEAM 且需梁高 H，BEAM7 均匀升温显式拒绝。线性正装经既有温度等效荷载（含 BEAM 端部释放凝聚）求解，`StageResult3D` 携带 `uniformTemp`/`elemTemps` 使成桥/阶段杆端内力回扣热固端力，非 BEAM 包络同步扣除 `α·ΔT` 热应变（自由 TRUSS 不输出虚假热轴力）；线性倒拆与非线性正装/倒拆对阶段温度显式拒绝。顶层 `*TEMPERATURE`/*ELEMENT_TEMPERATURE 在含阶段模型仍拒绝。未写两段时既有 .dat/数值逐位不变。
+- **3D 非阶段静力主链回退（无 `*STAGE` 模型）**：`solveModel3DStages()` 发现模型没有施工阶段时调用静态 `solveModel3D()`，把静态位移包装成 `StageResult3D`（`stage=1`、`staticFallback=true`、全单元 `activeElems`），并保留顶层 `elemLoads` / `selfWeights` / `g` / `gravityLoads` / 温度 / `tempProfiles` 上下文。`compute3DStageEnvelope()`、`compute3DBeamEnvelope()`、`compute3DFinalStageBeamForces()` 在回退分支不按阶段增量清零这些荷载，并按 `activeElems` 跳过未激活单元；`compute3DStageLiveEnvelope()` 返回一次全模型 `STAGE1` 活载位移包络；`compute3DLiveBeamEnvelope()` / `compute3DLiveBeamStateInfluences()` 对无阶段模型也可输出活载梁包络和完整状态影响线。该回退只发生在 `m.stages.empty()`；含阶段模型的顶层 `*ELEMENT_LOAD` / `*GRAVITY` / `*SELF_WEIGHT` / 温度段仍显式拒绝。
 - 显式 `STAGEEVOL=1`（`PrestressLossInput.stageEvolve`，默认 0）用于 **2D/3D 施工阶段束**：要求 `FINAL=1`、`C2D=1`、`C_SKIP=0`、全部阶段 `TIME>0` 且不倒退。首次张拉阶段以本阶段 `TIME` 为 `t0`（`t=t0` 时 σl6=0，仍计 σl3/σl5），后续阶段重算附录 C 的 εcs/φ、σl6 与最终有效比，并以 `ΔPe=P·(ratio_new−ratio_old)` 增量等效荷载更新已张拉束；2D 阶段包络与 3D 成桥轴力随之变化。`.stage.force.txt` / `.stage.loss.txt` 仍记录该束张拉阶段的即时计算明细，不把后续包络再写成重复张拉行；逐阶段当前状态由 2D `--stage-prestress-state` 写 `<stem>.stage.state.txt`（`[PRESTRESSSTATE2D]`）、3D summary 写 `stage prestress state`、非线性阶段文件写 `[PRESTRESSSTATE]`，以稳定键 `T<t0阶段> P<id>` 报当前 t0/t/有效比/Pe/σpe/σl6；生命周期放张期间行末追加 `ACTIVE=0`，理论龄期状态仍保留（缺省 `ACTIVE=1`）。3D 非线性阶段在全量平衡中保留初始 Pe 与各阶段 ΔPe 的总和。该开关不建立真实钢束单元；非阶段 `*PRESTRESS` 显式拒绝，2D 演化期间改变已张拉束两端轴向约束也显式拒绝，默认 0 逐位不变。
 - **3D 线性施工阶段龄期徐变与 JTG 收缩增量**：`solveModel3DStages()` 支持 `*CREEP PHI0= T0= BETAH= POWER=` 解析曲线与 JTG 3362 `RH= H= FCM= T0= [TS=]` 曲线。阶段 `TIME>0` 时按 `Δφ=φ(t)−φ(t_prev)` 对上一阶段杆端应力施加徐变松弛；阶段同时写 `DPHI` 时 `TIME` 优先，龄期倒退显式报错。JTG `RH/FCM` 混凝土模型未写 `*SHRINKAGE ECS=` 时按附录 C.1 从首次激活龄期至当前阶段逐阶段施加收缩应变增量，收缩应力参与后续 Δφ 松弛；显式 `ECS=` 仍只在首次激活施加一次。未配置龄期曲线或 `TIME=0` 时保持原静态 `PHI/ECS` 与手写 `DPHI` 行为不变。BridgeStudio 3D 多阶段命名作用组合已同步接纳这套曲线并写入 `base_time_effects` 审计。
 - **阶段预应力放张/重新激活（opt-in）**：2D/3D `*STAGE` 行新增 `PRESTRESS_OFF=<张拉阶段>:<束号>,...` 与 `PRESTRESS_ON=<张拉阶段>:<束号>,...`，可作用于固定有效系数阶段束、逐节点 `PROFILE` 阶段束，也可与 `STAGEEVOL=1` 联动：固定束按 `-Pe`/`+Pe` 卸载/恢复；`STAGEEVOL=1` 束保留首次张拉 `t0`，放张阶段先演化到本阶段龄期的理论 `Pe(t)` 再施加 `-Pe(t)`，放张期间继续更新理论龄期状态但不向结构追加 `ΔPe`/预应力荷载，重新激活按当前龄期有效力 `+Pe(t)` 恢复且不重开损失时钟。2D 累计荷载中精确抵消/恢复；3D 线性正装按当前构型卸载/重新加载，3D 非线性正装的全量平衡在 `psKeep` 中保留累计等效荷载并追加 `-Pe`/`+Pe`。束号按张拉阶段内输入顺序从 1 编号；非法/未来/不存在引用、同阶段冲突、重复放张、未放张激活、2D `TENDON` 阶段束（含非线性下 `METHOD=AUTO` 按 TENDON 解释）及线性/非线性倒拆均显式拒绝。`example_stage` 遇生命周期正装会跳过仅作诊断的正装-倒拆残差，`--backward` 仍明确报错。默认不写新增键时既有 `.dat`、数值、结果与黄金基线逐位不变。
@@ -766,7 +774,7 @@ ANSYS 18.0 用 `step1 TIME=1` 求同一阶段平衡态、`step2` 以
 
 - 二维 `example_mixed`：写 `<模型名>.result`（节点位移、单元内力、单元应力、支座反力）。
 - 二维 `example_viz`：额外生成 `*_model.svg`、`*_disp.svg`、`*_moment.svg`、`*_shear.svg`、`*_stress_top/bottom.svg` 等矢量图。
-- 三维 `example_3d_grillage`：写 `*_summary.txt`（位移包络、梁内力包络、成桥态恒载/活载内力、施工阶段索力与预应力、冲击系数，以及 `modal` 段：前 8 阶自振频率/周期/参与质量/节点振型；质量全为零时写 `ERROR=no_mass`）。`LOSSREF` 路径另写 `stage prestress loss` 段（JTG 3362-2018 §6.2 的 σl1~σl6 / σpe / 有效比），只给 `LOSS=` 的束不写。成桥态索承体系 `cable_solver` 的对应段是 `[MODAL]`（12 阶，成桥态一致切线刚度）。段格式见 `modal_output_3d.hpp`。
+- 三维 `example_3d_grillage`：写 `*_summary.txt`（位移包络、梁内力包络、成桥态恒载/活载内力、施工阶段索力与预应力、冲击系数，以及 `modal` 段：前 8 阶自振频率/周期/参与质量/节点振型；质量全为零时写 `ERROR=no_mass`）。无 `*STAGE` 的非阶段静力模型自动走静态回退并以 `STAGE1` 写同一组成桥/包络/活载结果；含 `*STAGE` 时仅按阶段输入求解。`LOSSREF` 路径另写 `stage prestress loss` 段（JTG 3362-2018 §6.2 的 σl1~σl6 / σpe / 有效比），只给 `LOSS=` 的束不写。成桥态索承体系 `cable_solver` 的对应段是 `[MODAL]`（12 阶，成桥态一致切线刚度）。段格式见 `modal_output_3d.hpp`。
 - 线性屈曲：`example_3d_grillage` 另写 `buckling` 段（前 6 阶 `L <i> <λ> <Pcr_kN>`、`REF` 行的参考荷载与几何刚度诊断、`STATUS`）。参考荷载 = 成桥态构型 + 成桥态恒载合力（阶段增量累加），`Pcr = λ·Σ|Fi|`；`STATUS=no_compression` 表示参考荷载下无受压杆件、本就不存在压屈模态，不是求解失败。`cable_solver` 写 `[BUCKLING] ERROR=nonlinear_state_not_supported`：共转列式成桥态的切线刚度已含几何刚度，线弹性 λ 不适用，需另做非线性稳定全过程分析。段格式与口径见 `buckling_output_3d.hpp`。
 - **λ 不是规范稳定安全系数**：JTG 3362 没有 λ 的合格限值；线性屈曲不含初始缺陷、材料非线性与几何非线性，是真实稳定承载力的上限。构件稳定按 §5.3 的稳定系数 φ 另行验算。
 - 带约束成桥目标索力优化另写 `[OPT]` 段（`OPTIMIZE=1` 时）：

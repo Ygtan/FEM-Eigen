@@ -744,6 +744,112 @@ void test3DStageTemperature() {
     std::filesystem::remove(p_ok, ec);
 }
 
+void test3DNonStageStaticFallback() {
+    std::printf("\n[3D-12f] 无 *STAGE 非阶段静力经阶段入口的单阶段回退\n");
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+    Element3D e; e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+    e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
+    e.J = 0.1; e.G = 1.25e10; e.dens = 2500.0;
+    e.alpha = 1.0e-5; e.h = 2.0;
+    m.elements = {e};
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0});
+    // 顶层所有非阶段静力通道一起打开：集中力 + 单元分布荷载 + 自动重力 +
+    // 均匀/梯度温度；m.stages 保持为空。
+    m.loads.push_back({2, 3, -5000.0});
+    m.elemLoads.push_back({1, 1, "GZ", -1000.0, -1000.0});
+    m.g = Vec3(0.0, 0.0, -9.81);
+    Model3D::SelfWeight3D sw;
+    sw.all = true; sw.rule = "MASS"; sw.value = 100.0;
+    m.selfWeights.push_back(sw);
+    m.uniformTemp = 10.0;
+    m.elemTemps.push_back({1, "GRADIENT", 5.0});
+    Model3D::TempProfile3D tp;
+    tp.all = true; tp.T1 = 14.0; tp.T2 = 5.5;
+    tp.A = 0.10; tp.B = 0.30; tp.H = 2.0;
+    m.tempProfiles.push_back(tp);
+    Model3D::Lane3D lane;
+    lane.nodes = {1, 2}; lane.q = -1000.0; lane.p = -10000.0;
+    lane.dof = 3; lane.reduction = 1.0; lane.impact = 1.0;
+    m.lanes.push_back(lane);
+
+    const auto U = solveModel3D(m);
+    const DofMap3D dm = buildDofMap3D(m);
+    const Eigen::VectorXd fl = beam3DLocalEndForces(m, dm, e, U);
+    const BeamEndForces f1 = beamEndForcesAt(fl, 12, 1);
+    const BeamEndForces f2 = beamEndForcesAt(fl, 12, 2);
+    const auto rs = solveModel3DStages(m);
+    double maxUdiff = 0.0;
+    if (rs.size() == 1 && rs[0].U.size() == U.size())
+        for (std::size_t i = 0; i < U.size(); ++i)
+            maxUdiff = std::max(maxUdiff, std::abs(rs[0].U[i] - U[i]));
+    check("3D 无 *STAGE 经 solveModel3DStages 返回 staticFallback 单阶段且 U 与静力一致",
+          rs.size() == 1 && rs[0].stage == 1 && rs[0].staticFallback
+          && rs[0].hasActiveElems && rs[0].activeElems.size() == 1
+          && rs[0].activeElems[0] == 1
+          && rs[0].U.size() == U.size()
+          && maxUdiff <= 1e-14 ? 1.0 : 0.0, 1.0, 0.0);
+
+    bool forceOk = true;
+    const auto fin = compute3DFinalStageBeamForces(m, rs);
+    forceOk = forceOk && fin.size() == 2;
+    for (const auto& f : fin) {
+        const BeamEndForces& exp = (f.end == 1) ? f1 : f2;
+        forceOk = forceOk && std::abs(f.N - exp.N) < 1e-8 * std::max(1.0, std::abs(exp.N))
+               && std::abs(f.Vz - exp.Vz) < 1e-8 * std::max(1.0, std::abs(exp.Vz))
+               && std::abs(f.My - exp.My) < 1e-8 * std::max(1.0, std::abs(exp.My));
+    }
+    check("3D 非阶段静力回退的成桥杆端力扣顶层荷载/重力/温度与静力一致",
+          forceOk ? 1.0 : 0.0, 1.0, 0.0);
+
+    const auto envN = compute3DStageEnvelope(m, rs);
+    const auto envB = compute3DBeamEnvelope(m, rs);
+    bool envOk = envN.size() == 1 && envB.size() == 1
+              && std::abs(envN[0].Nmin - f1.N) < 1e-8 * std::max(1.0, std::abs(f1.N))
+              && std::abs(envN[0].Nmax - f1.N) < 1e-8 * std::max(1.0, std::abs(f1.N));
+    if (envB.size() == 1) {
+        const double myMin = std::min(f1.My, f2.My), myMax = std::max(f1.My, f2.My);
+        const double vzMin = std::min(f1.Vz, f2.Vz), vzMax = std::max(f1.Vz, f2.Vz);
+        envOk = envOk && std::abs(envB[0].MyMin - myMin) < 1e-8 * std::max(1.0, std::abs(myMin))
+                     && std::abs(envB[0].MyMax - myMax) < 1e-8 * std::max(1.0, std::abs(myMax))
+                     && std::abs(envB[0].VzMin - vzMin) < 1e-8 * std::max(1.0, std::abs(vzMin))
+                     && std::abs(envB[0].VzMax - vzMax) < 1e-8 * std::max(1.0, std::abs(vzMax));
+    }
+    check("3D 非阶段静力回退的阶段 N 包络与梁包络与静力杆端力一致",
+          envOk ? 1.0 : 0.0, 1.0, 0.0);
+
+    bool dispOk = true;
+    const auto fdisp = compute3DFinalStageDisplacement(m, rs);
+    const auto denv = compute3DDisplacementEnvelope(m, rs);
+    for (const auto& row : fdisp) {
+        const int d = dm.safeDof(row.node, row.dof - 1);
+        if (d < 0) { dispOk = false; break; }
+        dispOk = dispOk && std::abs(row.minVal - U[d]) < 1e-12
+                      && std::abs(row.maxVal - U[d]) < 1e-12;
+    }
+    for (const auto& row : denv) {
+        const int d = dm.safeDof(row.node, row.dof - 1);
+        if (d < 0) { dispOk = false; break; }
+        dispOk = dispOk && std::abs(row.minVal - U[d]) < 1e-12
+                      && std::abs(row.maxVal - U[d]) < 1e-12;
+    }
+    check("3D 非阶段静力回退的成桥位移与阶段位移包络等于静态 U",
+          dispOk && !fdisp.empty() && !denv.empty() ? 1.0 : 0.0, 1.0, 0.0);
+
+    const auto liveBeam = compute3DLiveBeamEnvelope(m);
+    const auto liveStates = compute3DLiveBeamStateInfluences(m);
+    const auto stageLive = compute3DStageLiveEnvelope(m, {2, 3});
+    bool finite = true;
+    for (const auto& row : liveBeam)
+        finite = finite && std::isfinite(row.MyMin) && std::isfinite(row.MyMax)
+                      && std::isfinite(row.VzMin) && std::isfinite(row.VzMax);
+    check("3D 无 *STAGE 模型可出活载梁包络/完整状态影响线与 STAGE1 活载位移",
+          !liveBeam.empty() && !liveStates.lanes.empty()
+          && !liveStates.influences.empty() && stageLive.size() == 1
+          && stageLive[0].stage == 1 && finite ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 void test3DStageUnload() {
     std::printf("\n[3D-12a] 施工阶段卸荷（*STAGE_UNLOAD）\n");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -3578,6 +3684,7 @@ int main() {
         test3DStageElementLoad();
         test3DStageGravity();
         test3DStageTemperature();
+        test3DNonStageStaticFallback();
         test3DStageUnload();
         test3DStageBoundaryChanges();
         test3DStageCreepShrinkageAge();

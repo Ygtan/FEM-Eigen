@@ -2245,6 +2245,16 @@ struct StageResult3D {
     // 本阶段施加的均匀/逐单元温度增量（回算杆端力时扣除热固端力）。
     double uniformTemp = 0.0;
     std::vector<Model3D::ElemTemp3D> elemTemps;
+    // 非阶段静力模型（无 *STAGE）经 solveModel3DStages() 生成单阶段结果时为
+    // true：U 是顶层荷载静态解，回算杆端力必须保留 m 的顶层 g/selfWeights/
+    // elemLoads/temperature 上下文，不能按阶段增量覆盖。
+    // 字段放在结构体末尾，保持既有成员顺序与聚合初始化兼容。
+    bool staticFallback = false;
+    // 本阶段末仍激活的单元号（升序）；用于区分钝化单元与仅节点仍有 6 DOF
+    // 的情况。老式手工构造 StageResult3D 未填时 hasActiveElems=false，回退
+    // 到自由度判据。
+    std::vector<int> activeElems;
+    bool hasActiveElems = false;
 };
 
 // 给未参与任何激活单元的节点补齐约束（否则这些节点自由度零刚度）。
@@ -2559,10 +2569,31 @@ inline std::vector<std::tuple<int, int, double>> prestressProfileEquivalentLoads
     return out;
 }
 
+// 无 *STAGE 的非阶段静力模型：由静态装配 solveModel3D 求解顶层 *CLOAD /
+// *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / 温度 / κ0 等，再包装成单阶段结果，
+// 使 example_3d_grillage 及 BridgeStudio 的 3D 主输出链不再静默输出 0。
+inline std::vector<StageResult3D> solveModel3DStaticAsStages3D(const Model3D& m) {
+    const std::vector<double> U = solveModel3D(m);
+    StageResult3D sr;
+    sr.stage = 1;
+    sr.staticFallback = true;
+    sr.dm = buildDofMap3D(m);
+    sr.U = U;
+    sr.tempProfiles = m.tempProfiles;
+    sr.uniformTemp = m.uniformTemp;
+    sr.elemTemps = m.elemTemps;
+    sr.elemLoads = m.elemLoads;
+    sr.hasActiveElems = true;
+    for (const auto& e : m.elements) sr.activeElems.push_back(e.id);
+    std::sort(sr.activeElems.begin(), sr.activeElems.end());
+    return {sr};
+}
+
 inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                                                      int tensionRounds = 6,
                                                      double tensionTol = 1e-4) {
     validateBeamReleases3D(m);
+    if (m.stages.empty()) return solveModel3DStaticAsStages3D(m);
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
@@ -3377,6 +3408,10 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
         sr.stage = st.id;
         sr.dm = dm;
         sr.U = U;
+        sr.hasActiveElems = true;
+        for (std::size_t i = 0; i < m.elements.size(); ++i)
+            if (active[i]) sr.activeElems.push_back(m.elements[i].id);
+        std::sort(sr.activeElems.begin(), sr.activeElems.end());
         sr.tempProfiles = mc.tempProfiles;
         sr.uniformTemp = stageUniformTemp;
         sr.elemTemps = stageElemTemps;
@@ -3695,20 +3730,30 @@ struct Envelope3D {
     double Nmin = 0.0, Nmax = 0.0;
 };
 
+// 某阶段末单元是否仍激活。solveModel3DStages 输出 activeElems（升序）；
+// 老式手工 StageResult3D 未提供时回退到自由度判据。
+inline bool stageHasActiveElement3D(const StageResult3D& sr, int elemId) {
+    if (!sr.hasActiveElems) return true;
+    return std::binary_search(sr.activeElems.begin(), sr.activeElems.end(), elemId);
+}
+
 inline std::vector<Envelope3D> compute3DStageEnvelope(const Model3D& m,
                                                       const std::vector<StageResult3D>& stages) {
     std::map<int, Envelope3D> env;
     for (const auto& sr : stages) {
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
         Model3D ms = m;
-        ms.tempProfiles = sr.tempProfiles;
-        ms.uniformTemp = sr.uniformTemp;
-        ms.elemTemps = sr.elemTemps;
-        ms.elemLoads = sr.elemLoads;
-        ms.gravityLoads = sr.gravityLoads;
-        ms.g = Vec3(0.0, 0.0, 0.0);
-        ms.selfWeights.clear();
+        if (!sr.staticFallback) {
+            ms.tempProfiles = sr.tempProfiles;
+            ms.uniformTemp = sr.uniformTemp;
+            ms.elemTemps = sr.elemTemps;
+            ms.elemLoads = sr.elemLoads;
+            ms.gravityLoads = sr.gravityLoads;
+            ms.g = Vec3(0.0, 0.0, 0.0);
+            ms.selfWeights.clear();
+        }
         for (const auto& e : m.elements) {
+            if (!stageHasActiveElement3D(sr, e.id)) continue;
             const int d1 = dm.safeDof(e.n1, 0), d2 = dm.safeDof(e.n2, 0);
             if (d1 < 0 || d2 < 0) continue;
             double dL = 0.0;
@@ -3859,15 +3904,18 @@ inline std::vector<BeamEnvelope3D> compute3DBeamEnvelope(
     for (const auto& sr : stages) {
         const DofMap3D& dm = sr.dm;   // 必须用本阶段的映射
         Model3D ms = m;
-        ms.tempProfiles = sr.tempProfiles;
-        ms.uniformTemp = sr.uniformTemp;
-        ms.elemTemps = sr.elemTemps;
-        ms.elemLoads = sr.elemLoads;
-        ms.gravityLoads = sr.gravityLoads;
-        ms.g = Vec3(0.0, 0.0, 0.0);
-        ms.selfWeights.clear();
+        if (!sr.staticFallback) {
+            ms.tempProfiles = sr.tempProfiles;
+            ms.uniformTemp = sr.uniformTemp;
+            ms.elemTemps = sr.elemTemps;
+            ms.elemLoads = sr.elemLoads;
+            ms.gravityLoads = sr.gravityLoads;
+            ms.g = Vec3(0.0, 0.0, 0.0);
+            ms.selfWeights.clear();
+        }
         for (const auto& e : m.elements) {
             if (e.type != "BEAM" && e.type != "BEAM7") continue;
+            if (!stageHasActiveElement3D(sr, e.id)) continue;
             // 本阶段该梁是否激活：两端节点都得有转动自由度（6 自由度）才算。
             if (dm.safeDof(e.n1, 5) < 0 || dm.safeDof(e.n2, 5) < 0) continue;
             auto& r = env[e.id]; r.id = e.id;
@@ -4348,6 +4396,28 @@ inline LaneImpact3D resolveLaneImpact3D(const Model3D& mc, const SparseMat3D* Kt
 inline std::vector<StageLiveEnvelope3D> compute3DStageLiveEnvelope(
     const Model3D& m, const Model3D::Influence3D& spec) {
     std::vector<StageLiveEnvelope3D> out;
+    auto evalOne = [&](const Model3D& mc) {
+        double maxAll = -1e300, minAll = 1e300;
+        // 位移包络不计冲击：JTG D60-2015 表 4.3.2 的挠度限值针对汽车荷载
+        // 本身（不计冲击），冲击系数只放大内力（承载力组合）。故这里把
+        // lane.impact 压成 1.0，横向折减/偏载增大仍保留。基频也不用算。
+        for (const auto& lane : m.lanes) {
+            Model3D::Lane3D laneUse = lane;
+            laneUse.impact = 1.0;
+            auto eta = compute3DInfluence(mc, spec, lane);
+            auto env = envelope3DFromInfluence(mc, laneUse, eta);
+            maxAll = std::max(maxAll, env.first);
+            minAll = std::min(minAll, env.second);
+        }
+        return std::pair<double, double>{maxAll, minAll};
+    };
+    if (m.stages.empty()) {
+        Model3D mc = m;
+        constrainDisconnected3D(mc);
+        const auto [mx, mn] = evalOne(mc);
+        out.push_back({1, mx, mn});
+        return out;
+    }
     std::vector<char> active(m.elements.size(),0);
     for (const auto& st : m.stages) {
         for (int id : st.activate)
@@ -4360,18 +4430,8 @@ inline std::vector<StageLiveEnvelope3D> compute3DStageLiveEnvelope(
         for (std::size_t i=0;i<m.elements.size();++i) if(active[i]) mc.elements.push_back(m.elements[i]);
         constrainDisconnected3D(mc);
 
-        double maxAll=-1e300,minAll=1e300;
-        // 位移包络不计冲击：JTG D60-2015 表 4.3.2 的挠度限值针对汽车荷载
-        // 本身（不计冲击），冲击系数只放大内力（承载力组合）。故这里把
-        // lane.impact 压成 1.0，横向折减/偏载增大仍保留。基频也不用算。
-        for(const auto& lane:m.lanes){
-            Model3D::Lane3D laneUse = lane;
-            laneUse.impact = 1.0;
-            auto eta=compute3DInfluence(mc,spec,lane);
-            auto env=envelope3DFromInfluence(mc,laneUse,eta);
-            maxAll=std::max(maxAll,env.first); minAll=std::min(minAll,env.second);
-        }
-        out.push_back({st.id,maxAll,minAll});
+        const auto [mx, mn] = evalOne(mc);
+        out.push_back({st.id, mx, mn});
     }
     return out;
 }
@@ -4417,15 +4477,18 @@ inline std::vector<BeamEndForces3D> compute3DFinalStageBeamForces(
     for (const auto& sr : stages) {
         const DofMap3D& dm = sr.dm;                       // 每阶段必用自己的映射
         Model3D ms = m;
-        ms.tempProfiles = sr.tempProfiles;
-        ms.uniformTemp = sr.uniformTemp;
-        ms.elemTemps = sr.elemTemps;
-        ms.elemLoads = sr.elemLoads;
-        ms.gravityLoads = sr.gravityLoads;
-        ms.g = Vec3(0.0, 0.0, 0.0);
-        ms.selfWeights.clear();
+        if (!sr.staticFallback) {
+            ms.tempProfiles = sr.tempProfiles;
+            ms.uniformTemp = sr.uniformTemp;
+            ms.elemTemps = sr.elemTemps;
+            ms.elemLoads = sr.elemLoads;
+            ms.gravityLoads = sr.gravityLoads;
+            ms.g = Vec3(0.0, 0.0, 0.0);
+            ms.selfWeights.clear();
+        }
         for (const auto& e : m.elements) {
             if (e.type != "BEAM" && e.type != "BEAM7") continue;
+            if (!stageHasActiveElement3D(sr, e.id)) continue;
             // 该阶段此单元尚未接入（节点自由度不存在）→ 本阶段无贡献
             if (dm.safeDof(e.n1, 5) < 0 || dm.safeDof(e.n2, 5) < 0) continue;
             const bool is7 = (e.type == "BEAM7");
@@ -4575,7 +4638,7 @@ inline Model3D finalStageBucklingModel3D(const Model3D& m) {
 inline std::vector<LiveBeamEnvelope3D> compute3DLiveBeamEnvelope(
     const Model3D& m, LaneImpact3D* impactOut = nullptr) {
     std::vector<LiveBeamEnvelope3D> out;
-    if (m.lanes.empty() || m.stages.empty()) return out;
+    if (m.lanes.empty()) return out;
 
     const Model3D mc = finalStageModel3D(m);
 
@@ -4649,7 +4712,7 @@ inline std::vector<LiveBeamEnvelope3D> compute3DLiveBeamEnvelope(
 
 inline LiveBeamStateData3D compute3DLiveBeamStateInfluences(const Model3D& m) {
     LiveBeamStateData3D out;
-    if (m.lanes.empty() || m.stages.empty()) return out;
+    if (m.lanes.empty()) return out;
     const Model3D mc = finalStageModel3D(m);
     std::vector<const Element3D*> tgt;
     for (const auto& e : mc.elements)
