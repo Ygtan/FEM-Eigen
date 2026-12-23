@@ -5,6 +5,12 @@
 
 当前已支持：
 
+> **2026-12-23 `example_3d_grillage` CLI 异常受控返回**：主体抽为
+> `runGrillage()`，`main()` 调用 `setupConsoleUTF8()` 并捕获 `std::exception`/
+> 未知异常，stderr 输出 `错误: ...`、退出码 1，不再让任意模型校验或求解异常在
+> Windows 上升级为 `abort()`/程序异常窗口。摘要文件打开失败也显式抛错；有效模型
+> 输出不变。新增 CTest `example_3d_grillage_cli_error`（缺文件/坏节点两个负例，
+> 要求 10 s 内受控返回）。
 > **2026-12-21 3D 线性阶段单元分布荷载与按单元卸荷**：`fem_3d.hpp` 新增
 > `*STAGE_ELEMENT_LOAD <阶段号> ELEM=<单元/区间/列表> DIR=<GX/GY/GZ/LX/LY/LZ> Q1= Q2=`
 > 与 `*STAGE_UNLOAD ELEM=<...>`（与 NODE/DOF 互斥）；每阶段先按单元移除此前累计阶段分布荷载

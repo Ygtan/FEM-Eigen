@@ -2,6 +2,24 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-23（`example_3d_grillage` CLI 异常受控返回）
+
+### 未捕获 C++ 异常导致 Windows `abort()` / 上层超时的修复
+
+- 根因：`example_3d_grillage.cpp::main()` 原先没有顶层 try/catch。
+  `readModel3D()`、阶段/释放校验、矩阵奇异及模态/屈曲/活载路径抛出的任意
+  `std::runtime_error` 都会越过 `main()`，在 Windows 上触发 `std::terminate`/
+  `abort()` 并出现“程序异常/已停止工作”或阻塞到 BridgeStudio 超时。
+  `example_mixed`、`cable_solver`、`example_3d_report`、`example_3d_stage_nl`
+  均已有顶层捕获，因此异常只集中在该入口。
+- 修复：主体抽为 `runGrillage()`；`main()` 先调用 `setupConsoleUTF8()`，统一
+  捕获 `std::exception` 与未知异常，向 stderr 输出 `错误: ...` 后返回退出码 1。
+  摘要文件无法打开时显式抛出 `runtime_error`。有效模型的求解顺序、数值与摘要
+  内容保持不变。
+- 回归：新增 CTest `example_3d_grillage_cli_error`
+  (`tests/check_grillage_cli_error.cmake`)，以不存在输入和坏节点 `.dat` 两个负例
+  断言 10 s 内返回 1 且 stderr 非空；修复前缺文件输入在 15 s 内未返回。
+
 ## 2026-12-22（3D 非阶段静力模型经阶段主链输出回退）
 
 ### 无 `*STAGE` 顶层荷载经 `example_3d_grillage` / `solveModel3DStages`

@@ -2,13 +2,14 @@
 #include "modal_output_3d.hpp"
 #include "buckling_output_3d.hpp"
 
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 
 using namespace fem;
 
-int main(int argc, char** argv) {
+static int runGrillage(int argc, char** argv) {
     std::string path = "bridge_3d_grillage.dat";
     if (argc > 1) path = argv[1];
     bool liveStateInfluence = false;
@@ -24,7 +25,10 @@ int main(int argc, char** argv) {
     auto stages = solveModel3DStages(m);
     auto dispEnv = compute3DDisplacementEnvelope(m, stages);
     auto beamEnv = compute3DBeamEnvelope(m, stages);
-    std::ofstream out(path.substr(0,path.rfind(".dat"))+"_summary.txt");
+    const std::string summaryPath =
+        path.substr(0, path.rfind(".dat")) + "_summary.txt";
+    std::ofstream out(summaryPath);
+    if (!out) throw std::runtime_error("无法写出三维结果摘要: " + summaryPath);
     out << "stage displacement envelope\n";
     for (auto& e : dispEnv)
         out << "N" << e.node << " dof" << e.dof << " min=" << e.minVal << " max=" << e.maxVal << "\n";
@@ -306,6 +310,19 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::cout << "summary written: " << path.substr(0,path.rfind(".dat"))+"_summary.txt" << "\n";
+    std::cout << "summary written: " << summaryPath << "\n";
     return 0;
+}
+
+int main(int argc, char** argv) {
+    setupConsoleUTF8();
+    try {
+        return runGrillage(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "错误: " << e.what() << "\n";
+        return 1;
+    } catch (...) {
+        std::cerr << "错误: 未知异常\n";
+        return 1;
+    }
 }

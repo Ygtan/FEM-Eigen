@@ -68,6 +68,11 @@ cmake --build build -j8
 仍只接受阶段荷载段，混用顶层分布/重力/自重/温度会显式报错；顶层 `*CLOAD` 仅保留
 给单阶段一次成桥模型与线性报告器共用的双写通道，不会被阶段求解器重复叠加。
 
+`example_3d_grillage.exe` 的入口已统一捕获 C++ 异常：输入缺失、节点引用错误、
+矩阵奇异或阶段校验失败时，会在 stderr 输出 `错误: ...` 并以退出码 1 正常结束，
+不会再因未捕获异常触发 Windows `abort()`/程序异常窗口。BridgeStudio 会把该 stderr
+显示为求解错误，并在失败作业目录保留 `status=failed` 的 `run_manifest.json`。
+
 ### 2.3 回归测试
 
 ```powershell

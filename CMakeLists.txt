@@ -798,6 +798,14 @@ fem_add_executable(example_3d_influence_surface example_3d_influence_surface.cpp
 fem_add_executable(example_3d_stage_live example_3d_stage_live.cpp)
 fem_add_executable(example_3d_beam_live example_3d_beam_live.cpp)
 fem_add_executable(example_3d_grillage example_3d_grillage.cpp)
+add_test(NAME example_3d_grillage_cli_error
+         COMMAND ${CMAKE_COMMAND}
+                 -DEXE=$<TARGET_FILE:example_3d_grillage>
+                 -DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_grillage_cli_error.cmake)
+set_tests_properties(example_3d_grillage_cli_error PROPERTIES
+    TIMEOUT 20
+    LABELS "regression")
 fem_add_executable(example_solvers example_solvers.cpp)
 fem_link_cholmod(example_solvers)
 fem_add_executable(example_amgcl example_amgcl.cpp)
