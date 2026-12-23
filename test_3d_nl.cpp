@@ -940,7 +940,7 @@ void testCableLiveInfluence() {
         const int d = dm.safeDof(c.node, c.dof - 1);
         if (d >= 0) isC[d] = 1;
     }
-    const Factorization3D fac(tan.K);
+    const Factorization3D fac(tan.K, SolverType::SimplicialLDLT, false);
 
     auto ext = [](const BeamEndForces& f, const Element3D&) { return f.My; };
     const std::vector<double> etaTan =

@@ -1213,7 +1213,7 @@ inline NonlinearResult3D solveModel3DNonlinear(const Model3D& m,
             // 省掉重复的符号分解与列排序（大模型上通常是 factorize 的大头）。
             const bool didRefactor = !fac || patChanged || !opt.reuseFactorization;
             if (didRefactor) {
-                fac.reset(new Factorization3D(K, opt.solver));
+                fac.reset(new Factorization3D(K, opt.solver, false));
                 patChanged = false;
                 ++out.trace.refactorizations;
             } else {
@@ -1373,7 +1373,7 @@ inline CableSensitivity3D cableSensitivity3D(const Model3D& m, const DofMap3D& d
         s.D(k) = (cableTensionFromChord(Ln, L0 + h, EA, e->w, Lh)
                   - cableTensionFromChord(Ln, L0 - h, EA, e->w, Lh)) / (2.0 * h);
     }
-    Factorization3D fac(tan.K);
+    Factorization3D fac(tan.K, SolverType::SimplicialLDLT, false);
     s.W = fac.solveMulti(s.B);
     for (int d = 0; d < nd; ++d) if (!isT[d]) s.W.row(d).setZero();
     s.M = Eigen::MatrixXd::Identity(nc, nc) - s.Kc.asDiagonal() * (s.B.transpose() * s.W);
@@ -1568,7 +1568,7 @@ inline ShapeSensitivityResult3D computeShapeSensitivity3D(
     out.kShapeMax = out.Kshape.cwiseAbs().maxCoeff();
 
     // 一次分解 + nt 次回代；约束行因 K_shape 清零而解出 0。
-    Factorization3D fac(tan.K);
+    Factorization3D fac(tan.K, SolverType::SimplicialLDLT, false);
     const Eigen::MatrixXd Gcol = -fac.solveMulti(out.Kshape);   // nd×nt = du/dX
     out.Gfull = Eigen::MatrixXd(nt, nt);
     for (int i = 0; i < nt; ++i)
@@ -2135,7 +2135,7 @@ inline std::vector<double> cableTensionsMinBendingEnergy(const Model3D& m,
     }
 
     // ---- 柔度矩阵：一次分解 + (nc+1) 次回代 ----
-    Factorization3D fac(K);
+    Factorization3D fac(K, SolverType::SimplicialLDLT, false);
 
     // 裸结构稳定性自检：最小弯曲能量法的前提是"去掉索后结构仍稳定"。
     // 这在索承体系里并非自动成立——若主梁的竖向支承全由索提供（纯索承、
@@ -3448,7 +3448,7 @@ inline void fillTangentGirderLive(const Model3D& mc, const NLTangent3D& tangent,
     std::vector<char> isC(tangent.K.rows(), 0);
     for (int d : tangent.cdofs)
         if (d >= 0 && d < static_cast<int>(isC.size())) isC[d] = 1;
-    const Factorization3D fac(tangent.K);
+    const Factorization3D fac(tangent.K, SolverType::SimplicialLDLT, false);
     const DofMap3D dm = buildDofMap3D(mc);
     bool wantAuto = false;
     for (const auto& lane : mc.lanes)

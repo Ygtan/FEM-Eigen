@@ -974,6 +974,9 @@ Model2D readModel2D(const std::string& path) {
     std::string section;
     Model2D::Element legacyTemplate; // 旧式 *ELEMENT 段的内联模板
     int activeType = 0, activeMat = 0, activeReal = 0;
+    // 输入身份守卫：与 3D readModel3D 对齐。重复节点后写会静默覆盖坐标、
+    // 重复单元号会静默叠加刚度，两者都改变结果却仍以退出码 0 结束。
+    std::unordered_set<int> seenNodes, seenElements;
 
     for (const std::string& line : lines) {
         const std::string t = detail::trim(line);
@@ -1031,6 +1034,9 @@ Model2D readModel2D(const std::string& path) {
                         throw std::runtime_error("梁单元缺少 WT/WB（截面抵抗矩，应力计算必需）");
                     if (isAxial(e.type) && e.A <= 0.0)
                         throw std::runtime_error("桁架/索/压杆单元缺少实常数 A");
+                    if (!seenElements.insert(eid).second)
+                        throw std::runtime_error("*EN 重复单元编号 " + std::to_string(eid)
+                            + "；同一编号不能让程序静默叠加刚度");
                     m.elements.push_back(e);
                 }
                 continue;
@@ -1223,6 +1229,12 @@ Model2D readModel2D(const std::string& path) {
             double x = 0.0, y = 0.0;
             if (!(ss >> id >> x >> y))
                 throw std::runtime_error("NODE 行格式错误: " + t);
+            if (!std::isfinite(x) || !std::isfinite(y))
+                throw std::runtime_error("*NODE 节点 " + std::to_string(id)
+                    + " 含非有限坐标");
+            if (!seenNodes.insert(id).second)
+                throw std::runtime_error("*NODE 重复节点编号 " + std::to_string(id)
+                    + "；后定义曾会静默覆盖前定义");
             m.nodes[id] = {x, y};
         } else if (section == "*ELEMENT") {
             int eid = 0, a = 0, b = 0;
@@ -1237,6 +1249,9 @@ Model2D readModel2D(const std::string& path) {
                 throw std::runtime_error("旧式 *ELEMENT：梁单元缺少 WT/WB（截面抵抗矩，应力计算必需）");
             if (isAxial(e.type) && e.A <= 0.0)
                 throw std::runtime_error("旧式 *ELEMENT：桁架/索/压杆单元缺少 A");
+            if (!seenElements.insert(eid).second)
+                throw std::runtime_error("*ELEMENT 重复单元编号 " + std::to_string(eid)
+                    + "；同一编号不能让程序静默叠加刚度");
             m.elements.push_back(e);
         } else if (section == "*ET") {
             int id = 0;

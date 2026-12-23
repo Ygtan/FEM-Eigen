@@ -23,6 +23,9 @@ static int runGrillage(int argc, char** argv) {
         }
     }
     Model3D m = readModel3D(path);
+    // 每次求解重置诊断：实际后端、是否回退、回退原因与最大相对残差写进结果
+    // 摘要，避免"结果文件看不出 LDLT 是否回退 / 残差多大"。
+    lastSolveDiagnostics3D() = SolveDiagnostics3D{};
     auto stages = solveModel3DStages(m);
     auto dispEnv = compute3DDisplacementEnvelope(m, stages);
     auto beamEnv = compute3DBeamEnvelope(m, stages);
@@ -30,6 +33,18 @@ static int runGrillage(int argc, char** argv) {
         path.substr(0, path.rfind(".dat")) + "_summary.txt";
     std::ofstream out(summaryPath);
     if (!out) throw std::runtime_error("无法写出三维结果摘要: " + summaryPath);
+    {
+        const auto& sd = lastSolveDiagnostics3D();
+        const std::streamsize oldPrec = out.precision();
+        out << "solver info\n"
+            << "backend=" << sd.backend
+            << " fallback=" << (sd.fellBack ? 1 : 0)
+            << " residual=" << std::setprecision(6) << sd.relativeResidual
+            << " solves=" << sd.solves << "\n";
+        if (sd.fellBack)
+            out << "fallback_reason=" << sd.fallbackReason << "\n";
+        out.precision(oldPrec);
+    }
     out << "stage displacement envelope\n";
     for (auto& e : dispEnv)
         out << "N" << e.node << " dof" << e.dof << " min=" << e.minVal << " max=" << e.maxVal << "\n";

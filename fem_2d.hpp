@@ -579,6 +579,11 @@ inline std::string substituteLoopVar(const std::string& line, const std::string&
     return out;
 }
 
+// *DO 展开上限：损坏的起止值（如 *DO I 1 1000000000）会在此前把内存吃光，
+// 因此与 3D 读取器一致显式失败，不靠操作系统 OOM 收场。
+inline constexpr long long MAX_DO_ITERATIONS = 100000;
+inline constexpr std::size_t MAX_EXPANDED_LINES = 200000;
+
 // 递归展开 *FILL 与 *DO...*ENDDO。
 inline void expandLines(const std::vector<std::string>& lines, std::size_t& idx,
                         std::size_t end, std::vector<std::string>& out,
@@ -610,9 +615,17 @@ inline void expandLines(const std::vector<std::string>& lines, std::size_t& idx,
             }
             if (depth != 0) throw std::runtime_error("*DO 缺少匹配的 *ENDDO");
 
+            long long iters = 0;
             for (int v = start; (step > 0 ? v <= endv : v >= endv); v += step) {
-                for (std::size_t k = bodyStart; k < bodyEnd; ++k)
+                if (++iters > MAX_DO_ITERATIONS)
+                    throw std::runtime_error("*DO 展开次数超过上限 "
+                        + std::to_string(MAX_DO_ITERATIONS) + ": " + t);
+                for (std::size_t k = bodyStart; k < bodyEnd; ++k) {
                     out.push_back(substituteLoopVar(lines[k], var, v));
+                    if (out.size() > MAX_EXPANDED_LINES)
+                        throw std::runtime_error("输入宏展开行数超过上限 "
+                            + std::to_string(MAX_EXPANDED_LINES));
+                }
             }
             idx = bodyEnd + 1; // 跳过 *ENDDO
         } else if (up.rfind("*FILL", 0) == 0 &&

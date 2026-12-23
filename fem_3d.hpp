@@ -980,13 +980,61 @@ struct Assembled3D {
     std::vector<char> isConstrained;
 };
 
+// 一次三维线性求解的诊断元数据：实际后端、是否回退、回退原因、最大相对残差。
+// 供结果文件写出，避免"结果看不出 LDLT 是否回退 / 残差多大"这类黑箱。
+struct SolveDiagnostics3D {
+    std::string backend = "SimplicialLDLT";
+    bool fellBack = false;
+    std::string fallbackReason;
+    double relativeResidual = 0.0;
+    long long solves = 0;
+};
+
+inline SolveDiagnostics3D& lastSolveDiagnostics3D() {
+    static SolveDiagnostics3D d;
+    return d;
+}
+
+inline double linearResidual3D(const SparseMat3D& K,
+                               const Eigen::VectorXd& b,
+                               const Eigen::VectorXd& x) {
+    const double fNorm = std::max(1.0, b.norm());
+    return (K * x - b).norm() / fNorm;
+}
+
+// 残差分两级：明显错误直接抛异常；中等残差只警告——
+// 细长梁单元链的条件数按 ~N⁴ 增长，残差 1e-5 量级属于模型本身病态，
+// 并不是求解错误，不应因此中断计算。
+// 一次求解与 Factorization3D 复用回代必须走同一道守卫，不能只查 NaN/Inf。
+inline double solveRelativeResidual3D(const SparseMat3D& K,
+                                      const Eigen::VectorXd& b,
+                                      const Eigen::VectorXd& x) {
+    const double rel = linearResidual3D(K, b, x);
+    if (rel > 1e-3)
+        throw std::runtime_error("三维求解：相对残差过大 (" + std::to_string(rel) +
+                                 ")，矩阵可能奇异或约束不足");
+    if (rel > 1e-6)
+        std::cerr << "[警告] 三维求解相对残差 " << rel
+                  << "：模型可能病态（细长梁单元过多或刚度比悬殊）\n";
+    return rel;
+}
+
+inline void recordSolveDiagnostics3D(const char* backend, bool fellBack,
+                                     const std::string& reason, double rel) {
+    auto& d = lastSolveDiagnostics3D();
+    d.backend = backend;
+    d.fellBack = fellBack;
+    d.fallbackReason = reason;
+    d.relativeResidual = std::max(d.relativeResidual, rel);
+    ++d.solves;
+}
+
 // 稀疏直接法求解。首选 SimplicialLDLT（对称正定），失败时回退 SparseLU。
 // 旧实现把稀疏矩阵转成 Eigen::MatrixXd 后用 FullPivLU 稠密求解，
 // 内存 O(n²)、时间 O(n³)：6000 自由度需 288 MB，是三维分析的规模天花板。
 inline Eigen::VectorXd solveSparse3D(const SparseMat3D& K, const Eigen::VectorXd& F) {
-    const double fNorm = std::max(1.0, F.norm());
-
     Eigen::VectorXd U;
+    bool usedLu = false;
     Eigen::SimplicialLDLT<SparseMat3D> ldlt;
     ldlt.compute(K);
     if (ldlt.info() == Eigen::Success) {
@@ -994,6 +1042,7 @@ inline Eigen::VectorXd solveSparse3D(const SparseMat3D& K, const Eigen::VectorXd
         if (ldlt.info() != Eigen::Success || !U.allFinite()) U.resize(0);
     }
     if (U.size() == 0) {
+        usedLu = true;
         Eigen::SparseLU<SparseMat3D, Eigen::COLAMDOrdering<int>> lu;
         lu.compute(K);
         if (lu.info() != Eigen::Success)
@@ -1003,16 +1052,9 @@ inline Eigen::VectorXd solveSparse3D(const SparseMat3D& K, const Eigen::VectorXd
             throw std::runtime_error("三维求解失败：矩阵奇异，请检查约束是否充分");
     }
 
-    // 残差分两级：明显错误直接抛异常；中等残差只警告——
-    // 细长梁单元链的条件数按 ~N⁴ 增长，残差 1e-5 量级属于模型本身病态，
-    // 并不是求解错误，不应因此中断计算。
-    const double rel = (K * U - F).norm() / fNorm;
-    if (rel > 1e-3)
-        throw std::runtime_error("三维求解：相对残差过大 (" + std::to_string(rel) +
-                                 ")，矩阵可能奇异或约束不足");
-    if (rel > 1e-6)
-        std::cerr << "[警告] 三维求解相对残差 " << rel
-                  << "：模型可能病态（细长梁单元过多或刚度比悬殊）\n";
+    const double rel = solveRelativeResidual3D(K, F, U);
+    recordSolveDiagnostics3D(usedLu ? "SparseLU" : "SimplicialLDLT", usedLu,
+        usedLu ? "SimplicialLDLT 分解失败或解非有限，回退 SparseLU" : "", rel);
     return U;
 }
 
@@ -1025,15 +1067,22 @@ inline Eigen::VectorXd solveSparse3D(const SparseMat3D& K, const Eigen::VectorXd
 // （未装 SuiteSparse）或矩阵不适用时，这里会静默回退到 LDLT/ LU。
 class Factorization3D {
 public:
+    // enforceResidual=true（默认，线性/影响线/多右端项路径）：回代后走与
+    // solveSparse3D 同级的残差守卫。非线性 Newton 的试探切线可能病态，
+    // 由外层平衡残差与线搜索判收敛，构造时显式传 false 避免误中断。
     explicit Factorization3D(const SparseMat3D& K,
-                             SolverType type = SolverType::SimplicialLDLT) {
-        compute(K, type);
+                             SolverType type = SolverType::SimplicialLDLT,
+                             bool enforceResidual = true) {
+        compute(K, type, false, enforceResidual);
     }
 
     void compute(const SparseMat3D& K,
                  SolverType type = SolverType::SimplicialLDLT,
-                 bool allowFallback = false) {
+                 bool allowFallback = false,
+                 bool enforceResidual = true) {
+        enforceResidual_ = enforceResidual;
         n_ = static_cast<int>(K.rows());
+        K_ = K;                    // 回代残差守卫与一次求解同 K 同判据
         type_ = type;
         useCholmod_ = false;
         useLu_ = false;
@@ -1071,6 +1120,7 @@ public:
 
     // 结构不变、只有数值变化时只做数值分解，省掉重复的符号分解与排序。
     void refactorize(const SparseMat3D& K) {
+        K_ = K;
         if (!ok_) { compute(K, type_); return; }
         if (useCholmod_) { cholmod_.factorize(K); return; }
         if (useLu_) {
@@ -1108,13 +1158,38 @@ public:
         else             x = ldlt_.solve(b);
         if (!x.allFinite())
             throw std::runtime_error("三维求解失败：结果含 NaN/Inf，矩阵可能奇异");
+        const double rel = linearResidual3D(K_, b, x);
+        recordSolveDiagnostics3D(usedBackend(), fellBack(), fallbackReason_, rel);
+        if (enforceResidual_) {
+            if (rel > 1e-3)
+                throw std::runtime_error("三维求解：相对残差过大 ("
+                    + std::to_string(rel) + ")，矩阵可能奇异或约束不足");
+            if (rel > 1e-6)
+                std::cerr << "[警告] 三维求解相对残差 " << rel
+                          << "：模型可能病态（细长梁单元过多或刚度比悬殊）\n";
+        }
         return x;
     }
 
     // 多右端项：B 的每一列一个右端项，返回同尺寸解矩阵。
     // CHOLMOD 原生支持多右端项；Eigen 后端逐列回代。
     Eigen::MatrixXd solveMulti(const Eigen::MatrixXd& B) const {
-        if (useCholmod_) return cholmod_.solveMulti(B);
+        if (useCholmod_) {
+            Eigen::MatrixXd X = cholmod_.solveMulti(B);
+            double rel = 0.0;
+            for (int c = 0; c < static_cast<int>(B.cols()); ++c) {
+                if (!X.col(c).allFinite())
+                    throw std::runtime_error("三维求解失败：结果含 NaN/Inf，矩阵可能奇异");
+                const Eigen::VectorXd bc = B.col(c);
+                const Eigen::VectorXd xc = X.col(c);
+                rel = std::max(rel, linearResidual3D(K_, bc, xc));
+                if (enforceResidual_ && rel > 1e-3)
+                    throw std::runtime_error("三维求解：相对残差过大 ("
+                        + std::to_string(rel) + ")，矩阵可能奇异或约束不足");
+            }
+            recordSolveDiagnostics3D(usedBackend(), fellBack(), fallbackReason_, rel);
+            return X;
+        }
         Eigen::MatrixXd X(n_, B.cols());
         for (int c = 0; c < static_cast<int>(B.cols()); ++c)
             X.col(c) = solve(Eigen::VectorXd(B.col(c)));
@@ -1122,6 +1197,8 @@ public:
     }
 
 private:
+    SparseMat3D K_;
+    bool enforceResidual_ = true;
     Eigen::SimplicialLDLT<SparseMat3D> ldlt_;
     Eigen::SparseLU<SparseMat3D, Eigen::COLAMDOrdering<int>> lu_;
     ReusableSolver cholmod_{SolverType::CHOLMOD};
@@ -5252,19 +5329,21 @@ inline Model3D readModel3D(const std::string& path) {
                 std::istringstream ss(args);
                 std::string var;
                 long long a = 0, b = 0;
-                if (ss >> var >> a >> b) {
-                    loopOn = true; loopVar = var; loopBegin = a; loopEnd = b;
-                    loopBody.clear();
-                } else {
-                    std::cerr << "[警告] *DO 语法应为 *DO <变量> <起> <止>: " << line << "\n";
-                }
+                if (!(ss >> var >> a >> b))
+                    throw std::runtime_error("*DO 语法应为 *DO <变量> <起> <止>: " + line);
+                if (b < a)
+                    throw std::runtime_error("*DO 终止值小于起始值: " + line);
+                constexpr long long maxDoIterations = 100000;
+                if (b - a + 1 > maxDoIterations)
+                    throw std::runtime_error("*DO 展开次数超过上限 "
+                        + std::to_string(maxDoIterations) + ": " + line);
+                loopOn = true; loopVar = var; loopBegin = a; loopEnd = b;
+                loopBody.clear();
                 continue;
             }
             if (kw == "*ENDDO") {
-                if (!loopOn) {
-                    std::cerr << "[警告] 多余的 *ENDDO（无匹配的 *DO）\n";
-                    continue;
-                }
+                if (!loopOn)
+                    throw std::runtime_error("多余的 *ENDDO（无匹配的 *DO）");
                 // 重放循环体。*DO 只压缩"编号按等差排列"的规律段，体内常规只有
                 // *EN；出现别的关键字一律报错，不猜测语义——猜错就是静默少单元。
                 for (long long v = loopBegin; v <= loopEnd; ++v) {
@@ -5278,7 +5357,7 @@ inline Model3D readModel3D(const std::string& path) {
                         if (kw2 == "*EN")
                             parseElementLine(p2 == std::string::npos ? "" : body.substr(p2 + 1));
                         else
-                            std::cerr << "[警告] *DO 循环体只支持 *EN，忽略: " << body << "\n";
+                            throw std::runtime_error("*DO 循环体只支持 *EN，拒绝: " + body);
                     }
                 }
                 loopOn = false;
@@ -6490,6 +6569,8 @@ inline Model3D readModel3D(const std::string& path) {
             }
         }
     };
+    if (loopOn)
+        throw std::runtime_error("*DO 缺少匹配的 *ENDDO");
     validateProfiles(m.tempProfiles);
     for (const auto& st : m.stages) validateProfiles(st.tempProfiles);
     resolvePrestressLosses3D(m);

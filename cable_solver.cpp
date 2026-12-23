@@ -2053,7 +2053,7 @@ int main(int argc, char** argv) {
                     std::vector<char> isC(tangent.K.rows(), 0);
                     for (int d : tangent.cdofs)
                         if (d >= 0 && d < static_cast<int>(isC.size())) isC[d] = 1;
-                    const Factorization3D fac(tangent.K);
+                    const Factorization3D fac(tangent.K, SolverType::SimplicialLDLT, false);
 
                     // ---- 汽车冲击系数 μ（JTG D60，竖向一阶弯曲基频）----
                     // 索承体系基频必须用成桥态一致切线刚度（张紧索切线刚度

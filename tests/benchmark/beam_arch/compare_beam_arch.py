@@ -176,8 +176,9 @@ def main() -> int:
     m = re.search(r"BUILDERS: dict\[tuple\[str, str\], str\] = \{(.*?)\n\}",
                   md_py, re.S)
     entries = re.findall(r'^\s*\("([a-z_]+)", "[23]d"\):', m.group(1), re.M) if m else []
-    check("BUILDERS 仍 12 格 / 6 kind",
-          len(entries) == 12 and len(set(entries)) == 6,
+    # 第 77 批新增 beam7 建造器后为 13 格 / 7 kind；仍锁定不随本批继续扩张。
+    check("BUILDERS 仍 13 格 / 7 kind",
+          len(entries) == 13 and len(set(entries)) == 7,
           f"cells={len(entries)} kinds={len(set(entries))}")
     solver_py = (BS_ROOT / "solver_3d.py").read_text(encoding="utf-8")
     check("未新增梁拱专属求解键",

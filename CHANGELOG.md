@@ -2,6 +2,28 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-23（输入身份守卫 / *DO 上限 / 回代残差与求解诊断）
+
+- `fem_2d.cpp::readModel2D`：`*NODE` 拒绝重复节点编号与非有限坐标，`*EN` 与
+  旧式 `*ELEMENT` 拒绝重复单元编号，与 3D 输入守卫对齐（此前重复节点后写覆盖
+  坐标、重复单元叠加刚度且退出码 0）。
+- `fem_2d.hpp::expandLines`：2D `*DO` 增加展开次数上限 100000 / 行数上限
+  200000；`fem_3d.hpp` 的 `*DO` 语法错误、多余/缺失 `*ENDDO`、非法循环体改为
+  抛错并加同样次数上限，不再只写 stderr 警告后继续。
+- `fem_3d.hpp`：新增 `SolveDiagnostics3D` 与 `linearResidual3D` /
+  `solveRelativeResidual3D`，`Factorization3D::solve` / `solveMulti` 回代后与
+  一次求解走同级残差守卫；非线性 Newton 的试探切线由外层平衡残差判收敛，
+  构造时显式 `enforceResidual=false`。诊断记录实际后端、回退原因、最大相对
+  残差与回代次数。
+- `example_3d_grillage.cpp`：在 `<stem>_summary.txt` 顶部写出 `solver info`
+  段（backend / fallback / residual / solves / fallback_reason），既有段行序与
+  数值不变。
+- `test_input_guard_2d.cpp`（CTest `input_identity_and_macro_guard_2d`）与
+  `test_input_guard_3d.cpp`：补故障注入与残差守卫测试；CTest 57/57。
+  `tests/benchmark/beam_arch/compare_beam_arch.py` 的 BUILDERS 计数更新为
+  13 格 / 7 kind；`verify_temp_profile.result` 基线按温度剖面形心轴口径
+  （73fe292）重冻结。
+
 ## 2026-12-23（审核收口：温度剖面形心轴说明 / include / 测试目录隔离）
 
 - `temperature_profile.hpp`：明确热弯矩参考轴为 `*TEMP_SECTION` 宽度剖面形心
