@@ -2,6 +2,16 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 2026-12-23（审核收口：温度剖面形心轴说明 / include / 测试目录隔离）
+
+- `temperature_profile.hpp`：明确热弯矩参考轴为 `*TEMP_SECTION` 宽度剖面形心
+  `yc = H/2 - zc`（无剖面时退化为等效矩形、形心即几何中心 `H/2`，
+  与旧 400 中点积分实现等价）；`test_2d.cpp` 新增非对称宽度剖面 3 点闭式锚点
+  与「不等于绕几何中心 H/2」反例（2D 测试 221/221）。
+- `example_3d_grillage.cpp` 补 `#include <stdexcept>`（不依赖间接包含）。
+- `tests/check_grillage_cli_error.cmake` 改用 `${WORKDIR}/grillage_cli_error`
+  独立子目录，避免并行 ctest 争用固定文件名（CTest 通过）。
+
 ## 2026-12-23（`example_3d_grillage` CLI 异常受控返回）
 
 ### 未捕获 C++ 异常导致 Windows `abort()` / 上层超时的修复

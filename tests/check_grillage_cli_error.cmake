@@ -2,7 +2,10 @@ if(NOT DEFINED EXE OR NOT EXISTS "${EXE}")
     message(FATAL_ERROR "example_3d_grillage executable not found: ${EXE}")
 endif()
 
-set(_missing "${WORKDIR}/__missing_grillage_input__.dat")
+# 独立工作子目录：并行 ctest 下不与其他测试或同目录用例争用固定文件名。
+set(_testdir "${WORKDIR}/grillage_cli_error")
+file(MAKE_DIRECTORY "${_testdir}")
+set(_missing "${_testdir}/__missing_grillage_input__.dat")
 file(REMOVE "${_missing}")
 execute_process(
     COMMAND "${EXE}" "${_missing}"
@@ -18,7 +21,7 @@ if("${_err}" STREQUAL "")
     message(FATAL_ERROR "missing input: expected a readable stderr diagnostic")
 endif()
 
-set(_bad "${WORKDIR}/grillage_bad_node.dat")
+set(_bad "${_testdir}/grillage_bad_node.dat")
 file(WRITE "${_bad}" "*NODE\n1, 0, 0, 0\n2, 10, 0, 0\n*ELEMENT\n1, BEAM, 1, 1, 99, 0, 0, 0\n*ENDDATA\n")
 execute_process(
     COMMAND "${EXE}" "${_bad}"

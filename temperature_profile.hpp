@@ -11,6 +11,11 @@
 // 截面宽度剖面 *TEMP_SECTION 由 (z, width) 控制点给出；相邻同 z 点表示突变
 // （例如箱梁顶板在 z=tf 从全宽跳至两腹板宽）。若调用方未提供宽度剖面，
 // 退化为等效矩形宽度 b=A_sec/H（A_sec 为截面积，兼容历史 *TEMP_PROFILE 行为）。
+//
+// 弯矩参考轴：绕宽度剖面形心 yc = H/2 - zc（zc 为自顶面向下的形心深度）。
+// 无 *TEMP_SECTION 时退化为等效矩形、形心即几何中心 H/2，与历史 400 中点积分
+// 实现等价；有非对称 *TEMP_SECTION 时形心偏离 H/2，热弯矩按
+// M = Eα∫b(z)T(z)(y-yc)dz 取，使轴力作用线与形心一致、N/M 自平衡。
 
 #include <algorithm>
 #include <cmath>

@@ -764,6 +764,42 @@ void testTemperatureProfile() {
     const auto fr = elementForces2D(mr, rr.U).front();
     check("2D 无宽度剖面回退 A/H 等效矩形", -fr.N1,
           E_c * alpha * nRectInt, 2e-5);
+
+    // 非对称 *TEMP_SECTION：弯矩参考轴为宽度剖面形心 yc，而非几何中心 H/2。
+    const auto path_asym = std::filesystem::temp_directory_path()
+                         / ("fem_temp_profile_asym_2d_" + std::to_string(stamp) + ".dat");
+    {
+        std::ofstream out(path_asym);
+        out << "*NODE\n1 0 0\n2 10 0\n*ET\n1 BEAM\n*MP\n1 E=" << E_c
+            << " ALPX=" << alpha << " DENS=0\n*R\n1 A=" << A << " I=" << I
+            << " WT=" << W << " WB=" << W << " H=" << h
+            << "\n*TYPE,1\n*MAT,1\n*REAL,1\n*EN,1,1,2\n"
+               "*TEMP_SECTION\n1 0 8\n1 1.0 8\n1 1.0 0.8\n1 2.0 0.8\n"
+               "*BOUNDARY\n1 1-3 0\n2 1-3 0\n"
+               "*TEMP_PROFILE\nALL T1=14 T2=5.5 A=0.10 B=0.30 H=2.0\n*END\n";
+    }
+    Model2D ma = readModel2D(path_asym.string());
+    std::filesystem::remove(path_asym, ec);
+    // 宽度剖面形心深度 zc = (8*1*0.5 + 0.8*1*1.5) / (8 + 0.8) = 0.590909...
+    const double zc_ref = (bw * 1.0 * 0.5 + 2.0 * tw * 1.0 * 1.5) / (bw + 2.0 * tw);
+    double na = 0.0, ma_c = 0.0, ma_geo = 0.0;
+    for (int i = 0; i < nref; ++i) {
+        const double z = (i + 0.5) * dzr;
+        const double T = z <= 0.10 ? 14.0 + (5.5 - 14.0) * z / 0.10
+                                   : 5.5 * (0.30 - z) / 0.20;
+        const double w = z <= 1.0 ? bw : 2.0 * tw;
+        na += w * T * dzr;
+        ma_c += w * T * (zc_ref - z) * dzr;
+        ma_geo += w * T * (h / 2.0 - z) * dzr;
+    }
+    const ModelResult ra = solveModel2D(ma);
+    const auto fa = elementForces2D(ma, ra.U).front();
+    check("2D 非对称宽度剖面热轴力 = Eα∫b(z)T(z)dz",
+          -fa.N1, E_c * alpha * na, 2e-5);
+    check("2D 非对称宽度剖面热弯矩绕剖面形心 yc",
+          -fa.M1, E_c * alpha * ma_c, 2e-5);
+    check("2D 非对称宽度剖面热弯矩不等于绕几何中心 H/2 的参考值",
+          std::abs(E_c * alpha * (ma_geo - ma_c)) > 1e5, 1.0, 0.0);
 }
 
 void testUDLSignConvention() {
