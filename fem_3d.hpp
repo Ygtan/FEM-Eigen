@@ -366,6 +366,16 @@ struct Model3D {
     std::vector<ConstraintEquation> ces;
     double cePenalty = 1e12;   // CE 罚系数；<=0 时按 max(kdiag)*1e8 自适应
 
+    // ---- G22 opt-in：线性三维 CABLE 只受拉（受压退出）活动集迭代 ----
+    // 默认 false，全部既有 .dat / 结果逐位不变。打开后仅用于**无阶段静力**线性
+    // 求解：每次解出位移后检查激活 CABLE 轴力（拉为正），受压者退出刚度并重解，
+    // 直到无受压索或达到上限。该路径不做几何非线性、垂度或 Ernst 等效模量；
+    // 含 W= 垂度 / L0= 无应力索长 / *STAGE 的模型显式拒绝并路由到 cable_stayed。
+    bool cableTensionOnly = false;
+    int cableTensionOnlyMaxIter = 30;
+    double cableTensionOnlyTol = 0.0;   // 压力判据容差 N；默认 0（严格 N<0）
+    std::set<int> inactiveCables;       // 迭代中被置空的索单元号
+
     // ---- 3D 单元分布荷载 / 自重（与 fem_2d.hpp 的同类字段同构）----
     // 默认全空 / 全零：不含这些关键字的旧 .dat 结果与改造前逐位一致。
     // 特别注意 g 默认是 0，而 2D 的 gy 默认 -9.81；3D 必须显式写 *GRAVITY
@@ -988,6 +998,11 @@ struct SolveDiagnostics3D {
     std::string fallbackReason;
     double relativeResidual = 0.0;
     long long solves = 0;
+    // G22 opt-in 只受拉活动集迭代诊断；off 时摘要不写这些字段，逐位不变。
+    std::string tensionOnly = "off";
+    int tensionOnlyRounds = 0;
+    std::string tensionOnlyDeactivated;
+    double tensionOnlyMinActiveN = 0.0;
 };
 
 inline SolveDiagnostics3D& lastSolveDiagnostics3D() {
@@ -1543,6 +1558,8 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
     for (const auto& e : m.elements) {
         if (!m.nodes.count(e.n1) || !m.nodes.count(e.n2))
             throw std::runtime_error("单元 " + std::to_string(e.id) + " 引用了不存在的节点");
+        if (m.cableTensionOnly && e.type == "CABLE" && m.inactiveCables.count(e.id))
+            continue;   // G22：已退出只受拉索不进 K，也不施加其等效荷载
         const double Eeff = effectiveModulus3D(m, e);
         const std::vector<int> g = elementGdofs3D(a.dm, e);
 
@@ -1606,6 +1623,8 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
     // 单元分布荷载 / 自重的一致节点荷载（含固端力）。
     // 必须早于下面的 a.F0 = F 快照，否则支座反力 K0*U - F0 会漏掉这部分。
     for (const auto& e : m.elements) {
+        if (m.cableTensionOnly && e.type == "CABLE" && m.inactiveCables.count(e.id))
+            continue;
         const Eigen::VectorXd fe = elementEquivalentLoad3D(m, e);
         if (fe.cwiseAbs().maxCoeff() == 0.0) continue;
         const std::vector<int> g = elementGdofs3D(a.dm, e);
@@ -1628,6 +1647,8 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
 
     // 初应变 / 收缩等效节点荷载
     for (const auto& e : m.elements) {
+        if (m.cableTensionOnly && e.type == "CABLE" && m.inactiveCables.count(e.id))
+            continue;
         const double ecs = m.shrinkageEcs + e.ecs;
         if (e.istrn == 0.0 && ecs == 0.0) continue;
         const Vec3 d = m.nodes.at(e.n2) - m.nodes.at(e.n1);
@@ -1777,9 +1798,82 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
     return a;
 }
 
+// 线性 CABLE 轴力（拉为正）：与 compute3DStageEnvelope 的轴向内力同口径，
+// 只是把位移换成给定向量，供只受拉活动集迭代判定受压退出。
+inline double cableAxialForce3D(const Model3D& m, const Element3D& e,
+                                const Eigen::VectorXd& u, const DofMap3D& dm) {
+    const Vec3 d = m.nodes.at(e.n2) - m.nodes.at(e.n1);
+    const double L = std::max(d.norm(), 1e-12);
+    const Vec3 c = d / L;
+    const std::vector<int> g = elementGdofs3D(dm, e);
+    double dL = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const double u1 = g[k] >= 0 ? u(g[k]) : 0.0;
+        const double u2 = g[k + 3] >= 0 ? u(g[k + 3]) : 0.0;
+        dL += (u2 - u1) * c(k);
+    }
+    double thermalStrain = e.alpha * m.uniformTemp;
+    for (const auto& et : m.elemTemps)
+        if (et.elem == e.id && upperAscii3(et.kind) == "UNIFORM")
+            thermalStrain += e.alpha * et.dT;
+    const double Eeff = effectiveModulus3D(m, e);
+    return Eeff * e.A / L * dL - Eeff * e.A * thermalStrain;
+}
+
 inline std::vector<double> solveModel3D(const Model3D& m) {
-    const Assembled3D a = assembleModel3D(m);
-    return toStdVec(solveSparse3D(a.K, a.F));
+    if (!m.cableTensionOnly) {
+        const Assembled3D a = assembleModel3D(m);
+        return toStdVec(solveSparse3D(a.K, a.F));
+    }
+    // G22 opt-in：只受拉活动集迭代。每轮解出位移后把受压 CABLE 置空重解，
+    // 直到无新增受压索；单调删刚度，故不会震荡。压力容差默认 0（严格 N<0）。
+    Model3D mc = m;
+    mc.inactiveCables.clear();
+    auto& sd = lastSolveDiagnostics3D();
+    std::string status = "converged";
+    int rounds = 0;
+    Eigen::VectorXd u = Eigen::VectorXd::Zero(1);
+    const int maxIter = m.cableTensionOnlyMaxIter > 0 ? m.cableTensionOnlyMaxIter : 30;
+    try {
+        for (int it = 0; it <= maxIter; ++it) {
+            const Assembled3D a = assembleModel3D(mc);
+            u = solveSparse3D(a.K, a.F);
+            std::vector<int> compressed;
+            double minN = 0.0;
+            bool hasActive = false;
+            for (const auto& e : mc.elements) {
+                if (e.type != "CABLE" || mc.inactiveCables.count(e.id)) continue;
+                const double N = cableAxialForce3D(mc, e, u, a.dm);
+                if (!hasActive || N < minN) { minN = N; hasActive = true; }
+                if (N < -m.cableTensionOnlyTol) compressed.push_back(e.id);
+            }
+            rounds = it + 1;
+            sd.tensionOnlyMinActiveN = hasActive ? minN : 0.0;
+            if (compressed.empty()) break;
+            for (int id : compressed) mc.inactiveCables.insert(id);
+            if (it == maxIter) status = "max_iter";
+        }
+    } catch (const std::runtime_error& e) {
+        std::ostringstream ids;
+        bool first = true;
+        for (int id : mc.inactiveCables) {
+            if (!first) ids << ",";
+            ids << id; first = false;
+        }
+        throw std::runtime_error(
+            std::string("只受拉活动集迭代中结构失稳/零刚度：") + e.what() +
+            "；已退出受压索=[" + ids.str() + "]，请检查支座或改走 cable_stayed 共转列式内核");
+    }
+    std::ostringstream ids;
+    bool first = true;
+    for (int id : mc.inactiveCables) {
+        if (!first) ids << ",";
+        ids << id; first = false;
+    }
+    sd.tensionOnly = status;
+    sd.tensionOnlyRounds = rounds;
+    sd.tensionOnlyDeactivated = ids.str();
+    return toStdVec(u);
 }
 
 // ==================== 3D 模态 / 屈曲 ====================
@@ -1818,6 +1912,8 @@ inline SparseMat3D assembleStiffness3D(const Model3D& m, DofMap3D& dm,
     const int nd = dm.nDofs;
     std::vector<Eigen::Triplet<double>> trips;
     for (const auto& e : m.elements) {
+        if (m.cableTensionOnly && e.type == "CABLE" && m.inactiveCables.count(e.id))
+            continue;
         const double Eeff = effectiveModulus3D(m, e);
         const std::vector<int> g = elementGdofs3D(dm, e);
         if (e.type == "SPRING") {
@@ -2671,6 +2767,10 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                                                      double tensionTol = 1e-4) {
     validateBeamReleases3D(m);
     if (m.stages.empty()) return solveModel3DStaticAsStages3D(m);
+    if (m.cableTensionOnly)
+        throw std::runtime_error(
+            "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
+            "施工阶段张拉/成桥态请走 cable_stayed 共转列式内核（含只受拉+垂度）");
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
@@ -5456,6 +5556,27 @@ inline Model3D readModel3D(const std::string& path) {
                 section = "*PRESTRESS_LOSS";
                 continue;
             }
+            if (kw == "*CABLE_TENSION_ONLY") {
+                m.cableTensionOnly = true;
+                std::string args = (sep == std::string::npos) ? "" : line.substr(sep + 1);
+                std::replace(args.begin(), args.end(), ',', ' ');
+                std::istringstream as(args);
+                std::string kv;
+                while (as >> kv) {
+                    if (kv.rfind("MAX_ITER=", 0) == 0) {
+                        m.cableTensionOnlyMaxIter = std::stoi(kv.substr(9));
+                        if (m.cableTensionOnlyMaxIter <= 0 || m.cableTensionOnlyMaxIter > 200)
+                            throw std::runtime_error("*CABLE_TENSION_ONLY MAX_ITER 必须在 1~200");
+                    } else if (kv.rfind("TOL=", 0) == 0) {
+                        m.cableTensionOnlyTol = std::stod(kv.substr(4));
+                        if (!std::isfinite(m.cableTensionOnlyTol) || m.cableTensionOnlyTol < 0.0)
+                            throw std::runtime_error("*CABLE_TENSION_ONLY TOL 必须为非负有限值");
+                    } else {
+                        throw std::runtime_error("*CABLE_TENSION_ONLY 不支持字段: " + kv);
+                    }
+                }
+                continue;
+            }
             if (kw == "*CE_PARAMETER") {
                 std::string args = (sep == std::string::npos) ? "" : line.substr(sep + 1);
                 std::replace(args.begin(), args.end(), ',', ' ');
@@ -6582,6 +6703,24 @@ inline Model3D readModel3D(const std::string& path) {
         if (!hasK0)
             throw std::runtime_error(
                 "K0COUPLE=1 要求至少有一个 BEAM 单元给了 K0Y/K0Z，否则没有可耦合的 κ0");
+    }
+    if (m.cableTensionOnly) {
+        if (!m.stages.empty())
+            throw std::runtime_error(
+                "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
+                "施工阶段张拉/成桥态请走 cable_stayed 共转列式内核");
+        bool anyCable = false;
+        for (const auto& e : m.elements) {
+            if (e.type != "CABLE") continue;
+            anyCable = true;
+            if (e.w > 0.0 || e.L0 > 0.0)
+                throw std::runtime_error(
+                    "*CABLE_TENSION_ONLY 不接受带垂度 W= / 无应力索长 L0= 的 CABLE 单元 "
+                    + std::to_string(e.id) + "：线性只受拉路径无垂度/Ernst 等效模量，"
+                    "请走 cable_stayed 共转列式内核");
+        }
+        if (!anyCable)
+            throw std::runtime_error("*CABLE_TENSION_ONLY 要求模型至少含一根 CABLE 单元");
     }
 
     return m;

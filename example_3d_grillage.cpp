@@ -43,6 +43,13 @@ static int runGrillage(int argc, char** argv) {
             << " solves=" << sd.solves << "\n";
         if (sd.fellBack)
             out << "fallback_reason=" << sd.fallbackReason << "\n";
+        if (sd.tensionOnly != "off")
+            out << "tension_only=" << sd.tensionOnly
+                << " rounds=" << sd.tensionOnlyRounds
+                << " deactivated=" << (sd.tensionOnlyDeactivated.empty()
+                                       ? std::string("-") : sd.tensionOnlyDeactivated)
+                << " min_active_n=" << std::setprecision(6) << sd.tensionOnlyMinActiveN
+                << "\n";
         out.precision(oldPrec);
     }
     out << "stage displacement envelope\n";
