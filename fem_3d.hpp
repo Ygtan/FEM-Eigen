@@ -376,6 +376,12 @@ struct Model3D {
     double cableTensionOnlyTol = 0.0;   // 压力判据容差 N；默认 0（严格 N<0）
     std::set<int> inactiveCables;       // 迭代中被置空的索单元号
 
+    // ---- 地震等效静力荷载 opt-in：模态段追加 Mφ 惯性力向量 ----
+    // 默认 false，既有 .dat / 模态段 / 结果逐位不变。打开后 formatModalSection3D
+    // 在 S 行后追加 Q 行输出每阶每节点 Mφ 的 6 个自由度分量，供 BridgeStudio
+    // 按 p = ω²·q·Mφ 构造与 K/M 完全同源的等效静力地震荷载并并入设计组合。
+    bool seismicEquiv = false;
+
     // ---- 3D 单元分布荷载 / 自重（与 fem_2d.hpp 的同类字段同构）----
     // 默认全空 / 全零：不含这些关键字的旧 .dat 结果与改造前逐位一致。
     // 特别注意 g 默认是 0，而 2D 的 gy 默认 -9.81；3D 必须显式写 *GRAVITY
@@ -5575,6 +5581,10 @@ inline Model3D readModel3D(const std::string& path) {
                         throw std::runtime_error("*CABLE_TENSION_ONLY 不支持字段: " + kv);
                     }
                 }
+                continue;
+            }
+            if (kw == "*SEISMIC_EQUIV") {
+                m.seismicEquiv = true;
                 continue;
             }
             if (kw == "*CE_PARAMETER") {

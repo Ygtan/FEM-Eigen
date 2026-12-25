@@ -17,6 +17,9 @@
 //                                  有效参与质量 Γ_d²/(φ^T M φ)（kg）；
 //                                  mnorm = φ^T M φ，M-正交归一时 ≈ 1。
 //   S <i> <node> <ux> <uy> <uz>      该阶在该节点的三个平动分量（全局坐标系）
+//   Q <i> <node> <q1> ... <q6>       仅 *SEISMIC_EQUIV opt-in 时追加：该阶
+//                                   (M·φ) 在该节点 6 个自由度的分量。地震等效
+//                                   静力恢复力 p = ω²·q·Mφ 与 K/M 完全同源。
 //
 // 参与质量的定义：Γ_d = φ^T M r_d，r_d 为方向 d 的刚体平动向量（该方向所有
 // 平动自由度置 1，其余为 0）。有效参与质量 = Γ_d² / (φ^T M φ)。Σ 各阶
@@ -36,7 +39,8 @@ namespace fem {
 inline std::string formatModalSection3D(const DofMap3D& dm,
                                         const SparseMat3D& M,
                                         const ModalResult3D& modal,
-                                        const std::string& header) {
+                                        const std::string& header,
+                                        bool emitInertia = false) {
     std::ostringstream ss;
     ss << std::setprecision(10);
     ss << header << "\n";
@@ -90,6 +94,17 @@ inline std::string formatModalSection3D(const DofMap3D& dm,
             }
             ss << "S " << (i + 1) << " " << nid << " "
                << u[0] << " " << u[1] << " " << u[2] << "\n";
+            if (emitInertia) {
+                double q[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                for (int d = 0; d < 6; ++d) {
+                    const int gd = dm.safeDof(nid, d);
+                    if (gd >= 0 && gd < static_cast<int>(Mphi.size()))
+                        q[d] = Mphi[gd];
+                }
+                ss << "Q " << (i + 1) << " " << nid
+                   << " " << q[0] << " " << q[1] << " " << q[2]
+                   << " " << q[3] << " " << q[4] << " " << q[5] << "\n";
+            }
         }
     }
     return ss.str();

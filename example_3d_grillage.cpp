@@ -297,7 +297,8 @@ static int runGrillage(int argc, char** argv) {
                 if (modal.frequencies.empty())
                     out << modalErrorSection3D("modal", "no_free_dof");
                 else
-                    out << formatModalSection3D(dmM, Mm, modal, "modal");
+                    out << formatModalSection3D(dmM, Mm, modal, "modal",
+                                                m.seismicEquiv);
             } catch (const std::exception& e) {
                 out << modalErrorSection3D("modal", "solver_exception");
                 std::cerr << "[modal] " << e.what() << "\n";
