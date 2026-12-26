@@ -1046,6 +1046,27 @@ inline NonlinearResult3D solveModel3DNonlinear(const Model3D& m,
         if (d1 >= 0) Fext(d1) += half;
         if (d2 >= 0) Fext(d2) += half;
     }
+    // 单元机械等效节点荷载（opt-in，与线性内核 elementEquivalentLoad3D 同源）：
+    // 覆盖阶段分布荷载与阶段重力/自重；温度与 κ0 已由 crMakeElemData 通过
+    // istrnEff / k0y 作为初应变/初曲率计入内力侧，绝不能再进 Fext 重复施加。
+    // 按参考构形 p1/p2 冻结为保守外力（死荷载），小变形极限与线性内核逐项一致；
+    // 这些字段全空时整段早退，既有非线性算例逐位不变。
+    const bool hasMechEquivLoad = !m.elemLoads.empty() || !m.gravityLoads.empty()
+        || m.g.squaredNorm() > 0.0 || !m.selfWeights.empty();
+    if (hasMechEquivLoad) {
+        Model3D mEq = m;
+        mEq.uniformTemp = 0.0;
+        mEq.elemTemps.clear();
+        mEq.tempProfiles.clear();
+        for (auto& e : mEq.elements) { e.k0y = 0.0; e.k0z = 0.0; }
+        for (const auto& e : mEq.elements) {
+            const Eigen::VectorXd fe = elementEquivalentLoad3D(mEq, e);
+            if (fe.size() == 0 || fe.cwiseAbs().maxCoeff() == 0.0) continue;
+            const std::vector<int> g = elementGdofs3D(dm, e);
+            for (std::size_t r = 0; r < g.size() && r < static_cast<std::size_t>(fe.size()); ++r)
+                if (g[r] >= 0) Fext(g[r]) += fe(r);
+        }
+    }
 
     // ---- 约束方程 CE（索鞍顶推 opt-in，与线性内核 fem_3d.hpp 同数学）----
     // Π=½·p·(Σci·ui−b)² ⇒ 内力侧 Fint(d) += p·ck·(Σci·ui−b)，
@@ -2848,21 +2869,14 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
         if (!st.addedConstraints.empty() || !st.removedConstraints.empty())
             throw std::runtime_error(
                 "三维非线性倒拆暂不支持 *STAGE_BOUNDARY/*STAGE_UNBOUNDARY（阶段支座变换需按正装阶段输入）");
+    // 阶段分布荷载与重力/自重已由 buildStageCumulative3D / stageModelAt3D 逐阶段
+    // 累计为 elemLoadsAfter / gravityLoadsAfter，solveModel3DNonlinear 按参考构形
+    // 冻结为保守外力（与线性阶段同口径）。温度作用不可逆，倒拆仍显式拒绝。
     for (const auto& st : m.stages)
-        if (!st.elemLoads.empty() || !st.unloadElems.empty())
+        if (stageHasTemperature3D(st))
             throw std::runtime_error(
-                "三维非线性阶段暂不支持 *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM="
-                "（请使用线性阶段或折算为节点荷载）");
-    for (const auto& st : m.stages)
-        if (st.hasGravity || !st.selfWeights.empty())
-            throw std::runtime_error(
-                "三维非线性阶段暂不支持 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT"
-                "（请使用线性阶段或折算为节点荷载）");
-    for (const auto& st : m.stages)
-        if (st.hasUniformTemp || !st.elemTemps.empty())
-            throw std::runtime_error(
-                "三维非线性阶段暂不支持 *STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE"
-                "（温度作用需按正装阶段输入）");
+                "三维非线性倒拆暂不支持阶段温度（*STAGE_TEMP_PROFILE / "
+                "*STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE）；温度作用需按正装阶段输入");
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -2917,21 +2931,18 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
+    // 非线性阶段全量平衡：阶段分布荷载 / 重力自重 / 温度与节点荷载 loadSum 同口径
+    // 逐阶段累计，按参考构形冻结为保守外力（见 solveModel3DNonlinear 的 Fext）。
+    std::map<int, std::vector<Model3D::ElemLoad3D>> cumElemLoads;
+    std::vector<Model3D::GravityLoad3D> cumGravityLoads;
+    StageGravityState3D gravityState;
+    bool hasStageGravity = false;
     for (const auto& st : m.stages)
-        if (!st.elemLoads.empty() || !st.unloadElems.empty())
-            throw std::runtime_error(
-                "三维非线性阶段暂不支持 *STAGE_ELEMENT_LOAD / *STAGE_UNLOAD ELEM="
-                "（请使用线性阶段或折算为节点荷载）");
-    for (const auto& st : m.stages)
-        if (st.hasGravity || !st.selfWeights.empty())
-            throw std::runtime_error(
-                "三维非线性阶段暂不支持 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT"
-                "（请使用线性阶段或折算为节点荷载）");
-    for (const auto& st : m.stages)
-        if (st.hasUniformTemp || !st.elemTemps.empty())
-            throw std::runtime_error(
-                "三维非线性阶段暂不支持 *STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE"
-                "（请使用线性阶段）");
+        if (st.hasGravity || !st.selfWeights.empty()) { hasStageGravity = true; break; }
+    // 阶段温度按激活单元固化为共转列式的初应变 / 初曲率（与 crMakeElemData 的
+    // istrnEff / k0y 同源），避免后续新浇单元继承旧温度场，也避免进 Fext 重复施加。
+    std::map<int, double> cumThermalStrain;
+    std::map<int, double> cumThermalK0y;
     std::vector<char> active(m.elements.size(), 0);
     std::map<int, double> L0state;
     std::map<std::pair<int, int>, double> loadSum;
@@ -3003,10 +3014,101 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             if (!shrinkBirth.count(id))
                 shrinkBirth[id] = st.time > 0.0 ? st.time : m.creepT0;
         }
+        // 阶段重力/自重（与线性阶段 advanceStageGravity3D 同源）：
+        // 自动密度自重每单元只计一次，显式 *STAGE_SELF_WEIGHT 为本阶段增量。
+        if (hasStageGravity) {
+            const auto dg = advanceStageGravity3D(
+                m, active, st, gravityState,
+                "三维 *STAGE " + std::to_string(st.id));
+            cumGravityLoads.insert(cumGravityLoads.end(), dg.begin(), dg.end());
+        }
+        auto activeOf = [&](int eid) {
+            for (std::size_t i = 0; i < m.elements.size(); ++i)
+                if (m.elements[i].id == eid)
+                    return i < active.size() && active[i] != 0;
+            return false;
+        };
+        // *STAGE_UNLOAD ELEM= 先卸除此前累计的分布荷载，再加入本阶段新增项。
+        for (int eid : st.unloadElems) {
+            if (!activeOf(eid))
+                throw std::runtime_error(
+                    "三维 *STAGE_UNLOAD ELEM= 引用了本阶段未激活的单元 "
+                    + std::to_string(eid));
+            cumElemLoads.erase(eid);
+        }
+        for (const auto& el : normalizedStageElemLoads3D(st)) {
+            if (!activeOf(el.e1))
+                throw std::runtime_error(
+                    "三维 *STAGE_ELEMENT_LOAD 引用了本阶段未激活的单元 "
+                    + std::to_string(el.e1));
+            cumElemLoads[el.e1].push_back(el);
+        }
+        std::vector<Model3D::ElemLoad3D> cumElemLoadFlat;
+        for (const auto& [eid, lst] : cumElemLoads)
+            cumElemLoadFlat.insert(cumElemLoadFlat.end(), lst.begin(), lst.end());
+        // 阶段均匀 / 逐单元温度：按线性内核同式换算成共转列式的初应变与初曲率，
+        // 仅固化到本阶段已激活单元并跨阶段保留（均匀 α·ΔT，梯度 α·ΔT/h）。
+        if (st.hasUniformTemp) {
+            if (!std::isfinite(st.uniformTemp))
+                throw std::runtime_error("三维 *STAGE_TEMPERATURE 的 DT 必须为有限数");
+            if (st.uniformTemp != 0.0) {
+                for (std::size_t i = 0; i < m.elements.size(); ++i) {
+                    if (!active[i]) continue;
+                    const Element3D& e = m.elements[i];
+                    if (e.type == "BEAM7" && e.alpha != 0.0)
+                        throw std::runtime_error(
+                            "三维 *STAGE_TEMPERATURE 暂不支持 BEAM7 单元 "
+                            + std::to_string(e.id));
+                    if (e.alpha != 0.0)
+                        cumThermalStrain[e.id] += e.alpha * st.uniformTemp;
+                }
+            }
+        }
+        for (const auto& rawEt : st.elemTemps) {
+            const std::string kk = upperAscii3(rawEt.kind);
+            if (kk != "UNIFORM" && kk != "GRADIENT")
+                throw std::runtime_error(
+                    "三维 *STAGE_ELEMENT_TEMPERATURE 未知 KIND: " + rawEt.kind);
+            if (!std::isfinite(rawEt.dT))
+                throw std::runtime_error(
+                    "三维 *STAGE_ELEMENT_TEMPERATURE 的 DT 必须为有限数");
+            auto it = std::find_if(m.elements.begin(), m.elements.end(),
+                [&](const Element3D& e) { return e.id == rawEt.elem; });
+            if (it == m.elements.end())
+                throw std::runtime_error(
+                    "三维 *STAGE_ELEMENT_TEMPERATURE 引用了不存在的单元 "
+                    + std::to_string(rawEt.elem));
+            const std::size_t idx = static_cast<std::size_t>(
+                std::distance(m.elements.begin(), it));
+            if (idx >= active.size() || !active[idx])
+                throw std::runtime_error(
+                    "三维 *STAGE_ELEMENT_TEMPERATURE 引用了本阶段未激活的单元 "
+                    + std::to_string(rawEt.elem));
+            if (it->type != "BEAM" && it->type != "TRUSS" && it->type != "CABLE")
+                throw std::runtime_error(
+                    "三维 *STAGE_ELEMENT_TEMPERATURE 仅支持 BEAM/TRUSS/CABLE；单元 "
+                    + std::to_string(rawEt.elem) + " 是 " + it->type);
+            if (kk == "GRADIENT") {
+                if (it->type != "BEAM")
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的 GRADIENT 只支持 BEAM 单元；单元 "
+                        + std::to_string(rawEt.elem) + " 是 " + it->type);
+                if (!(it->h > 0.0))
+                    throw std::runtime_error(
+                        "三维 *STAGE_ELEMENT_TEMPERATURE 的 GRADIENT 需要梁高 H；单元 "
+                        + std::to_string(rawEt.elem));
+                if (it->alpha != 0.0)
+                    cumThermalK0y[rawEt.elem] += it->alpha * rawEt.dT / it->h;
+            } else if (it->alpha != 0.0) {
+                cumThermalStrain[rawEt.elem] += it->alpha * rawEt.dT;
+            }
+        }
 
         Model3D mc;
         mc.nodes = m.nodes;
         mc.constraints = stageConstraints3D(m, st, false);
+        mc.elemLoads = cumElemLoadFlat;
+        mc.gravityLoads = cumGravityLoads;
         // ---- 分级顶推 opt-in：复制全局 CE，并把历阶段 δ 累加为累计 Δ ----
         mc.ces = m.ces;
         mc.cePenalty = m.cePenalty;
@@ -3087,6 +3189,14 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
             }
             mc.tempProfiles = tempKeep;
             mc.tempSectionWidths = m.tempSectionWidths;
+        }
+        // 阶段温度固化为共转列式的初应变 / 初曲率（作用在 mc.elements 上，
+        // 与 crMakeElemData 的 istrnEff / k0y 同源，不再进 Fext）。
+        for (auto& e : mc.elements) {
+            auto itS = cumThermalStrain.find(e.id);
+            if (itS != cumThermalStrain.end()) e.istrn += itS->second;
+            auto itK = cumThermalK0y.find(e.id);
+            if (itK != cumThermalK0y.end()) e.k0y += itK->second;
         }
         for (const auto& [eid, val] : st.unstrained) {
             if (val <= 0.0)

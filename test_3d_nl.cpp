@@ -1670,8 +1670,8 @@ void testNonlinearTemperatureProfile() {
     }
 }
 
-void testNonlinearStageElementLoadReject() {
-    std::printf("\n[非线性阶段分布荷载边界]\n");
+void testNonlinearStageElementLoad() {
+    std::printf("\n[非线性阶段分布荷载 + 单元卸荷]\n");
     Model3D m;
     m.nodes[1] = Vec3(0.0, 0.0, 0.0);
     m.nodes[2] = Vec3(10.0, 0.0, 0.0);
@@ -1685,33 +1685,43 @@ void testNonlinearStageElementLoadReject() {
     s.id = 1; s.activate = {1};
     s.elemLoads.push_back({1, 1, "GZ", -1000.0, -1000.0});
     m.stages = {s};
-    bool fwd = false, unload = false;
-    try { (void)solveModel3DStagesNonlinear(m); }
-    catch (const std::exception& err) {
-        fwd = std::string(err.what()).find("STAGE_ELEMENT_LOAD") != std::string::npos;
-    }
+
+    const double q = -1000.0, L = 10.0, EI = 3.0e10 * 1.0;
+    const double wExact = q * std::pow(L, 4) / (8.0 * EI);
+    const auto lin = solveModel3DStages(m);
+    const auto nl = solveModel3DStagesNonlinear(m);
+    const double wLin = lin[0].U[lin[0].dm.safeDof(2, 2)];
+    const double wNl = nl[0].u[nl[0].dm.safeDof(2, 2)];
+    const auto rel = [](double got, double exact) {
+        return std::abs(got - exact) / std::max(std::abs(exact), 1e-30);
+    };
+    check("共转阶段分布荷载：端挠度=qL⁴/(8EI)", rel(wNl, wExact), 0.0, 2e-4);
+    check("共转阶段分布荷载：与线性阶段同口径", rel(wNl, wLin), 0.0, 2e-4);
+
     Model3D mu = m;
     Model3D::Stage3D s2;
     s2.id = 2; s2.unloadElems.push_back(1);
     mu.stages.push_back(s2);
-    try { (void)solveModel3DStagesNonlinear(mu); }
-    catch (const std::exception& err) {
-        unload = std::string(err.what()).find("STAGE_UNLOAD ELEM") != std::string::npos;
-    }
-    check("非线性 3D 阶段显式拒绝 *STAGE_ELEMENT_LOAD 与 ELEM= 卸荷",
-          fwd && unload ? 1.0 : 0.0, 1.0, 0.0);
+    const auto nlu = solveModel3DStagesNonlinear(mu);
+    check("共转阶段 ELEM= 卸荷：全量平衡挠度归零",
+          std::abs(nlu[1].u[nlu[1].dm.safeDof(2, 2)]), 0.0, 1e-9);
     bool back = false;
-    try { (void)solveModel3DStagesBackwardNonlinear(m); }
-    catch (const std::exception&) { back = true; }
-    check("非线性 3D 倒拆显式拒绝阶段分布荷载",
-          back ? 1.0 : 0.0, 1.0, 0.0);
+    try { back = solveModel3DStagesBackwardNonlinear(m).size() == 1; }
+    catch (const std::exception&) {}
+    check("共转倒拆支持阶段分布荷载与 ELEM= 卸荷", back ? 1.0 : 0.0, 1.0, 0.0);
 }
 
-void testNonlinearStageGravityReject() {
-    std::printf("\n[非线性阶段重力/自重边界]\n");
+void testNonlinearStageGravity() {
+    std::printf("\n[非线性阶段重力/自重]\n");
+    const double g = 9.81, L = 10.0, EI = 3.0e10 * 1.0;
+    const double wExact = -(2500.0 * 0.25 * g) * std::pow(L, 4) / (8.0 * EI);
+    const auto rel = [](double got, double exact) {
+        return std::abs(got - exact) / std::max(std::abs(exact), 1e-30);
+    };
+
     Model3D m;
     m.nodes[1] = Vec3(0.0, 0.0, 0.0);
-    m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(L, 0.0, 0.0);
     Element3D e;
     e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
     e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
@@ -1720,69 +1730,79 @@ void testNonlinearStageGravityReject() {
     for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
     Model3D::Stage3D s;
     s.id = 1; s.activate = {1};
-    s.hasGravity = true; s.gravity = Vec3(0.0, 0.0, -9.81);
+    s.hasGravity = true; s.gravity = Vec3(0.0, 0.0, -g);
     m.stages = {s};
-    bool fwd = false;
-    try { (void)solveModel3DStagesNonlinear(m); }
-    catch (const std::exception& err) {
-        fwd = std::string(err.what()).find("STAGE_GRAVITY") != std::string::npos;
-    }
+    const auto lin = solveModel3DStages(m);
+    const auto nl = solveModel3DStagesNonlinear(m);
+    check("共转阶段 *STAGE_GRAVITY：端挠度=wL⁴/(8EI)",
+          rel(nl[0].u[nl[0].dm.safeDof(2, 2)], wExact), 0.0, 2e-4);
+    check("共转阶段 *STAGE_GRAVITY：与线性阶段同口径",
+          rel(nl[0].u[nl[0].dm.safeDof(2, 2)], lin[0].U[lin[0].dm.safeDof(2, 2)]),
+          0.0, 2e-4);
+
     Model3D msw = m;
-    msw.stages[0].hasGravity = false;
+    msw.elements[0].dens = 0.0;   // 关掉自动密度自重，只留显式 RHO 自重
     Model3D::SelfWeight3D sw;
     sw.all = true; sw.rule = "RHO"; sw.value = 2500.0;
     msw.stages[0].selfWeights.push_back(sw);
-    bool swRejected = false;
-    try { (void)solveModel3DStagesNonlinear(msw); }
-    catch (const std::exception& err) {
-        swRejected = std::string(err.what()).find("STAGE_SELF_WEIGHT") != std::string::npos;
-    }
-    check("非线性 3D 阶段显式拒绝 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT",
-          fwd && swRejected ? 1.0 : 0.0, 1.0, 0.0);
+    const auto nsw = solveModel3DStagesNonlinear(msw);
+    check("共转阶段 *STAGE_SELF_WEIGHT RHO：与自动密度自重一致",
+          rel(nsw[0].u[nsw[0].dm.safeDof(2, 2)], wExact), 0.0, 2e-4);
     bool back = false;
-    try { (void)solveModel3DStagesBackwardNonlinear(m); }
-    catch (const std::exception& err) {
-        back = std::string(err.what()).find("STAGE_GRAVITY") != std::string::npos;
-    }
-    check("非线性 3D 倒拆显式拒绝阶段重力/自重",
-          back ? 1.0 : 0.0, 1.0, 0.0);
+    try { back = solveModel3DStagesBackwardNonlinear(m).size() == 1; }
+    catch (const std::exception&) {}
+    check("共转倒拆支持阶段重力/自重", back ? 1.0 : 0.0, 1.0, 0.0);
 }
 
-void testNonlinearStageTemperatureReject() {
-    std::printf("\n[非线性阶段均匀/逐单元温度边界]\n");
+void testNonlinearStageTemperature() {
+    std::printf("\n[非线性阶段均匀/逐单元温度]\n");
+    const double alpha = 1.0e-5, h = 2.0, L = 10.0;
+    const double dT = 15.0;
+    const double uExact = alpha * dT * L;
+    const auto rel = [](double got, double exact) {
+        return std::abs(got - exact) / std::max(std::abs(exact), 1e-30);
+    };
+
     Model3D m;
     m.nodes[1] = Vec3(0.0, 0.0, 0.0);
-    m.nodes[2] = Vec3(10.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(L, 0.0, 0.0);
     Element3D e;
     e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
     e.E = 3.0e10; e.A = 0.25; e.Iy = 1.0; e.Iz = 1.0;
-    e.J = 0.1; e.G = 1.25e10; e.alpha = 1.0e-5; e.h = 2.0;
+    e.J = 0.1; e.G = 1.25e10; e.alpha = alpha; e.h = h;
     m.elements.push_back(e);
     for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
     Model3D::Stage3D s;
     s.id = 1; s.activate = {1};
-    s.hasUniformTemp = true; s.uniformTemp = 15.0;
+    s.hasUniformTemp = true; s.uniformTemp = dT;
     m.stages = {s};
-    bool fwdU = false;
-    try { (void)solveModel3DStagesNonlinear(m); }
-    catch (const std::exception& err) {
-        fwdU = std::string(err.what()).find("STAGE_TEMPERATURE") != std::string::npos;
-    }
+    const auto lin = solveModel3DStages(m);
+    const auto nl = solveModel3DStagesNonlinear(m);
+    const double uxLin = lin[0].U[lin[0].dm.safeDof(2, 0)];
+    const double uxNl = nl[0].u[nl[0].dm.safeDof(2, 0)];
+    check("共转阶段 *STAGE_TEMPERATURE：自由热伸长=αΔTL",
+          rel(uxNl, uExact), 0.0, 2e-4);
+    check("共转阶段 *STAGE_TEMPERATURE：与线性阶段同口径",
+          rel(uxNl, uxLin), 0.0, 2e-4);
+    check("共转阶段 *STAGE_TEMPERATURE：自由热变形端轴力≈0",
+          std::abs(nl[0].beamEnds.at(1).first.N) / (3.0e10 * 0.25), 0.0, 1e-6);
+
     Model3D me = m;
     me.stages[0].hasUniformTemp = false;
     me.stages[0].elemTemps.push_back({1, "GRADIENT", 5.0});
-    bool fwdE = false;
-    try { (void)solveModel3DStagesNonlinear(me); }
-    catch (const std::exception& err) {
-        fwdE = std::string(err.what()).find("STAGE_ELEMENT_TEMPERATURE") != std::string::npos;
-    }
-    check("非线性 3D 阶段显式拒绝 *STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE",
-          fwdU && fwdE ? 1.0 : 0.0, 1.0, 0.0);
+    const auto le = solveModel3DStages(me);
+    const auto ne = solveModel3DStagesNonlinear(me);
+    check("共转阶段 GRADIENT 温度：与线性阶段端挠度同口径",
+          rel(ne[0].u[ne[0].dm.safeDof(2, 2)], le[0].U[le[0].dm.safeDof(2, 2)]),
+          0.0, 2e-4);
+    check("共转阶段 GRADIENT 温度：自由热曲率端弯矩≈0",
+          std::abs(ne[0].beamEnds.at(1).first.My) / (3.0e10 * 1.0), 0.0, 1e-6);
     bool back = false;
     try { (void)solveModel3DStagesBackwardNonlinear(m); }
-    catch (const std::exception&) { back = true; }
-    check("非线性 3D 倒拆显式拒绝阶段均匀/逐单元温度",
-          back ? 1.0 : 0.0, 1.0, 0.0);
+    catch (const std::exception& err) {
+        back = std::string(err.what()).find("阶段温度") != std::string::npos;
+    }
+    check("共转倒拆仍显式拒绝阶段温度（时变不可逆）", back ? 1.0 : 0.0, 1.0, 0.0);
 }
 
 void testNonlinearStageUnload() {
@@ -1900,9 +1920,9 @@ int main() {
         testNonlinearStageCable();
         testNonlinearStagePrestress();
         testNonlinearTemperatureProfile();
-        testNonlinearStageElementLoadReject();
-        testNonlinearStageGravityReject();
-        testNonlinearStageTemperatureReject();
+        testNonlinearStageElementLoad();
+        testNonlinearStageGravity();
+        testNonlinearStageTemperature();
         testNonlinearStageUnload();
         testNonlinearStageBoundary();
     } catch (const std::exception& e) {
