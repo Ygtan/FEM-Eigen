@@ -76,3 +76,6 @@ _clean_build/
 # ---- benchmark 运行残留（正式证据在 reference/，cases/ 下不留存）----
 tests/benchmark/combo_system_3d/cases/combo_case_summary.txt
 tests/benchmark/unstressed_curvature_3d/cases/uc01_cantilever_z.report.txt
+
+# 调试快照（2026-12 探针遗留）
+_debug_*
