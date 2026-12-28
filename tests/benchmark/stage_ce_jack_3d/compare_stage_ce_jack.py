@@ -146,7 +146,10 @@ def main() -> int:
               f"rc={r3.returncode} err={r3.stderr.strip()[:120]}")
 
     # 源码契约（避免 benchmark 通过但内核契约被悄悄改掉）
-    hsrc = (FE_ROOT / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
+    hsrc = "".join((FE_ROOT / "include" / "fem" / n).read_text(encoding="utf-8", errors="replace")
+                   for n in ("fem_3d.hpp", "fem_3d_model.hpp", "fem_3d_solve.hpp",
+                             "fem_3d_modal.hpp", "fem_3d_stages.hpp",
+                             "fem_3d_live.hpp", "fem_3d_input.hpp"))  # 2026-12-28 拆分后聚合读
     nsrc = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
     check("fem_3d.hpp Stage3D 有 ceConstants", "ceConstants" in hsrc)
     check("fem_3d.hpp *STAGE 解析 CE=", 'kv.rfind("CE=",0)==0' in hsrc)

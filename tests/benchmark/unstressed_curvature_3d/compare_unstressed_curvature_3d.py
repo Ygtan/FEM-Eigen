@@ -191,7 +191,10 @@ def main() -> int:
               f"多出={[str(s) for s in stray]}" if stray else "")
 
     # ---------- 6. 源码契约 ----------
-    hpp = (FE_ROOT / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
+    hpp = "".join((FE_ROOT / "include" / "fem" / n).read_text(encoding="utf-8", errors="replace")
+                  for n in ("fem_3d.hpp", "fem_3d_model.hpp", "fem_3d_solve.hpp",
+                            "fem_3d_modal.hpp", "fem_3d_stages.hpp",
+                            "fem_3d_live.hpp", "fem_3d_input.hpp"))  # 2026-12-28 拆分后聚合读
     check("FE Element3D 含 k0y/k0z 字段", "double k0y = 0.0, k0z = 0.0;" in hpp)
     check("FE *EN 解析 K0Y=", '"K0Y="' in hpp)
     check("FE *EN 解析 K0Z=", '"K0Z="' in hpp)

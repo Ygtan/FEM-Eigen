@@ -180,7 +180,10 @@ def main() -> int:
                   cp.returncode != 0 and token in (cp.stderr + cp.stdout),
                   (cp.stderr + cp.stdout).strip()[:120])
 
-    hpp = (FE_ROOT / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8")
+    hpp = "".join((FE_ROOT / "include" / "fem" / n).read_text(encoding="utf-8")
+                  for n in ("fem_3d.hpp", "fem_3d_model.hpp", "fem_3d_solve.hpp",
+                            "fem_3d_modal.hpp", "fem_3d_stages.hpp",
+                            "fem_3d_live.hpp", "fem_3d_input.hpp"))  # 2026-12-28 拆分后聚合读
     nl = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8")
     cml = (FE_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     check("内核解析 K0COUPLE/K0T", "K0COUPLE=" in hpp and "K0T=" in hpp)

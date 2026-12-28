@@ -131,7 +131,10 @@ def main() -> int:
             C(p.returncode != 0 and fragment in (p.stderr + p.stdout),
               f"{name} 硬负例显式拒绝")
 
-    h3 = (root / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
+    h3 = "".join((root / "include" / "fem" / n).read_text(encoding="utf-8", errors="replace")
+                 for n in ("fem_3d.hpp", "fem_3d_model.hpp", "fem_3d_solve.hpp",
+                           "fem_3d_modal.hpp", "fem_3d_stages.hpp",
+                           "fem_3d_live.hpp", "fem_3d_input.hpp"))  # 2026-12-28 拆分后聚合读
     nl = (root / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
     rep = (root / "examples" / "example_3d_report.cpp").read_text(
         encoding="utf-8", errors="replace")
