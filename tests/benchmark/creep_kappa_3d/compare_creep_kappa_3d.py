@@ -184,7 +184,10 @@ def main() -> int:
                   for n in ("fem_3d.hpp", "fem_3d_model.hpp", "fem_3d_solve.hpp",
                             "fem_3d_modal.hpp", "fem_3d_stages.hpp",
                             "fem_3d_live.hpp", "fem_3d_input.hpp"))  # 2026-12-28 拆分后聚合读
-    nl = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8")
+    nl = "".join((FE_ROOT / "include" / "fem" / n).read_text(encoding="utf-8")
+                 for n in ("fem_3d_nl.hpp", "fem_3d_nl_cr.hpp",
+                           "fem_3d_nl_solve.hpp", "fem_3d_nl_sensitivity.hpp",
+                           "fem_3d_nl_bridge.hpp", "fem_3d_nl_decon.hpp"))  # 2026-12-28 拆分后聚合读
     cml = (FE_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     check("内核解析 K0COUPLE/K0T", "K0COUPLE=" in hpp and "K0T=" in hpp)
     check("唯一 Eeff 入口供 κ0 固端矩与装配共用",

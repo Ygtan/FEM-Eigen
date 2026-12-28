@@ -150,7 +150,10 @@ def main() -> int:
                    for n in ("fem_3d.hpp", "fem_3d_model.hpp", "fem_3d_solve.hpp",
                              "fem_3d_modal.hpp", "fem_3d_stages.hpp",
                              "fem_3d_live.hpp", "fem_3d_input.hpp"))  # 2026-12-28 拆分后聚合读
-    nsrc = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
+    nsrc = "".join((FE_ROOT / "include" / "fem" / n).read_text(encoding="utf-8", errors="replace")
+                   for n in ("fem_3d_nl.hpp", "fem_3d_nl_cr.hpp",
+                             "fem_3d_nl_solve.hpp", "fem_3d_nl_sensitivity.hpp",
+                             "fem_3d_nl_bridge.hpp", "fem_3d_nl_decon.hpp"))  # 2026-12-28 拆分后聚合读
     check("fem_3d.hpp Stage3D 有 ceConstants", "ceConstants" in hsrc)
     check("fem_3d.hpp *STAGE 解析 CE=", 'kv.rfind("CE=",0)==0' in hsrc)
     check("fem_3d.hpp 线性 stage 复制 m.ces", "mc.ces = m.ces;" in hsrc)
