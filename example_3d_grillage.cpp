@@ -2,11 +2,13 @@
 #include "modal_output_3d.hpp"
 #include "buckling_output_3d.hpp"
 
+#include <chrono>
 #include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 using namespace fem;
 
@@ -14,19 +16,45 @@ static int runGrillage(int argc, char** argv) {
     std::string path = "bridge_3d_grillage.dat";
     if (argc > 1) path = argv[1];
     bool liveStateInfluence = false;
-    if (argc > 2) {
-        if (std::string(argv[2]) == "--live-state-influence") {
+    // 求解器后端默认 SimplicialLDLT（逐位保持旧行为）。显式 --solver=cholmod
+    // 走 SuiteSparse，CHOLMOD 不可用或非正定时直接失败，拒绝静默回退。
+    SolverType solverType = SolverType::SimplicialLDLT;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--live-state-influence") {
             liveStateInfluence = true;
+        } else if (arg == "--solver=cholmod" || arg == "--solver=ldlt"
+                   || arg == "--solver") {
+            std::string val;
+            if (arg == "--solver") {
+                if (i + 1 >= argc) {
+                    std::cerr << "参数 --solver 缺少取值（cholmod / ldlt）\n";
+                    return 2;
+                }
+                val = argv[++i];
+            } else {
+                val = arg.substr(arg.find('=') + 1);
+            }
+            if (val == "cholmod") solverType = SolverType::CHOLMOD;
+            else if (val == "ldlt") solverType = SolverType::SimplicialLDLT;
+            else {
+                std::cerr << "未知求解器后端: " << val << "（仅支持 cholmod / ldlt）\n";
+                return 2;
+            }
         } else {
-            std::cerr << "未知参数: " << argv[2] << "\n";
+            std::cerr << "未知参数: " << arg << "\n";
             return 2;
         }
     }
     Model3D m = readModel3D(path);
-    // 每次求解重置诊断：实际后端、是否回退、回退原因与最大相对残差写进结果
-    // 摘要，避免"结果文件看不出 LDLT 是否回退 / 残差多大"。
+    // 每次求解重置诊断：实际后端、是否回退、回退原因、最大相对残差与
+    // 实际求解自由度规模写进结果摘要，避免"结果文件看不出后端/残差/规模"。
     lastSolveDiagnostics3D() = SolveDiagnostics3D{};
-    auto stages = solveModel3DStages(m);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto stages = solveModel3DStages(m, 6, 1e-4, solverType);
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
     auto dispEnv = compute3DDisplacementEnvelope(m, stages);
     auto beamEnv = compute3DBeamEnvelope(m, stages);
     const std::string summaryPath =
@@ -36,11 +64,16 @@ static int runGrillage(int argc, char** argv) {
     {
         const auto& sd = lastSolveDiagnostics3D();
         const std::streamsize oldPrec = out.precision();
+        const std::ios::fmtflags oldFlags = out.flags();
         out << "solver info\n"
             << "backend=" << sd.backend
             << " fallback=" << (sd.fellBack ? 1 : 0)
             << " residual=" << std::setprecision(6) << sd.relativeResidual
-            << " solves=" << sd.solves << "\n";
+            << " solves=" << sd.solves
+            << " dofs=" << sd.dofs
+            << " elapsed_ms=" << std::fixed << std::setprecision(1) << elapsedMs << "\n";
+        out.flags(oldFlags);
+        out.precision(oldPrec);
         if (sd.fellBack)
             out << "fallback_reason=" << sd.fallbackReason << "\n";
         if (sd.tensionOnly != "off")
@@ -50,7 +83,6 @@ static int runGrillage(int argc, char** argv) {
                                        ? std::string("-") : sd.tensionOnlyDeactivated)
                 << " min_active_n=" << std::setprecision(6) << sd.tensionOnlyMinActiveN
                 << "\n";
-        out.precision(oldPrec);
     }
     out << "stage displacement envelope\n";
     for (auto& e : dispEnv)

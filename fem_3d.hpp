@@ -32,7 +32,8 @@ using Mat3 = Eigen::Matrix3d;
 using SparseMat3D = Eigen::SparseMatrix<double>;
 
 struct Model3D;
-inline std::vector<double> solveModel3D(const Model3D& m);
+inline std::vector<double> solveModel3D(
+    const Model3D& m, SolverType type = SolverType::SimplicialLDLT);
 
 // 三维欧拉-伯努利梁局部刚度矩阵，12 自由度：
 // [u1,v1,w1,θx1,θy1,θz1,u2,v2,w2,θx2,θy2,θz2]
@@ -996,14 +997,16 @@ struct Assembled3D {
     std::vector<char> isConstrained;
 };
 
-// 一次三维线性求解的诊断元数据：实际后端、是否回退、回退原因、最大相对残差。
-// 供结果文件写出，避免"结果看不出 LDLT 是否回退 / 残差多大"这类黑箱。
+// 一次三维线性求解的诊断元数据：实际后端、是否回退、回退原因、最大相对残差、
+// 实际求解矩阵自由度规模（内核 K.rows()，含 BEAM7 翘曲自由度）。
+// 供结果文件写出，避免"结果看不出 LDLT 是否回退 / 残差多大 / 规模多大"这类黑箱。
 struct SolveDiagnostics3D {
     std::string backend = "SimplicialLDLT";
     bool fellBack = false;
     std::string fallbackReason;
     double relativeResidual = 0.0;
     long long solves = 0;
+    long long dofs = 0;
     // G22 opt-in 只受拉活动集迭代诊断；off 时摘要不写这些字段，逐位不变。
     std::string tensionOnly = "off";
     int tensionOnlyRounds = 0;
@@ -1041,19 +1044,36 @@ inline double solveRelativeResidual3D(const SparseMat3D& K,
 }
 
 inline void recordSolveDiagnostics3D(const char* backend, bool fellBack,
-                                     const std::string& reason, double rel) {
+                                     const std::string& reason, double rel,
+                                     int dofs = 0) {
     auto& d = lastSolveDiagnostics3D();
     d.backend = backend;
     d.fellBack = fellBack;
     d.fallbackReason = reason;
     d.relativeResidual = std::max(d.relativeResidual, rel);
+    d.dofs = std::max(d.dofs, static_cast<long long>(dofs));
     ++d.solves;
 }
 
 // 稀疏直接法求解。首选 SimplicialLDLT（对称正定），失败时回退 SparseLU。
+// 显式请求 SolverType::CHOLMOD 时走 SuiteSparse 可复用分解，CHOLMOD 不可用
+// 或不适用时直接抛错，拒绝静默回退（与 Factorization3D 策略一致）。
 // 旧实现把稀疏矩阵转成 Eigen::MatrixXd 后用 FullPivLU 稠密求解，
 // 内存 O(n²)、时间 O(n³)：6000 自由度需 288 MB，是三维分析的规模天花板。
-inline Eigen::VectorXd solveSparse3D(const SparseMat3D& K, const Eigen::VectorXd& F) {
+inline Eigen::VectorXd solveSparse3D(
+    const SparseMat3D& K, const Eigen::VectorXd& F,
+    SolverType type = SolverType::SimplicialLDLT) {
+    if (type == SolverType::CHOLMOD) {
+        // 显式请求 CHOLMOD：分解失败直接抛错，不静默回退 LDLT/LU。
+        ReusableSolver cholmod(SolverType::CHOLMOD);
+        cholmod.analyze(K);
+        cholmod.factorize(K);
+        Eigen::VectorXd U = cholmod.solve(F);
+        const double rel = solveRelativeResidual3D(K, F, U);
+        recordSolveDiagnostics3D("CHOLMOD", false, "", rel,
+                                 static_cast<int>(K.rows()));
+        return U;
+    }
     Eigen::VectorXd U;
     bool usedLu = false;
     Eigen::SimplicialLDLT<SparseMat3D> ldlt;
@@ -1075,7 +1095,8 @@ inline Eigen::VectorXd solveSparse3D(const SparseMat3D& K, const Eigen::VectorXd
 
     const double rel = solveRelativeResidual3D(K, F, U);
     recordSolveDiagnostics3D(usedLu ? "SparseLU" : "SimplicialLDLT", usedLu,
-        usedLu ? "SimplicialLDLT 分解失败或解非有限，回退 SparseLU" : "", rel);
+        usedLu ? "SimplicialLDLT 分解失败或解非有限，回退 SparseLU" : "", rel,
+        static_cast<int>(K.rows()));
     return U;
 }
 
@@ -1180,7 +1201,8 @@ public:
         if (!x.allFinite())
             throw std::runtime_error("三维求解失败：结果含 NaN/Inf，矩阵可能奇异");
         const double rel = linearResidual3D(K_, b, x);
-        recordSolveDiagnostics3D(usedBackend(), fellBack(), fallbackReason_, rel);
+        recordSolveDiagnostics3D(usedBackend(), fellBack(), fallbackReason_, rel,
+                                 static_cast<int>(K_.rows()));
         if (enforceResidual_) {
             if (rel > 1e-3)
                 throw std::runtime_error("三维求解：相对残差过大 ("
@@ -1208,7 +1230,8 @@ public:
                     throw std::runtime_error("三维求解：相对残差过大 ("
                         + std::to_string(rel) + ")，矩阵可能奇异或约束不足");
             }
-            recordSolveDiagnostics3D(usedBackend(), fellBack(), fallbackReason_, rel);
+            recordSolveDiagnostics3D(usedBackend(), fellBack(), fallbackReason_, rel,
+                                     static_cast<int>(K_.rows()));
             return X;
         }
         Eigen::MatrixXd X(n_, B.cols());
@@ -1826,10 +1849,11 @@ inline double cableAxialForce3D(const Model3D& m, const Element3D& e,
     return Eeff * e.A / L * dL - Eeff * e.A * thermalStrain;
 }
 
-inline std::vector<double> solveModel3D(const Model3D& m) {
+inline std::vector<double> solveModel3D(
+    const Model3D& m, SolverType type) {
     if (!m.cableTensionOnly) {
         const Assembled3D a = assembleModel3D(m);
-        return toStdVec(solveSparse3D(a.K, a.F));
+        return toStdVec(solveSparse3D(a.K, a.F, type));
     }
     // G22 opt-in：只受拉活动集迭代。每轮解出位移后把受压 CABLE 置空重解，
     // 直到无新增受压索；单调删刚度，故不会震荡。压力容差默认 0（严格 N<0）。
@@ -1843,7 +1867,7 @@ inline std::vector<double> solveModel3D(const Model3D& m) {
     try {
         for (int it = 0; it <= maxIter; ++it) {
             const Assembled3D a = assembleModel3D(mc);
-            u = solveSparse3D(a.K, a.F);
+            u = solveSparse3D(a.K, a.F, type);
             std::vector<int> compressed;
             double minN = 0.0;
             bool hasActive = false;
@@ -2751,8 +2775,9 @@ inline std::vector<std::tuple<int, int, double>> prestressProfileEquivalentLoads
 // 无 *STAGE 的非阶段静力模型：由静态装配 solveModel3D 求解顶层 *CLOAD /
 // *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / 温度 / κ0 等，再包装成单阶段结果，
 // 使 example_3d_grillage 及 BridgeStudio 的 3D 主输出链不再静默输出 0。
-inline std::vector<StageResult3D> solveModel3DStaticAsStages3D(const Model3D& m) {
-    const std::vector<double> U = solveModel3D(m);
+inline std::vector<StageResult3D> solveModel3DStaticAsStages3D(
+    const Model3D& m, SolverType type = SolverType::SimplicialLDLT) {
+    const std::vector<double> U = solveModel3D(m, type);
     StageResult3D sr;
     sr.stage = 1;
     sr.staticFallback = true;
@@ -2768,11 +2793,13 @@ inline std::vector<StageResult3D> solveModel3DStaticAsStages3D(const Model3D& m)
     return {sr};
 }
 
-inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
-                                                     int tensionRounds = 6,
-                                                     double tensionTol = 1e-4) {
+inline std::vector<StageResult3D> solveModel3DStages(
+    const Model3D& m,
+    int tensionRounds = 6,
+    double tensionTol = 1e-4,
+    SolverType type = SolverType::SimplicialLDLT) {
     validateBeamReleases3D(m);
-    if (m.stages.empty()) return solveModel3DStaticAsStages3D(m);
+    if (m.stages.empty()) return solveModel3DStaticAsStages3D(m, type);
     if (m.cableTensionOnly)
         throw std::runtime_error(
             "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
@@ -3537,7 +3564,7 @@ inline std::vector<StageResult3D> solveModel3DStages(const Model3D& m,
                 const double Eeff = effectiveModulus3D(m, e);
                 e.istrn += dP / (Eeff * e.A);
             }
-            U = solveModel3D(mcs);
+            U = solveModel3D(mcs, type);
             if (tgt.empty()) break;              // 未调索：一次求解即结果
             bool needMore = false;
             // 注意：这里必须从 tgt（单元→目标索力）取目标值。曾经写成从

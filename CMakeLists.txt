@@ -134,6 +134,9 @@ fem_link_cholmod(test_seismic_equiv)
 fem_add_executable(test_live_state_3d test_live_state_3d.cpp)
 fem_add_executable(test_live_state_2d test_live_state_2d.cpp)
 fem_add_executable(test_tendon_profile_2d test_tendon_profile_2d.cpp)
+# 阶段 D：CHOLMOD 可审计后端与自由度规模/耗时诊断内核验收。
+fem_add_executable(test_solver_audit_3d test_solver_audit_3d.cpp)
+fem_link_cholmod(test_solver_audit_3d)
 # P3-3b：完整形状敏感度 K_shape 的独立验收（差分对拍 + 三路径逐轮误差）。
 fem_add_executable(test_shape_sensitivity_3d test_shape_sensitivity_3d.cpp)
 add_test(NAME analytical_exact_solutions_2d COMMAND test_2d)
@@ -147,6 +150,7 @@ add_test(NAME live_state_influences_3d COMMAND test_live_state_3d)
 add_test(NAME live_state_influences_2d COMMAND test_live_state_2d)
 add_test(NAME tendon_profile_2d COMMAND test_tendon_profile_2d)
 add_test(NAME shape_sensitivity_3d COMMAND test_shape_sensitivity_3d)
+add_test(NAME solver_audit_cholmod_3d COMMAND test_solver_audit_3d)
 
 # 第 39 项：3D 约束方程（索鞍顶推口径 C）内核验收。
 # 独立构造三节点模型，覆盖线性/非线性两条求解路径的 CE 顶推命中、
@@ -806,6 +810,7 @@ fem_add_executable(example_3d_influence_surface example_3d_influence_surface.cpp
 fem_add_executable(example_3d_stage_live example_3d_stage_live.cpp)
 fem_add_executable(example_3d_beam_live example_3d_beam_live.cpp)
 fem_add_executable(example_3d_grillage example_3d_grillage.cpp)
+fem_link_cholmod(example_3d_grillage)
 add_test(NAME example_3d_grillage_cli_error
          COMMAND ${CMAKE_COMMAND}
                  -DEXE=$<TARGET_FILE:example_3d_grillage>
