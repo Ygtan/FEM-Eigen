@@ -180,8 +180,8 @@ def main() -> int:
                   cp.returncode != 0 and token in (cp.stderr + cp.stdout),
                   (cp.stderr + cp.stdout).strip()[:120])
 
-    hpp = (FE_ROOT / "fem_3d.hpp").read_text(encoding="utf-8")
-    nl = (FE_ROOT / "fem_3d_nl.hpp").read_text(encoding="utf-8")
+    hpp = (FE_ROOT / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8")
+    nl = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8")
     cml = (FE_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     check("内核解析 K0COUPLE/K0T", "K0COUPLE=" in hpp and "K0T=" in hpp)
     check("唯一 Eeff 入口供 κ0 固端矩与装配共用",

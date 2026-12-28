@@ -204,9 +204,9 @@ def main() -> int:
                   f"{kv2.get(key)} / {kv3.get(key)}")
 
     # 源码契约：3D 探针不得自带力学，只复用内核入口
-    probe = (bdir.parent / "loss_probe_3d.cpp")
+    probe = (bdir.parent / "probes" / "loss_probe_3d.cpp")
     if not probe.is_file():
-        probe = Path(__file__).resolve().parents[2] / "loss_probe_3d.cpp"
+        probe = Path(__file__).resolve().parents[2] / "probes" / "loss_probe_3d.cpp"
     src = probe.read_text(encoding="utf-8", errors="replace") if probe.is_file() else ""
     check("loss_probe_3d 只调用 readModel3D + resolvePrestressLosses3D",
           "readModel3D(" in src and "resolvePrestressLosses3D(" in src

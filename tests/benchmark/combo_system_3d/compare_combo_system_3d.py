@@ -223,7 +223,7 @@ def main() -> int:
 
     # ---------- 5. 源码契约 ----------
     print("\n[7] FE / BS 源码契约")
-    cpp = (FE_ROOT / "cable_solver.cpp").read_text(encoding="utf-8")
+    cpp = (FE_ROOT / "apps" / "cable_solver.cpp").read_text(encoding="utf-8")
     check("Cfg 有独立 cooperative 字段（默认 false）",
           "bool cooperative = false;" in cpp)
     check("*CABLE_BRIDGE 解析 SYSTEM=COOP", 'key == "SYSTEM"' in cpp

@@ -345,13 +345,13 @@ def main() -> int:
               not (work / "stage_default" / "stage_default.stage.force.txt").is_file())
 
         # 8) FE 源码契约守卫
-        src_out = (bdir.parent / "prestress_loss_output_2d.hpp").read_text(
+        src_out = (bdir.parent / "include" / "fem" / "prestress_loss_output_2d.hpp").read_text(
             encoding="utf-8", errors="replace")
-        src_2d = (bdir.parent / "fem_2d.cpp").read_text(
+        src_2d = (bdir.parent / "src" / "fem_2d.cpp").read_text(
             encoding="utf-8", errors="replace")
-        src_hpp = (bdir.parent / "fem_2d.hpp").read_text(
+        src_hpp = (bdir.parent / "include" / "fem" / "fem_2d.hpp").read_text(
             encoding="utf-8", errors="replace")
-        src_3d = (bdir.parent / "example_3d_grillage.cpp").read_text(
+        src_3d = (bdir.parent / "examples" / "example_3d_grillage.cpp").read_text(
             encoding="utf-8", errors="replace")
         check("FE 全局段仍写 BASIS=2d_global",
               "BASIS=2d_global" in src_out)
@@ -378,7 +378,7 @@ def main() -> int:
               and src_3d.find('" LF="') > src_3d.find('" RATIO="')
               and src_3d.find('" BRANCH="') > src_3d.find('" LF="'))
         # 第二十七次：阶段有效预加力段的实现契约
-        src_stage = (bdir.parent / "example_stage.cpp").read_text(
+        src_stage = (bdir.parent / "examples" / "example_stage.cpp").read_text(
             encoding="utf-8", errors="replace")
         force_hpp = src_out.split("formatStagePrestressForceSection2D")[-1]
         check("FE 新增阶段有效预加力格式函数与段名",

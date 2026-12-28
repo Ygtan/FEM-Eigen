@@ -131,9 +131,9 @@ def main() -> int:
             C(p.returncode != 0 and fragment in (p.stderr + p.stdout),
               f"{name} 硬负例显式拒绝")
 
-    h3 = (root / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
-    nl = (root / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
-    rep = (root / "example_3d_report.cpp").read_text(
+    h3 = (root / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
+    nl = (root / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
+    rep = (root / "examples" / "example_3d_report.cpp").read_text(
         encoding="utf-8", errors="replace")
     cml = (root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
     C("bool shear3d = false" in h3, "源码契约：默认 false")

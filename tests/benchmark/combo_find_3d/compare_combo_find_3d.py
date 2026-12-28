@@ -53,7 +53,7 @@ def main() -> int:
     ap.add_argument("--bin", required=True)
     ap.add_argument("--cases", required=True)
     ap.add_argument("--reference", required=True)
-    ap.add_argument("--source", default=str(Path(__file__).resolve().parents[3] / "cable_solver.cpp"))
+    ap.add_argument("--source", default=str(Path(__file__).resolve().parents[3] / "apps" / "cable_solver.cpp"))
     args = ap.parse_args()
     binp = Path(args.bin)
     exe = binp / "cable_solver.exe"

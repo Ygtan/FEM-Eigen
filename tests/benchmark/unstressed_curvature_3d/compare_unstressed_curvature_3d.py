@@ -191,7 +191,7 @@ def main() -> int:
               f"多出={[str(s) for s in stray]}" if stray else "")
 
     # ---------- 6. 源码契约 ----------
-    hpp = (FE_ROOT / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
+    hpp = (FE_ROOT / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
     check("FE Element3D 含 k0y/k0z 字段", "double k0y = 0.0, k0z = 0.0;" in hpp)
     check("FE *EN 解析 K0Y=", '"K0Y="' in hpp)
     check("FE *EN 解析 K0Z=", '"K0Z="' in hpp)
@@ -199,7 +199,7 @@ def main() -> int:
     check("FE 固端力用 Eeff 与刚度同源",
           "-Eeff * e.Iz * e.k0z" in hpp and "-Eeff * e.Iy * e.k0y" in hpp)
     check("FE κ0=0 早退（零污染）", "if (e.k0y != 0.0 || e.k0z != 0.0)" in hpp)
-    rpt = (FE_ROOT / "example_3d_report.cpp").read_text(encoding="utf-8")
+    rpt = (FE_ROOT / "examples" / "example_3d_report.cpp").read_text(encoding="utf-8")
     check("CLI 有 --curvature-detail", '"--curvature-detail"' in rpt)
     check("输出段 [UNSTRESSED_CURVATURE] 存在", "[UNSTRESSED_CURVATURE]" in rpt)
     check("无曲率时写显式 ERROR 不摆零值",

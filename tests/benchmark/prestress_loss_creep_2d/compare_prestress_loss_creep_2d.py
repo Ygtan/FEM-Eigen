@@ -209,7 +209,7 @@ def main() -> int:
                   f"{kv_auto.get(key)} / {kvmap['creep_3d'].get(key)}")
 
         # 8) 探针只读内核（无自带力学）
-        src = (bdir.parent / "loss_probe_3d.cpp").read_text(encoding="utf-8", errors="replace")
+        src = (bdir.parent / "probes" / "loss_probe_3d.cpp").read_text(encoding="utf-8", errors="replace")
         check("loss_probe_3d 只调用 readModel3D + resolvePrestressLosses3D",
               "readModel3D" in src and "resolvePrestressLosses3D" in src
               and "jtg3362NominalCreep" not in src)

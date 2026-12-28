@@ -146,8 +146,8 @@ def main() -> int:
               f"rc={r3.returncode} err={r3.stderr.strip()[:120]}")
 
     # 源码契约（避免 benchmark 通过但内核契约被悄悄改掉）
-    hsrc = (FE_ROOT / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
-    nsrc = (FE_ROOT / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
+    hsrc = (FE_ROOT / "include" / "fem" / "fem_3d.hpp").read_text(encoding="utf-8", errors="replace")
+    nsrc = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8", errors="replace")
     check("fem_3d.hpp Stage3D 有 ceConstants", "ceConstants" in hsrc)
     check("fem_3d.hpp *STAGE 解析 CE=", 'kv.rfind("CE=",0)==0' in hsrc)
     check("fem_3d.hpp 线性 stage 复制 m.ces", "mc.ces = m.ces;" in hsrc)

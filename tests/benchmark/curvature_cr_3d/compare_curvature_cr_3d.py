@@ -108,7 +108,7 @@ def main() -> int:
               cp.stderr.strip()[:100])
 
     # 源码契约：共转链确实读取 K0，且只靠 Eeff 承担 χφ。
-    hpp = (FE_ROOT / "fem_3d_nl.hpp").read_text(encoding="utf-8")
+    hpp = (FE_ROOT / "include" / "fem" / "fem_3d_nl.hpp").read_text(encoding="utf-8")
     check("CRElemData 增 k0y/k0z", "double k0y = 0.0, k0z = 0.0;" in hpp)
     check("crMakeElemData 从 Element3D 拷贝 κ0", "d.k0z = e.k0z;" in hpp)
     check("共转局部力加 κ0 固端矩", "ed.Eeff * ed.Iz * ed.k0z" in hpp)

@@ -121,24 +121,24 @@ endfunction()
 enable_testing()
 
 # 解析解断言测试：拆成 2D 与 3D 两个可执行，避免一个维度崩溃吞掉另一个维度的结果。
-fem_add_executable(test_2d test_2d.cpp)
-fem_add_executable(test_3d test_3d.cpp)
-fem_add_executable(test_3d_nl test_3d_nl.cpp)
-fem_add_executable(test_input_guard_3d test_input_guard_3d.cpp)
+fem_add_executable(test_2d tests/test_2d.cpp)
+fem_add_executable(test_3d tests/test_3d.cpp)
+fem_add_executable(test_3d_nl tests/test_3d_nl.cpp)
+fem_add_executable(test_input_guard_3d tests/test_input_guard_3d.cpp)
 fem_link_cholmod(test_input_guard_3d)
-fem_add_executable(test_input_guard_2d test_input_guard_2d.cpp)
-fem_add_executable(test_cable_tension_only test_cable_tension_only.cpp)
+fem_add_executable(test_input_guard_2d tests/test_input_guard_2d.cpp)
+fem_add_executable(test_cable_tension_only tests/test_cable_tension_only.cpp)
 fem_link_cholmod(test_cable_tension_only)
-fem_add_executable(test_seismic_equiv test_seismic_equiv.cpp)
+fem_add_executable(test_seismic_equiv tests/test_seismic_equiv.cpp)
 fem_link_cholmod(test_seismic_equiv)
-fem_add_executable(test_live_state_3d test_live_state_3d.cpp)
-fem_add_executable(test_live_state_2d test_live_state_2d.cpp)
-fem_add_executable(test_tendon_profile_2d test_tendon_profile_2d.cpp)
+fem_add_executable(test_live_state_3d tests/test_live_state_3d.cpp)
+fem_add_executable(test_live_state_2d tests/test_live_state_2d.cpp)
+fem_add_executable(test_tendon_profile_2d tests/test_tendon_profile_2d.cpp)
 # 阶段 D：CHOLMOD 可审计后端与自由度规模/耗时诊断内核验收。
-fem_add_executable(test_solver_audit_3d test_solver_audit_3d.cpp)
+fem_add_executable(test_solver_audit_3d tests/test_solver_audit_3d.cpp)
 fem_link_cholmod(test_solver_audit_3d)
 # P3-3b：完整形状敏感度 K_shape 的独立验收（差分对拍 + 三路径逐轮误差）。
-fem_add_executable(test_shape_sensitivity_3d test_shape_sensitivity_3d.cpp)
+fem_add_executable(test_shape_sensitivity_3d tests/test_shape_sensitivity_3d.cpp)
 add_test(NAME analytical_exact_solutions_2d COMMAND test_2d)
 add_test(NAME analytical_exact_solutions_3d COMMAND test_3d)
 add_test(NAME nonlinear_co_rotational_3d COMMAND test_3d_nl)
@@ -155,7 +155,7 @@ add_test(NAME solver_audit_cholmod_3d COMMAND test_solver_audit_3d)
 # 第 39 项：3D 约束方程（索鞍顶推口径 C）内核验收。
 # 独立构造三节点模型，覆盖线性/非线性两条求解路径的 CE 顶推命中、
 # 缆鞍固结、无效 dof 拒绝、重复系数合并、空 CE 确定性。离线、不跑 ANSYS。
-fem_add_executable(ce_3d_benchmark ce_3d_benchmark.cpp)
+fem_add_executable(ce_3d_benchmark probes/ce_3d_benchmark.cpp)
 add_test(NAME ce_3d_constraint_equations COMMAND ce_3d_benchmark)
 set_tests_properties(ce_3d_constraint_equations PROPERTIES
     TIMEOUT 300
@@ -165,7 +165,7 @@ set_tests_properties(ce_3d_constraint_equations PROPERTIES
 # 线性 stage 解增量（CE= 写 δ_i）、非线性 stage 解全量（内核累加为 Δ_i），
 # 两条路径各自命中逐阶段累计顶推量；并覆盖无覆盖沿用原常量、拒绝路径、
 # CE 引用孤立节点豁免与无 CE stage 的逐位确定性。离线、不跑 ANSYS。
-fem_add_executable(stage_ce_benchmark stage_ce_benchmark.cpp)
+fem_add_executable(stage_ce_benchmark probes/stage_ce_benchmark.cpp)
 add_test(NAME stage_ce_jacking_3d COMMAND stage_ce_benchmark)
 set_tests_properties(stage_ce_jacking_3d PROPERTIES
     TIMEOUT 300
@@ -790,26 +790,26 @@ else()
 endif()
 
 # 原始的一维杆示例。
-fem_add_executable(fem_solver One-dimension.cpp)
+fem_add_executable(fem_solver apps/One-dimension.cpp)
 
 # 通用框架示例：1D/2D/3D 单元与多自由度组装。
-fem_add_executable(example_1d_bar example_1d_bar.cpp)
-fem_add_executable(example_2d_truss example_2d_truss.cpp)
-fem_add_executable(example_2d_plane example_2d_plane.cpp)
-fem_add_executable(example_3d_tet example_3d_tet.cpp)
-fem_add_executable(example_3d_truss example_3d_truss.cpp)
-fem_add_executable(example_3d_stage example_3d_stage.cpp)
-fem_add_executable(example_3d_stage_backward example_3d_stage_backward.cpp)
-fem_add_executable(example_3d_stage_nl example_3d_stage_nl.cpp)
-fem_add_executable(example_3d_stage_envelope example_3d_stage_envelope.cpp)
-fem_add_executable(example_3d_beam example_3d_beam.cpp)
-fem_add_executable(example_3d_beam_stage example_3d_beam_stage.cpp)
-fem_add_executable(example_3d_beam_envelope example_3d_beam_envelope.cpp)
-fem_add_executable(example_3d_influence example_3d_influence.cpp)
-fem_add_executable(example_3d_influence_surface example_3d_influence_surface.cpp)
-fem_add_executable(example_3d_stage_live example_3d_stage_live.cpp)
-fem_add_executable(example_3d_beam_live example_3d_beam_live.cpp)
-fem_add_executable(example_3d_grillage example_3d_grillage.cpp)
+fem_add_executable(example_1d_bar examples/example_1d_bar.cpp)
+fem_add_executable(example_2d_truss examples/example_2d_truss.cpp)
+fem_add_executable(example_2d_plane examples/example_2d_plane.cpp)
+fem_add_executable(example_3d_tet examples/example_3d_tet.cpp)
+fem_add_executable(example_3d_truss examples/example_3d_truss.cpp)
+fem_add_executable(example_3d_stage examples/example_3d_stage.cpp)
+fem_add_executable(example_3d_stage_backward examples/example_3d_stage_backward.cpp)
+fem_add_executable(example_3d_stage_nl examples/example_3d_stage_nl.cpp)
+fem_add_executable(example_3d_stage_envelope examples/example_3d_stage_envelope.cpp)
+fem_add_executable(example_3d_beam examples/example_3d_beam.cpp)
+fem_add_executable(example_3d_beam_stage examples/example_3d_beam_stage.cpp)
+fem_add_executable(example_3d_beam_envelope examples/example_3d_beam_envelope.cpp)
+fem_add_executable(example_3d_influence examples/example_3d_influence.cpp)
+fem_add_executable(example_3d_influence_surface examples/example_3d_influence_surface.cpp)
+fem_add_executable(example_3d_stage_live examples/example_3d_stage_live.cpp)
+fem_add_executable(example_3d_beam_live examples/example_3d_beam_live.cpp)
+fem_add_executable(example_3d_grillage examples/example_3d_grillage.cpp)
 fem_link_cholmod(example_3d_grillage)
 add_test(NAME example_3d_grillage_cli_error
          COMMAND ${CMAKE_COMMAND}
@@ -819,84 +819,84 @@ add_test(NAME example_3d_grillage_cli_error
 set_tests_properties(example_3d_grillage_cli_error PROPERTIES
     TIMEOUT 20
     LABELS "regression")
-fem_add_executable(example_solvers example_solvers.cpp)
+fem_add_executable(example_solvers examples/example_solvers.cpp)
 fem_link_cholmod(example_solvers)
-fem_add_executable(example_amgcl example_amgcl.cpp)
+fem_add_executable(example_amgcl examples/example_amgcl.cpp)
 fem_link_cholmod(example_amgcl)
 if(FEM_CHOLMOD_READY)
-    fem_add_executable(example_cholmod example_cholmod.cpp)
+    fem_add_executable(example_cholmod examples/example_cholmod.cpp)
     fem_link_cholmod(example_cholmod)
 else()
     message(STATUS "CHOLMOD 不可用，跳过 example_cholmod")
 endif()
-fem_add_executable(example_mixed example_mixed.cpp)
+fem_add_executable(example_mixed examples/example_mixed.cpp)
 fem_link_cholmod(example_mixed)
-fem_add_executable(example_influence example_influence.cpp)
+fem_add_executable(example_influence examples/example_influence.cpp)
 fem_link_cholmod(example_influence)
-fem_add_executable(example_stage example_stage.cpp)
+fem_add_executable(example_stage examples/example_stage.cpp)
 fem_link_cholmod(example_stage)
-fem_add_executable(example_stage_viz example_stage_viz.cpp)
+fem_add_executable(example_stage_viz examples/example_stage_viz.cpp)
 fem_link_cholmod(example_stage_viz)
-fem_add_executable(example_stage_envelope example_stage_envelope.cpp)
+fem_add_executable(example_stage_envelope examples/example_stage_envelope.cpp)
 fem_link_cholmod(example_stage_envelope)
-fem_add_executable(example_viz example_viz.cpp)
-fem_add_executable(example_modal example_modal.cpp)
-fem_add_executable(example_3d_modal example_3d_modal.cpp)
-fem_add_executable(example_3d_report example_3d_report.cpp)
+fem_add_executable(example_viz examples/example_viz.cpp)
+fem_add_executable(example_modal examples/example_modal.cpp)
+fem_add_executable(example_3d_modal examples/example_3d_modal.cpp)
+fem_add_executable(example_3d_report examples/example_3d_report.cpp)
 fem_add_executable(modal_bench bench/modal_bench.cpp)
 fem_add_executable(nl_bench bench/nl_bench.cpp)
 # 斜拉桥成桥态 CLI 接缝：BridgeStudio 导出 .dat → 这里 → <stem>_cable.txt
-fem_add_executable(cable_solver cable_solver.cpp)
+fem_add_executable(cable_solver apps/cable_solver.cpp)
 # J 阶段：把索垂度 / Ernst 等效弹模的内核闭式（fem_3d.hpp + fem_3d_nl.hpp）
 # 暴露成 CSV，供 tests/benchmark/cable_sag_ansys_3d 与 ANSYS 分段 LINK180
 # 索链端到端对标。只读参数文件，不改动 cable_solver 的任何既有路径。
-fem_add_executable(cable_sag_probe cable_sag_probe.cpp)
+fem_add_executable(cable_sag_probe probes/cable_sag_probe.cpp)
 # K 阶段：把 fem_3d_nl.hpp 的共转列式 CR 梁（大转动 + 解析几何刚度）
 # 暴露成文件驱动 CSV，供 tests/benchmark/beam_nl_ansys_3d 与 ANSYS
 # BEAM188 + NLGEOM 端到端对标。力学完全复用内核，不新增单元公式。
-fem_add_executable(beam_nl_probe beam_nl_probe.cpp)
+fem_add_executable(beam_nl_probe probes/beam_nl_probe.cpp)
 # B5 阶段：共转列式无应力曲率 κ0 探针（CRElemData::k0y/k0z），文件驱动
 # 输出含转角的全 6 DOF + 梁端内力，供 tests/benchmark/curvature_cr_3d
 # 做大转动圆弧闭式锚点与 χφ 同源校验。力学完全复用内核，不新增公式。
-fem_add_executable(curvature_cr_probe curvature_cr_probe.cpp)
+fem_add_executable(curvature_cr_probe probes/curvature_cr_probe.cpp)
 # B2c 阶段：dφ-κ0 龄期耦合探针，输出逐阶段 φκ / Δφκ / Eeff 与全 DOF 位移，
 # 供 tests/benchmark/creep_kappa_3d 做两步解析解核验。力学完全复用内核。
-fem_add_executable(creep_kappa_probe creep_kappa_probe.cpp)
+fem_add_executable(creep_kappa_probe probes/creep_kappa_probe.cpp)
 # L 阶段：球面弧长法平衡路径跟踪探针（stability_path_3d.hpp），越过荷载
 # 极限点走完整 snap-through 下降段；与 ANSYS LINK180 + ARCLEN 对标。
 # 独立新文件，不改 fem_3d_nl.hpp 主求解器与 NonlinearOptions3D 默认值。
-fem_add_executable(snap_probe snap_probe.cpp)
+fem_add_executable(snap_probe probes/snap_probe.cpp)
 # 第二十一次力学③：材料非线性纤维梁 / 截面本构探针（section.hpp +
 # fem_3d_nl.hpp 的 crFiberLocalForce/Tangent），文件驱动 CSV，供
 # tests/benchmark/material_nonlinear_3d 做闭式锚点校验。
-fem_add_executable(mat_nl_probe mat_nl_probe.cpp)
+fem_add_executable(mat_nl_probe probes/mat_nl_probe.cpp)
 # 第二十一次力学⑤：Newmark-β 隐式动力时程 / 动力 snap-through 探针
 # （dynamic_newmark_3d.hpp），文件驱动 CSV，供 tests/benchmark/
 # dynamic_snapthrough_3d 做独立 SDOF RK4 锚点校验。独立新模块，
 # 不改 snap_probe / stability_path_3d / fem_3d_nl 的任何既有路径。
-fem_add_executable(dyn_probe dyn_probe.cpp)
+fem_add_executable(dyn_probe probes/dyn_probe.cpp)
 # N 阶段：把同一个球面弧长法内核用于**共转 CR 梁刚接框架**后屈曲
 # （Williams toggle 型，两根多单元 BEAM，端部铰支 / 顶点刚接），
 # 与 ANSYS BEAM188 + ARCLEN 端到端对标。力学仍完全复用内核，
 # 不改 fem_3d_nl.hpp / stability_path_3d.hpp。
-fem_add_executable(frame_probe frame_probe.cpp)
+fem_add_executable(frame_probe probes/frame_probe.cpp)
 # 第二十三次 B4：3D 分项预应力损失只读探针（fem_3d.hpp + prestress_loss.hpp），
 # 把同一组 *PRESTRESS_LOSS 参数的 3D 内核结果暴露成 CSV，供第 33 项
 # CTest 与 2D 明细段做同参同值对拍；不新增力学、不改任何既有路径。
-fem_add_executable(loss_probe_3d loss_probe_3d.cpp)
+fem_add_executable(loss_probe_3d probes/loss_probe_3d.cpp)
 # 第二十四次 B4：2D 结构时变徐变/收缩只读探针（fem_2d.hpp + code_loads.hpp），
 # 把 JTG 3362 附录 C 连续拟合的 φ0/βH/εcs0 与逐龄期 φ(t)/εcs(t)/E_eff
 # 暴露成 CSV，供第 35 项 CTest 独立闭式 oracle 逐键核对；不新增力学、
 # 不改任何既有路径，与 σl6 表值链保持口径隔离。
-fem_add_executable(creep_probe_2d creep_probe_2d.cpp)
+fem_add_executable(creep_probe_2d probes/creep_probe_2d.cpp)
 # S1 阶段：3D 离散弹簧/质量/阻尼单元探针（*ET SPRING/MASS/DAMP + SK/SM/SC/SD）。
 # 自检静力并联刚度、点质量模态、单元阻尼阶跃响应及文件解析负例；
 # 默认不写新单元时零污染，不改任何既有求解链。
-fem_add_executable(discrete_elements_probe discrete_elements_probe.cpp)
+fem_add_executable(discrete_elements_probe probes/discrete_elements_probe.cpp)
 # S5：惯容两种模拟方式（原生 INERTER / 等效质量）的正弦时程对拍探针。
 # 读通用 *.dat，用 Newmark-β 完整正弦荷载（loadType=3）输出位移时程 CSV。
 # 独立新文件，不改任何既有求解器 / 探针，默认零污染。
-fem_add_executable(inerter_td_probe inerter_td_probe.cpp)
+fem_add_executable(inerter_td_probe probes/inerter_td_probe.cpp)
 add_test(NAME discrete_elements_3d_benchmark COMMAND discrete_elements_probe)
 set_tests_properties(discrete_elements_3d_benchmark PROPERTIES
     TIMEOUT 120
@@ -904,7 +904,7 @@ set_tests_properties(discrete_elements_3d_benchmark PROPERTIES
 
 # S8：aod-2026 多变速比 CE（全自由度 Lagrange）回归锚点。
 # 冻结 ANSYS 机器精度对拍结果（位移关键点 + rm 起步 + 负例守卫），离线、不跑 ANSYS。
-fem_add_executable(test_aod2026_ce test_aod2026_ce.cpp)
+fem_add_executable(test_aod2026_ce tests/test_aod2026_ce.cpp)
 add_test(NAME aod2026_ce_benchmark COMMAND test_aod2026_ce)
 set_tests_properties(aod2026_ce_benchmark PROPERTIES
     TIMEOUT 120
@@ -913,10 +913,10 @@ set_tests_properties(aod2026_ce_benchmark PROPERTIES
 # ---- 2D/3D 分库 ----
 # 2D 层（fem_2d）编译为静态库；共享核心 fem.hpp 与 3D 层 fem_3d.hpp 为纯头文件。
 # 3D 层用 INTERFACE 目标表达头文件与第三方依赖，不产生编译产物。
-add_library(fem_2d STATIC fem_2d.cpp)
+add_library(fem_2d STATIC src/fem_2d.cpp)
 add_library(FEM_Solver::fem_2d ALIAS fem_2d)
 target_include_directories(fem_2d PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/fem>
     $<INSTALL_INTERFACE:include/FEM_Solver>
     $<BUILD_INTERFACE:${FEM_SPECTRA_INCLUDE_DIR}>
 )
@@ -924,7 +924,7 @@ target_include_directories(fem_2d PUBLIC
 add_library(fem_3d INTERFACE)
 add_library(FEM_Solver::fem_3d ALIAS fem_3d)
 target_include_directories(fem_3d INTERFACE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/fem>
     $<INSTALL_INTERFACE:include/FEM_Solver>
     $<BUILD_INTERFACE:${FEM_SPECTRA_INCLUDE_DIR}>
 )

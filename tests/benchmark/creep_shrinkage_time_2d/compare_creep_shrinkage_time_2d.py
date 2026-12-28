@@ -161,7 +161,7 @@ def main() -> int:
               f"{s97['EEFF']:.6e}")
 
         # 6) 探针只读内核（无自带力学、不实现求解器）
-        src = (bdir.parent / "creep_probe_2d.cpp").read_text(encoding="utf-8", errors="replace")
+        src = (bdir.parent / "probes" / "creep_probe_2d.cpp").read_text(encoding="utf-8", errors="replace")
         check("creep_probe_2d 只调 readModel2D + code_loads 拟合函数",
               "readModel2D" in src and "creepCoefficientAt" in src
               and "shrinkageStrainAt" in src and "assemble" not in src)
@@ -171,7 +171,7 @@ def main() -> int:
         # 6b) h 来源语义：*CREEP_MODEL H 是理论厚度 h=2A/u（非梁高），
         #     给定 H 时内核 m.creepH 覆盖单元 hTheory，探针与内核同源。
         #     防止未来有人改动覆盖逻辑后，探针(全桥 H)与内核(单元 hTheory)分叉。
-        src_core = (bdir.parent / "fem_2d.cpp").read_text(encoding="utf-8", errors="replace")
+        src_core = (bdir.parent / "src" / "fem_2d.cpp").read_text(encoding="utf-8", errors="replace")
         check("内核 creepCoefficientAt/shrinkageStrainAt 用 m.creepH 覆盖传入单元 h",
               src_core.count("m.creepH > 0.0 ? m.creepH : hMm") >= 2,
               "给定 H 时探针与 AEMM 同源")

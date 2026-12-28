@@ -138,7 +138,7 @@ def main() -> int:
 
     # ---------- 3. 源码契约 ----------
     print("\n[3] FE / BS 源码契约")
-    cpp = (FE_ROOT / "cable_solver.cpp").read_text(encoding="utf-8")
+    cpp = (FE_ROOT / "apps" / "cable_solver.cpp").read_text(encoding="utf-8")
     check("内核解析 *SUSP_BRIDGE_PLANE_n / *MAINCABLE_n / *HANGER_n",
           all(k in cpp for k in ("SUSP_BRIDGE_PLANE_", "MAINCABLE_", "HANGER_",
                                  "struct SuspPlane")))
