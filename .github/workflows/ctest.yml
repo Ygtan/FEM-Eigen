@@ -13,7 +13,7 @@ concurrency:
 jobs:
   windows-msys2:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     defaults:
       run:
         shell: msys2 {0}
@@ -47,7 +47,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFEM_USE_CHOLMOD=ON
-          cmake --build build --parallel 2
+          cmake --build build --parallel 4
 
       - name: Verify all Python-dependent tests were registered
         working-directory: FEM-Eigen
