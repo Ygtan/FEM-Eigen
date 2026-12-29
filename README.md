@@ -225,6 +225,13 @@ cmake --build "D:\AI-work\FEM-Eigen\build"
 > 这是环境问题，与代码无关，**重新执行一次 `cmake --build` 即可**。
 > 也可以换个构建目录或用 `-DCMAKE_DEPENDS_USE_COMPILER=FALSE` 重新配置绕开。
 
+### 1.4 GitHub Actions 持续集成
+
+`.github/workflows/ctest.yml` 在 Windows Runner 的 MSYS2 `MINGW64` 环境中安装
+GCC、CMake、Ninja、SuiteSparse 与 Python，并把 `BridgeStudio` 检出到同级目录，
+运行完整构建和 CTest。工作流先强制检查注册测试数必须为 60，防止缺少 Python
+导致依赖 Python 的回归项被静默跳过；随后执行 `ctest --output-on-failure -j2`。
+
 ---
 
 ## 2. 快速开始：运行示例

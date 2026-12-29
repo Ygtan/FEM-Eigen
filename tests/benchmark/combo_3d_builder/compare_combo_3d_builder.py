@@ -19,11 +19,18 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 FE_ROOT = ROOT.parents[2]                       # FEM-Eigen
 BS_ROOT = FE_ROOT.parent / "BridgeStudio"
+BENCH_ROOT = Path(__file__).resolve().parent.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+from _bridge_source import read_bridge_source  # noqa: E402
+
 RESULTS: list[tuple[bool, str, str]] = []
 KV = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\s]+)")
 
@@ -102,15 +109,14 @@ def main() -> int:
 
     # ---------- 2. 协作算例重放 ----------
     print("\n[2] 冻结算例重放与协作残差")
-    tmp = Path(__file__).parent / "_tmp_combo_builder"
+    tmp = Path(tempfile.mkdtemp(prefix="fem_combo_builder_"))
     work = tmp / case.stem
-    if work.exists():
-        shutil.rmtree(work)
     work.mkdir(parents=True)
     shutil.copy2(case, work / case.name)
     rc, err, raw = run_case(bin_dir, work, case)
     check("cable_solver 重放成功", rc == 0 and bool(raw), (err or "")[-160:])
     if rc != 0 or not raw:
+        shutil.rmtree(tmp, ignore_errors=True)
         return 1
     head, coop = parse_head(raw), parse_section(raw, "COOPERATIVE")
     c = doc["combo"]
@@ -150,10 +156,11 @@ def main() -> int:
     check("既有路径索数 = 主缆+吊索（无斜拉）",
           num(parse_head(raw2), "cables") == c["susp_segments"],
           f"got={num(parse_head(raw2), 'cables'):g}")
+    shutil.rmtree(tmp, ignore_errors=True)
 
     # ---------- 4. BS 源码契约 ----------
     print("\n[4] BridgeStudio 阶段二路由与 §3.7 参数")
-    combo_py = (BS_ROOT / "combo_3d.py").read_text(encoding="utf-8")
+    combo_py = read_bridge_source(BS_ROOT, "combo_3d.py")
     check("combo_3d.py 有 build_combo_3d 签名",
           "def build_combo_3d(" in combo_py
           and "-> tuple[ModelSpec3D, dict]" in combo_py)
@@ -161,14 +168,14 @@ def main() -> int:
     for key in ("susp_fraction", "side_stay_ratio", "tower_height_ratio",
                 "plane_count", "coop_boundary_node"):
         check(f"§3.7 参数 {key} 已登记", key in combo_py)
-    md_py = (BS_ROOT / "model_doc.py").read_text(encoding="utf-8")
+    md_py = read_bridge_source(BS_ROOT, "model_doc.py")
     check("model_doc 路由 combo_kind=STAY_SUSP → combo_3d",
           "combo_kind" in md_py and "_build_combo" in md_py
           and "from combo_3d import build_combo_3d" in md_py)
     check("12 格 BUILDERS / 6 kind 未被破坏",
           '("suspension", "3d"): "suspension"' in md_py
           and "BUILDERS: dict[tuple[str, str], str]" in md_py)
-    solver_py = (BS_ROOT / "solver_3d.py").read_text(encoding="utf-8")
+    solver_py = read_bridge_source(BS_ROOT, "solver_3d.py")
     check("solver_3d 第 5 键 combo 在位",
           '"combo": SolverSpec' in solver_py and 'return "combo"' in solver_py)
     spec = (BS_ROOT / "组合体系接入规格.md").read_text(encoding="utf-8")

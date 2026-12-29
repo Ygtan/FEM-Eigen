@@ -29,6 +29,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 FE_ROOT = ROOT.parents[2]                       # FEM-Eigen
 BS_ROOT = FE_ROOT.parent / "BridgeStudio"
+BENCH_ROOT = ROOT.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+from _bridge_source import read_bridge_source  # noqa: E402
+
 RESULTS: list[tuple[bool, str, str]] = []
 
 
@@ -169,7 +175,7 @@ def main() -> int:
 
     # ---------- 5. 默认零污染与源码契约 ----------
     print("\n[5] 默认零污染与 X20 源码契约")
-    md_py = (BS_ROOT / "model_doc.py").read_text(encoding="utf-8")
+    md_py = read_bridge_source(BS_ROOT, "model_doc.py")
     check("model_doc 路由 BEAM_ARCH → _build_beam_arch",
           "combo_kind" in md_py and "_build_beam_arch" in md_py
           and "from beam_arch_3d import build_beam_arch_3d" in md_py)
@@ -180,10 +186,10 @@ def main() -> int:
     check("BUILDERS 仍 13 格 / 7 kind",
           len(entries) == 13 and len(set(entries)) == 7,
           f"cells={len(entries)} kinds={len(set(entries))}")
-    solver_py = (BS_ROOT / "solver_3d.py").read_text(encoding="utf-8")
+    solver_py = read_bridge_source(BS_ROOT, "solver_3d.py")
     check("未新增梁拱专属求解键",
           '"beam_arch"' not in solver_py and "beam_arch" not in solver_py.split("_registry")[0][:2000])
-    ba_py = (BS_ROOT / "beam_arch_3d.py").read_text(encoding="utf-8")
+    ba_py = read_bridge_source(BS_ROOT, "beam_arch_3d.py")
     check("beam_arch_3d.py 签名与两种型式常量在位",
           "def build_beam_arch_3d(" in ba_py
           and "TIED_ARCH" in ba_py and "EXTERNAL_ARCH" in ba_py

@@ -1,0 +1,64 @@
+name: FEM-Eigen CTest
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: fem-eigen-ctest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-msys2:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout FEM-Eigen
+        uses: actions/checkout@v4
+        with:
+          path: FEM-Eigen
+
+      - name: Checkout BridgeStudio for cross-repository source contracts
+        uses: actions/checkout@v4
+        with:
+          repository: Ygtan/BridgeStudio
+          path: BridgeStudio
+
+      - name: Setup MINGW64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-suitesparse
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-numpy
+
+      - name: Configure and build
+        working-directory: FEM-Eigen
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFEM_USE_CHOLMOD=ON
+          cmake --build build --parallel 2
+
+      - name: Verify all Python-dependent tests were registered
+        working-directory: FEM-Eigen
+        run: |
+          ctest --test-dir build -N | tr -d '\r' | tee /tmp/ctest-list.txt
+          grep -q 'Total Tests: 60' /tmp/ctest-list.txt
+
+      - name: Run CTest 60/60
+        working-directory: FEM-Eigen
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+        run: ctest --test-dir build --output-on-failure -j2

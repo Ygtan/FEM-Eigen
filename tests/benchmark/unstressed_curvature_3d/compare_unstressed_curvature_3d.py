@@ -40,6 +40,11 @@ from build_reference import (  # noqa: E402
 RESULTS: list[tuple[bool, str, str]] = []
 FE_ROOT = HERE.parents[2]
 BS_ROOT = FE_ROOT.parent / "BridgeStudio"
+BENCH_ROOT = HERE.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+from _bridge_source import implementation_path, read_bridge_source  # noqa: E402
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -213,10 +218,10 @@ def main() -> int:
     bs_spec = BS_ROOT / "B类后续项接入规格.md"
     check("BS 规格登记 §4.1 本轮实现范围",
           bs_spec.exists() and "### 4.1 本轮实现范围" in bs_spec.read_text(encoding="utf-8"))
-    bs_cur = BS_ROOT / "curvature_3d.py"
+    bs_cur = implementation_path(BS_ROOT, "curvature_3d.py")
     check("BS 解析口径层存在", bs_cur.exists(), str(bs_cur))
     if bs_cur.exists():
-        bs = bs_cur.read_text(encoding="utf-8")
+        bs = read_bridge_source(BS_ROOT, "curvature_3d.py")
         check("BS 解析器只解析不重算", "UNSTRESSED_CURVATURE" in bs)
         check("BS 解析器口径层不含 EI 反算",
               "def parse" in bs and "M0Z" in bs)

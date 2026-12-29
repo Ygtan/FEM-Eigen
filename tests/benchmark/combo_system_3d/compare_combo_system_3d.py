@@ -32,6 +32,12 @@ HERE = Path(__file__).resolve().parent
 RESULTS: list[tuple[bool, str, str]] = []
 FE_ROOT = HERE.parents[2]
 BS_ROOT = FE_ROOT.parent / "BridgeStudio"
+BENCH_ROOT = HERE.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+from _bridge_source import read_bridge_source  # noqa: E402
+
 KV = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)")
 
 
@@ -234,7 +240,7 @@ def main() -> int:
           "} else {\n                // 目标索力全部由找形与荷载推出" in cpp)
     check("[COOPERATIVE] 段仅协作时写", "[COOPERATIVE]" in cpp
           and "if (cfg.cooperative)" in cpp)
-    fe = (BS_ROOT / "fem_eigen_3d.py").read_text(encoding="utf-8")
+    fe = read_bridge_source(BS_ROOT, "fem_eigen_3d.py")
     check("fem_eigen_3d.sections 登记 [COOPERATIVE]", '"cooperative"' in fe)
     spec = (BS_ROOT / "组合体系接入规格.md").read_text(encoding="utf-8")
     check("规格 §3.7 用户口径在位",

@@ -30,12 +30,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+BENCH_ROOT = HERE.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
 
 from build_reference import (  # noqa: E402
     DAT_CASES, FORCE_CASES, HARD_NEGATIVE, LEGACY_CASES, NORMAL, SOFT_NEG_FORCE,
     force_oracle, oracle, parse_3d_csv, parse_stage_force_txt,
     parse_stage_loss_txt, run, sha256,
 )
+from _bridge_source import read_bridge_source  # noqa: E402
 
 RESULTS: list[tuple[bool, str, str]] = []
 COMMON_KEYS = ("SIGMA_CON", "SL1", "SL2", "SL3", "SL4", "SL5", "SL6",
@@ -406,10 +410,10 @@ def main() -> int:
 
         # 9) BridgeStudio 侧源码契约守卫
         bs = Path(__file__).resolve().parents[3].parent / "BridgeStudio"
-        spec = (bs / "bridge_spec.py").read_text(encoding="utf-8", errors="replace")
-        py = (bs / "prestress_loss_2d.py").read_text(encoding="utf-8", errors="replace")
-        solve = (bs / "solve_2d.py").read_text(encoding="utf-8", errors="replace")
-        rep = (bs / "report_2d.py").read_text(encoding="utf-8", errors="replace")
+        spec = read_bridge_source(bs, "bridge_spec.py")
+        py = read_bridge_source(bs, "prestress_loss_2d.py")
+        solve = read_bridge_source(bs, "solve_2d.py")
+        rep = read_bridge_source(bs, "report_2d.py")
         check("BS StagePrestressDef 增 loss_ref 并映射 LOSSREF",
               "loss_ref: int = 0" in spec and 'f"LOSSREF={self.loss_ref}"' in spec)
         check("BS 阶段束校验引用完整性", "预应力束引用了不存在的" in spec)

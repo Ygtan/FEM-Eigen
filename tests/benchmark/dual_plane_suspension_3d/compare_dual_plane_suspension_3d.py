@@ -30,6 +30,12 @@ HERE = Path(__file__).resolve().parent
 RESULTS: list[tuple[bool, str, str]] = []
 FE_ROOT = HERE.parents[2]
 BS_ROOT = FE_ROOT.parent / "BridgeStudio"
+BENCH_ROOT = HERE.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+from _bridge_source import implementation_path, read_bridge_source  # noqa: E402
+
 KV = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)=([^\s]+)")
 
 
@@ -148,8 +154,8 @@ def main() -> int:
     check("多平面报告段仅多平面时输出",
           "susp_plane_count=%zu" in cpp and "plane_%zu_H_kN=" in cpp
           and "fit.planeH.size() > 1" in cpp)
-    spec = (BS_ROOT / "model_spec_3d.py").read_text(encoding="utf-8")
-    mirror = BS_ROOT / "dual_plane_3d.py"
+    spec = read_bridge_source(BS_ROOT, "model_spec_3d.py")
+    mirror = implementation_path(BS_ROOT, "dual_plane_3d.py")
     check("BridgeStudio 追加平面段 + 镜像模块在位",
           "SUSP_BRIDGE_PLANE_{_pi}" in spec
           and mirror.exists()
