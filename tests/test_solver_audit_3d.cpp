@@ -72,6 +72,7 @@ int main() {
     // 2. 显式 CHOLMOD：诊断记录 CHOLMOD 后端、无回退、自由度规模与残差，
     //    且解与默认 LDLT 逐值一致。
     lastSolveDiagnostics3D() = SolveDiagnostics3D{};
+#ifdef FEM_HAS_CHOLMOD
     const auto uCholmod = solveModel3D(m, SolverType::CHOLMOD);
     const auto sdCholmod = lastSolveDiagnostics3D();
     check(sdCholmod.backend == "CHOLMOD" && !sdCholmod.fellBack,
@@ -92,6 +93,18 @@ int main() {
     check(sdStages.backend == "CHOLMOD" && sdStages.dofs == nd
           && sdStages.solves >= 1,
           "solveModel3DStages 透传 CHOLMOD 并记录自由度规模");
+#else
+    bool threwCholmod = false, threwStages = false;
+    std::string whatCholmod, whatStages;
+    try { (void)solveModel3D(m, SolverType::CHOLMOD); }
+    catch (const std::exception& e) { threwCholmod = true; whatCholmod = e.what(); }
+    try { (void)solveModel3DStages(m, 6, 1e-4, SolverType::CHOLMOD); }
+    catch (const std::exception& e) { threwStages = true; whatStages = e.what(); }
+    check(threwCholmod && whatCholmod.find("CHOLMOD") != std::string::npos,
+          "CHOLMOD 未编入时一次性求解显式拒绝且不静默回退");
+    check(threwStages && whatStages.find("CHOLMOD") != std::string::npos,
+          "CHOLMOD 未编入时阶段入口显式拒绝且不静默回退");
+#endif
 
     // 4. 可复用分解路径 Factorization3D(CHOLMOD) 与一次性求解同口径：
     //    backend / 回退标志 / 自由度规模都要如实进诊断；
@@ -112,15 +125,15 @@ int main() {
           && close(uFac[0], 1.0) && close(uFac[1], 2.0),
           "Factorization3D(CHOLMOD) 后端与自由度规模如实入诊断");
 #else
-    bool threwCholmod = false;
+    bool threwFactory = false;
     std::string what;
     try {
         (void)solveSparse3D(K, F, SolverType::CHOLMOD);
     } catch (const std::exception& e) {
-        threwCholmod = true;
+        threwFactory = true;
         what = e.what();
     }
-    check(threwCholmod && what.find("CHOLMOD") != std::string::npos,
+    check(threwFactory && what.find("CHOLMOD") != std::string::npos,
           "CHOLMOD 未编入时显式请求失败且不静默回退");
 #endif
 

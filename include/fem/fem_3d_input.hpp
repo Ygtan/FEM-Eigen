@@ -1392,12 +1392,13 @@ inline Model3D readModel3D(const std::string& path) {
     // 新荷载字段不会自动带过去。这里显式拒绝，避免"写进去了却静默不生效"——
     // 这是 3D 内核历史上最坑的一类问题。需要阶段荷载时请用 *STAGE_LOAD。
     if (!m.stages.empty() &&
-        (!m.elemLoads.empty() || !m.selfWeights.empty() || m.g.squaredNorm() > 0.0 ||
+        (!m.loads.empty() || !m.elemLoads.empty() || !m.selfWeights.empty() ||
+         m.g.squaredNorm() > 0.0 ||
          m.uniformTemp != 0.0 || !m.elemTemps.empty() || !m.tempProfiles.empty()))
         throw std::runtime_error(
-            "3D 阶段求解不接受顶层 *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
+            "3D 阶段求解不接受顶层 *CLOAD / *ELEMENT_LOAD / *GRAVITY / *SELF_WEIGHT / *TEMPERATURE / "
             "*ELEMENT_TEMPERATURE / 顶层 *TEMP_PROFILE；阶段分布荷载请用逐阶段 "
-            "*STAGE_ELEMENT_LOAD，阶段重力/自重请用 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT，"
+            "*STAGE_LOAD / *STAGE_ELEMENT_LOAD，阶段重力/自重请用 *STAGE_GRAVITY / *STAGE_SELF_WEIGHT，"
             "阶段温度请用 *STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE，"
             "温度梯度请用 *STAGE_TEMP_PROFILE 按阶段表达");
     for (auto& [eid, dofs] : pendingReleases) {

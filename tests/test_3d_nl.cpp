@@ -1892,6 +1892,65 @@ void testNonlinearStageBoundary() {
           1.0, 0.0);
 }
 
+void testNonlinearStageCombinedLoads() {
+    std::printf("\n[非线性阶段温度+重力累计与顶层荷载拒绝]\n");
+    const double L = 10.0, E = 3.0e10, A = 0.25, I = 1.0;
+    const double alpha = 1.0e-5, h = 2.0, dT = 15.0;
+    const double dens = 2500.0, g = 9.81;
+    Model3D m;
+    m.nodes[1] = Vec3(0.0, 0.0, 0.0);
+    m.nodes[2] = Vec3(L, 0.0, 0.0);
+    Element3D e;
+    e.id = 1; e.type = "BEAM"; e.n1 = 1; e.n2 = 2;
+    e.E = E; e.A = A; e.Iy = I; e.Iz = I;
+    e.J = 0.1; e.G = 1.25e10; e.alpha = alpha; e.h = h; e.dens = dens;
+    m.elements.push_back(e);
+    for (int d = 1; d <= 6; ++d) m.constraints.push_back({1, d, 0.0, 0.0});
+    Model3D::Stage3D s1, s2;
+    s1.id = 1; s1.activate = {1};
+    s1.hasUniformTemp = true; s1.uniformTemp = dT;
+    s2.id = 2; s2.hasGravity = true; s2.gravity = Vec3(0.0, 0.0, -g);
+    m.stages = {s1, s2};
+    NonlinearOptions3D opt;
+    opt.loadSteps = 4;
+    const auto rs = solveModel3DStagesNonlinear(m, opt);
+    const int ux = rs[1].dm.safeDof(2, 0);
+    const int uz = rs[1].dm.safeDof(2, 2);
+    const double exactUx = alpha * dT * L;
+    const double q = dens * A * g;
+    const double exactUz = -q * std::pow(L, 4) / (8.0 * E * I);
+    const auto rel = [](double got, double want) {
+        return std::abs(got - want) / std::max(std::abs(want), 1e-30);
+    };
+    check("非线性两阶段温度+重力均收敛",
+          rs.size() == 2 && rs[0].converged && rs[1].converged ? 1.0 : 0.0,
+          1.0, 0.0);
+    check("阶段2保留阶段1均匀温度并叠加本阶段重力挠度",
+          rel(rs[1].u[ux], exactUx), 0.0, 2e-4);
+    check("阶段2重力挠度命中 qL^4/(8EI)",
+          rel(rs[1].u[uz], exactUz), 0.0, 5e-4);
+
+    Model3D bad;
+    bad.nodes = m.nodes;
+    bad.elements = m.elements;
+    bad.constraints = m.constraints;
+    Model3D::Stage3D s3;
+    s3.id = 1; s3.activate = {1};
+    bad.stages = {s3};
+    bad.loads.push_back({2, 3, -1000.0});
+    bool fwdRejected = false, backRejected = false;
+    std::string fwdWhat, backWhat;
+    try { (void)solveModel3DStagesNonlinear(bad, opt); }
+    catch (const std::exception& ex) { fwdRejected = true; fwdWhat = ex.what(); }
+    try { (void)solveModel3DStagesBackwardNonlinear(bad, opt); }
+    catch (const std::exception& ex) { backRejected = true; backWhat = ex.what(); }
+    check("非线性正/倒拆拒绝顶层 *CLOAD，不静默丢弃",
+          fwdRejected && backRejected
+          && fwdWhat.find("顶层 *CLOAD") != std::string::npos
+          && backWhat.find("顶层 *CLOAD") != std::string::npos
+          ? 1.0 : 0.0, 1.0, 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1925,6 +1984,7 @@ int main() {
         testNonlinearStageTemperature();
         testNonlinearStageUnload();
         testNonlinearStageBoundary();
+        testNonlinearStageCombinedLoads();
     } catch (const std::exception& e) {
         std::printf("\n[ERROR] 异常: %s\n", e.what());
         ++g_fail;

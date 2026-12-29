@@ -46,6 +46,47 @@ std::string threeCables(const std::string& extra = "",
            + flag + "\n*END\n";
 }
 
+// 单索受拉测试：正的收缩/初应变让自由端产生缩短趋势，再叠加外拉力。
+// 正确恢复轴力时必须扣回初应变项，末轮 N=+1e5 N（拉力），不能误判为
+// -1e5 N 受压而退出。
+std::string strainCable(bool shrinkage) {
+    std::string body = "*NODE\n"
+                       "1 0 0 0\n"
+                       "2 1 0 0\n"
+                       "*ET\n1 CABLE\n"
+                       "*MP\n1 E=200e9\n"
+                       "*R\n1 A=0.01 ";
+    body += shrinkage ? "" : "ISTRN=1e-4";
+    body += "\n";
+    if (shrinkage) body += "*SHRINKAGE ECS=1e-4\n";
+    body += "*TYPE,1\n*MAT,1\n*REAL,1\n"
+            "*EN,1,1,2\n"
+            "*BOUNDARY\n1 1-3\n2 2-3\n"
+            "*CLOAD\n2 1 100000\n"
+            "*CABLE_TENSION_ONLY\n*END\n";
+    return body;
+}
+
+// 四索冗余体系：全激活时索 1/4 受压；先退出 1/4 后，已退出的索 4
+// 在剩余位移下转为受拉，必须重新激活，最终活动集为 {2,3,4}。
+// 几何与荷载按 EA=1 的无量纲算例缩放，EA=2e9 N 时位移约 +1.002/+0.175 mm。
+std::string redundantFourCables() {
+    return "*NODE\n"
+           "1 0.22062072 1.24756569 0\n"
+           "2 -0.94193864 0.80465423 0\n"
+           "3 -0.46722349 -0.80827693 0\n"
+           "4 0.13528555 -1.22043602 0\n"
+           "5 0 0 0\n"
+           "*ET\n1 CABLE\n"
+           "*MP\n1 E=200e9\n"
+           "*R\n1 A=0.01\n"
+           "*TYPE,1\n*MAT,1\n*REAL,1\n"
+           "*EN,1,1,5\n*EN,2,2,5\n*EN,3,3,5\n*EN,4,4,5\n"
+           "*BOUNDARY\n1 1-3\n2 1-3\n3 1-3\n4 1-3\n5 3\n"
+           "*CLOAD\n5 1 1.48388874e6\n5 2 6.3262964e5\n"
+           "*CABLE_TENSION_ONLY MAX_ITER=10 TOL=1e-6\n*END\n";
+}
+
 bool rejects(const std::string& body, const std::string& needle) {
     auto p = writeCase("bad", body);
     bool threw = false;
@@ -100,6 +141,48 @@ int main() {
           "MAX_ITER / TOL 可选字段解析");
     check(std::abs(solveModel3D(m2)[9] - 500.0 / ea) < 1e-12,
           "带容差参数仍收敛到同一活动集");
+
+    // 初应变 / 收缩必须纳入轴力判据（否则会被误判为受压退出）
+    for (const bool shrink : {false, true}) {
+        lastSolveDiagnostics3D() = SolveDiagnostics3D{};
+        const std::string tag = shrink ? "shrink" : "istrn";
+        auto ps = writeCase(tag, strainCable(shrink));
+        Model3D ms = readModel3D(ps.string());
+        const std::vector<double> us = solveModel3D(ms);
+        const auto& sds = lastSolveDiagnostics3D();
+        const DofMap3D dms = buildDofMap3D(ms);
+        const int ux = dms.safeDof(2, 0);
+        check(sds.tensionOnly == "converged" && sds.tensionOnlyRounds == 1
+              && sds.tensionOnlyDeactivated.empty(),
+              std::string(tag) + "：初应变/收缩参与只受拉判据后保持激活");
+        check(std::abs(us[ux] + 5e-5) < 1e-12,
+              std::string(tag) + "：受拉平衡位移为 -5e-5 m");
+        check(std::abs(sds.tensionOnlyMinActiveN - 1e5) < 1e-3,
+              std::string(tag) + "：恢复轴力为 +1e5 N");
+        std::error_code ec;
+        std::filesystem::remove(ps, ec);
+    }
+
+    // 冗余索系：退出后允许重新激活，不能停在错误的单调活动集
+    lastSolveDiagnostics3D() = SolveDiagnostics3D{};
+    auto pr = writeCase("reactivate", redundantFourCables());
+    Model3D mr = readModel3D(pr.string());
+    const std::vector<double> ur = solveModel3D(mr);
+    const auto& sdr = lastSolveDiagnostics3D();
+    const DofMap3D dmr = buildDofMap3D(mr);
+    const int ux = dmr.safeDof(5, 0);
+    const int uy = dmr.safeDof(5, 1);
+    check(sdr.tensionOnly == "converged" && sdr.tensionOnlyRounds == 3,
+          "冗余四索：活动集经退出/重激活三轮收敛");
+    check(sdr.tensionOnlyDeactivated == "1",
+          "冗余四索：最终仅索 1 退出，索 4 已重新激活");
+    check(sdr.tensionOnlyMinActiveN > 8e4,
+          "冗余四索：末轮全部激活索均受拉");
+    check(std::abs(ur[ux] - 1.0017109008e-3) < 2e-8
+              && std::abs(ur[uy] - 1.7459410163e-4) < 2e-8,
+          "冗余四索：位移命中最终活动集 {2,3,4} 的闭式解");
+    std::error_code er;
+    std::filesystem::remove(pr, er);
 
     // 路由守卫：垂度/Ernst/阶段/无索/非法参数一律拒绝并指向 cable_stayed
     check(rejects(threeCables("W=100", "*CABLE_TENSION_ONLY"), "cable_stayed"),

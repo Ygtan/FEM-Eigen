@@ -135,6 +135,27 @@ int main() {
 )", "*DO 循环体只支持 *EN"), "*DO 非法循环体必须拒绝");
     check(rejects("*NODE\n1 0 0 0\n2 1 0 0\n*DO I 1 100001\n*EN,I,1,2\n*ENDDO\n*END\n",
                   "展开次数超过上限"), "*DO 超过展开上限必须拒绝");
+    check(rejects(R"(*NODE
+1 0 0 0
+2 1 0 0
+*ET
+1 BEAM
+*MP
+1 E=200e9
+*R
+1 A=0.01 IY=1e-8 IZ=1e-8 J=1e-8 G=80e9
+*TYPE,1
+*MAT,1
+*REAL,1
+*EN,1,1,2
+*BOUNDARY
+1 1-6 0.0
+*CLOAD
+2 3 -1000
+*STAGE
+1 ACTIVE=1
+*END
+)", "顶层 *CLOAD"), "阶段模型顶层 *CLOAD 必须拒绝而非静默丢弃");
 
     // Factorization3D 回代后必须与一次求解同级检查残差，不能只查 NaN/Inf。
     SparseMat3D badMat(2, 2);

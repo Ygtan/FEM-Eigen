@@ -24,6 +24,17 @@
 
 namespace fem {
 
+inline void rejectNonlinearStageTopLevelLoads3D(const Model3D& m) {
+    if (!m.loads.empty() || !m.elemLoads.empty() || !m.gravityLoads.empty()
+        || m.g.squaredNorm() > 0.0 || !m.selfWeights.empty()
+        || m.uniformTemp != 0.0 || !m.elemTemps.empty()) {
+        throw std::runtime_error(
+            "三维非线性阶段求解不接受顶层 *CLOAD / *ELEMENT_LOAD / *GRAVITY / "
+            "*SELF_WEIGHT / *TEMPERATURE / *ELEMENT_TEMPERATURE；请改用阶段荷载、"
+            "阶段重力/自重和阶段温度入口");
+    }
+}
+
 // ==================== 施工阶段倒拆（3D，非线性口径，opt-in）====================
 //
 // 无应力状态法应该用这个版本。与线性版（fem_3d.hpp 的
@@ -52,6 +63,7 @@ inline std::vector<StageResult3D> solveModel3DStagesBackwardNonlinear(
             throw std::runtime_error(
                 "三维非线性倒拆暂不支持阶段温度（*STAGE_TEMP_PROFILE / "
                 "*STAGE_TEMPERATURE / *STAGE_ELEMENT_TEMPERATURE）；温度作用需按正装阶段输入");
+    rejectNonlinearStageTopLevelLoads3D(m);
     const StageCumulative3D c = buildStageCumulative3D(m);
     const int n = static_cast<int>(c.stages.size());
     std::vector<StageResult3D> out;
@@ -106,6 +118,7 @@ inline std::vector<NLStageResult3D> solveModel3DStagesNonlinear(
     if (!m.tempProfiles.empty())
         throw std::runtime_error(
             "三维非线性阶段求解不支持顶层 *TEMP_PROFILE；请用 *STAGE_TEMP_PROFILE 按阶段施加");
+    rejectNonlinearStageTopLevelLoads3D(m);
     // 非线性阶段全量平衡：阶段分布荷载 / 重力自重 / 温度与节点荷载 loadSum 同口径
     // 逐阶段累计，按参考构形冻结为保守外力（见 solveModel3DNonlinear 的 Fext）。
     std::map<int, std::vector<Model3D::ElemLoad3D>> cumElemLoads;

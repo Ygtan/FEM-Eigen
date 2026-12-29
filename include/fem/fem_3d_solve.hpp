@@ -849,8 +849,8 @@ inline Assembled3D assembleModel3D(const Model3D& m) {
     return a;
 }
 
-// 线性 CABLE 轴力（拉为正）：与 compute3DStageEnvelope 的轴向内力同口径，
-// 只是把位移换成给定向量，供只受拉活动集迭代判定受压退出。
+// 线性 CABLE 轴力（拉为正）：与 assembleModel3D 的刚度/等效荷载同口径，
+// 供只受拉活动集迭代判定激活状态（含初应变、收缩与均匀温度）。
 inline double cableAxialForce3D(const Model3D& m, const Element3D& e,
                                 const Eigen::VectorXd& u, const DofMap3D& dm) {
     const Vec3 d = m.nodes.at(e.n2) - m.nodes.at(e.n1);
@@ -868,7 +868,11 @@ inline double cableAxialForce3D(const Model3D& m, const Element3D& e,
         if (et.elem == e.id && upperAscii3(et.kind) == "UNIFORM")
             thermalStrain += e.alpha * et.dT;
     const double Eeff = effectiveModulus3D(m, e);
-    return Eeff * e.A / L * dL - Eeff * e.A * thermalStrain;
+    // 装配阶段把 istrn / 收缩作为反向等效节点力施加；固定端或受约束时
+    // 它们产生拉力，自由杆收缩时应被位移项精确抵消，故恢复轴力必须加回。
+    const double eigenstrain = e.istrn + m.shrinkageEcs + e.ecs;
+    return Eeff * e.A / L * dL - Eeff * e.A * thermalStrain
+           + Eeff * e.A * eigenstrain;
 }
 
 inline std::vector<double> solveModel3D(
@@ -877,38 +881,56 @@ inline std::vector<double> solveModel3D(
         const Assembled3D a = assembleModel3D(m);
         return toStdVec(solveSparse3D(a.K, a.F, type));
     }
-    // G22 opt-in：只受拉活动集迭代。每轮解出位移后把受压 CABLE 置空重解，
-    // 直到无新增受压索；单调删刚度，故不会震荡。压力容差默认 0（严格 N<0）。
+    // G22 opt-in：只受拉活动集迭代。受压激活索退出，同时检查已退出索在当前
+    // 位移下的试探轴力；若转为受拉则重新激活（避免单调删除漏掉真实活动集）。
+    // 空集/每次变化后求解，检测到集合重复即报 cycle；压力容差默认 0。
     Model3D mc = m;
-    mc.inactiveCables.clear();
+    std::set<int> inactive;
+    std::set<std::set<int>> visited;
+    visited.insert(inactive);
     auto& sd = lastSolveDiagnostics3D();
-    std::string status = "converged";
+    std::string status = "max_iter";
     int rounds = 0;
     Eigen::VectorXd u = Eigen::VectorXd::Zero(1);
     const int maxIter = m.cableTensionOnlyMaxIter > 0 ? m.cableTensionOnlyMaxIter : 30;
     try {
-        for (int it = 0; it <= maxIter; ++it) {
+        for (int it = 0; it < maxIter; ++it) {
+            mc.inactiveCables = inactive;
             const Assembled3D a = assembleModel3D(mc);
             u = solveSparse3D(a.K, a.F, type);
-            std::vector<int> compressed;
+            std::set<int> next = inactive;
             double minN = 0.0;
             bool hasActive = false;
             for (const auto& e : mc.elements) {
-                if (e.type != "CABLE" || mc.inactiveCables.count(e.id)) continue;
+                if (e.type != "CABLE") continue;
                 const double N = cableAxialForce3D(mc, e, u, a.dm);
-                if (!hasActive || N < minN) { minN = N; hasActive = true; }
-                if (N < -m.cableTensionOnlyTol) compressed.push_back(e.id);
+                if (!inactive.count(e.id)) {
+                    if (!hasActive || N < minN) { minN = N; hasActive = true; }
+                    if (N < -m.cableTensionOnlyTol) next.insert(e.id);
+                } else if (N > m.cableTensionOnlyTol) {
+                    next.erase(e.id);
+                }
             }
             rounds = it + 1;
             sd.tensionOnlyMinActiveN = hasActive ? minN : 0.0;
-            if (compressed.empty()) break;
-            for (int id : compressed) mc.inactiveCables.insert(id);
-            if (it == maxIter) status = "max_iter";
+            if (next == inactive) {
+                status = "converged";
+                break;
+            }
+            if (!visited.insert(next).second) {
+                status = "cycle";
+                break;
+            }
+            if (it + 1 >= maxIter) {
+                status = "max_iter";
+                break;
+            }
+            inactive = std::move(next);
         }
     } catch (const std::runtime_error& e) {
         std::ostringstream ids;
         bool first = true;
-        for (int id : mc.inactiveCables) {
+        for (int id : inactive) {
             if (!first) ids << ",";
             ids << id; first = false;
         }
@@ -918,7 +940,7 @@ inline std::vector<double> solveModel3D(
     }
     std::ostringstream ids;
     bool first = true;
-    for (int id : mc.inactiveCables) {
+    for (int id : inactive) {
         if (!first) ids << ",";
         ids << id; first = false;
     }

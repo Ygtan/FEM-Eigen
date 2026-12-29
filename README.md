@@ -115,6 +115,12 @@
 > 影响线与 `STAGE1` 活载位移。含 `*STAGE` 模型混用顶层分布/重力/自重/温度仍显式拒绝。
 > 回归 `test_3d` **285/285**、`test_3d_nl` **140/140**。
 
+> **2026-12-29 三维非线性阶段累计荷载与顶层混用守卫**：非线性正装/倒拆
+> 现在显式拒绝顶层 `*CLOAD` / `*ELEMENT_LOAD` / `*GRAVITY` / `*SELF_WEIGHT` /
+> `*TEMPERATURE` / `*ELEMENT_TEMPERATURE`，不再静默忽略；输入解析对 `*CLOAD +
+> *STAGE` 同样硬报错。新增两阶段“阶段1均匀温度 + 阶段2重力”累计全量平衡
+> 解析锚点，验证前一阶段温度在后续全量平衡中保留并叠加本阶段自重挠度。
+
 - 单元：一维/二维/三维桁架（杆）、二维平面应力三角形（CST）、三维四面体（T4）、二维欧拉梁、
   只受拉索（CABLE）、只受压杆（STRUT）。
 - 三维梁格：三维桁架/梁、混合自由度、施工阶段（含阶段调索 `TENSION=` / `L0=`、阶段分布荷载 `*STAGE_ELEMENT_LOAD`、阶段重力/自重 `*STAGE_GRAVITY` / `*STAGE_SELF_WEIGHT`、阶段均匀/线性温度 `*STAGE_TEMPERATURE` / `*STAGE_ELEMENT_TEMPERATURE`）、预应力（含阶段束逐节点 `PROFILE=`）、徐变收缩、梁端释放（`*RELEASE`，线性静力/阶段、模态/屈曲；自动/显式冲击活载可用）、影响线/面、多车道活载和包络；无 `*STAGE` 非阶段静力模型自动回退静态求解并以单阶段摘要输出顶层集中/分布/重力/自重/温度结果（含阶段模型顶层分布/重力/自重/温度仍拒绝）。
@@ -228,10 +234,12 @@ cmake --build "D:\AI-work\FEM-Eigen\build"
 ### 1.4 GitHub Actions 持续集成
 
 `.github/workflows/ctest.yml` 在 Windows Runner 的 MSYS2 `MINGW64` 环境中安装
-GCC、CMake、Ninja、SuiteSparse 与 Python，并把 `BridgeStudio` 检出到同级目录，
+GCC、CMake、Ninja 与 Python，并把 `BridgeStudio` 检出到同级目录，
 运行完整构建和 CTest。工作流先强制检查注册测试数必须为 60，防止缺少 Python
 导致依赖 Python 的回归项被静默跳过；随后执行 `ctest --output-on-failure -j2`。
 该工具链与仓库冻结输出一致，并显式确认 `msystem-mingw64` 弃用告警。
+CI 的 MINGW64 仓库当前不再提供 SuiteSparse/Python-NumPy，因此关闭可选 CHOLMOD
+后端；`solver_audit_cholmod_3d` 在该环境验证的是“显式请求必须拒绝且不得静默回退”。
 
 ---
 
