@@ -61,4 +61,50 @@ jobs:
         env:
           PYTHONUTF8: "1"
           PYTHONIOENCODING: utf-8
-        run: ctest --test-dir build --output-on-failure -j2
+        run: ctest --test-dir build --output-on-failure --output-junit ctest-results.xml -j2
+
+      - name: Report failed CTest cases
+        if: failure()
+        shell: pwsh
+        run: |
+          $xmlPath = "FEM-Eigen/build/ctest-results.xml"
+          if (-not (Test-Path $xmlPath)) {
+            Write-Host "::error title=CTest failed::Missing $xmlPath"
+            exit 0
+          }
+          [xml]$doc = Get-Content -Raw -Encoding UTF8 $xmlPath
+          $failed = @($doc.SelectNodes("//testcase") | Where-Object {
+            $_.status -ne "run" -or $_.SelectSingleNode("failure") -ne $null
+          } | ForEach-Object { $_.name })
+          $logPath = "FEM-Eigen/build/Testing/Temporary/LastTest.log"
+          $log = if (Test-Path $logPath) { Get-Content -Raw -Encoding UTF8 $logPath } else { "" }
+          foreach ($name in $failed) {
+            $pattern = "(?ms)^\d+/\d+ Test: " + [regex]::Escape($name) + "\r?\n.*?^Output:\r?\n-{10,}\r?\n(.*?)^<end of output>"
+            $m = [regex]::Match($log, $pattern)
+            $lines = @()
+            if ($m.Success) {
+              $body = @($m.Groups[1].Value -split "\r?\n" | Where-Object { $_.Trim() })
+              $hits = @($body | Where-Object {
+                $_ -match '(?i)(FAIL|ERROR|Traceback|Assertion|mismatch|exception|not found|missing|timeout|\u5931\u8d25|\u9519\u8bef|\u4e0d\u4e00\u81f4)'
+              })
+              if ($hits.Count -gt 0) { $lines = @($hits | Select-Object -First 12) }
+              else { $lines = @($body | Select-Object -Last 12) }
+            } else {
+              $lines = @("output not found in LastTest.log")
+            }
+            $summary = (($lines -join "`n") -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A')
+            if ($summary.Length -gt 1800) { $summary = $summary.Substring(0, 1800) + '...' }
+            Write-Host "::error title=CTest failed: $name::$summary"
+            Write-Host "===== $name ====="
+            $lines | ForEach-Object { Write-Host $_ }
+          }
+
+      - name: Upload CTest diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-diagnostics-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          path: |
+            FEM-Eigen/build/ctest-results.xml
+            FEM-Eigen/build/Testing/Temporary/LastTest.log

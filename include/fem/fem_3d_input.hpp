@@ -1391,6 +1391,14 @@ inline Model3D readModel3D(const std::string& path) {
     // 阶段增量法用 solveModel3DStages 手工构造 mc（只拷贝 loads = st.loads），
     // 新荷载字段不会自动带过去。这里显式拒绝，避免"写进去了却静默不生效"——
     // 这是 3D 内核历史上最坑的一类问题。需要阶段荷载时请用 *STAGE_LOAD。
+    // 只受拉与阶段的冲突优先于顶层荷载检查：即使模型同时带了顶层
+    // *CLOAD，也应直接提示改走 cable_stayed 共转列式内核，而不是先报
+    // 顶层荷载混用。
+    if (m.cableTensionOnly && !m.stages.empty())
+        throw std::runtime_error(
+            "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
+            "施工阶段张拉/成桥态请走 cable_stayed 共转列式内核");
+
     if (!m.stages.empty() &&
         (!m.loads.empty() || !m.elemLoads.empty() || !m.selfWeights.empty() ||
          m.g.squaredNorm() > 0.0 ||
@@ -1632,10 +1640,6 @@ inline Model3D readModel3D(const std::string& path) {
                 "K0COUPLE=1 要求至少有一个 BEAM 单元给了 K0Y/K0Z，否则没有可耦合的 κ0");
     }
     if (m.cableTensionOnly) {
-        if (!m.stages.empty())
-            throw std::runtime_error(
-                "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
-                "施工阶段张拉/成桥态请走 cable_stayed 共转列式内核");
         bool anyCable = false;
         for (const auto& e : m.elements) {
             if (e.type != "CABLE") continue;
