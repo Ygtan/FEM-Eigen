@@ -227,10 +227,11 @@ cmake --build "D:\AI-work\FEM-Eigen\build"
 
 ### 1.4 GitHub Actions 持续集成
 
-`.github/workflows/ctest.yml` 在 Windows Runner 的 MSYS2 `UCRT64` 环境中安装
+`.github/workflows/ctest.yml` 在 Windows Runner 的 MSYS2 `MINGW64` 环境中安装
 GCC、CMake、Ninja、SuiteSparse 与 Python，并把 `BridgeStudio` 检出到同级目录，
 运行完整构建和 CTest。工作流先强制检查注册测试数必须为 60，防止缺少 Python
 导致依赖 Python 的回归项被静默跳过；随后执行 `ctest --output-on-failure -j2`。
+该工具链与仓库冻结输出一致，并显式确认 `msystem-mingw64` 弃用告警。
 
 ---
 
@@ -561,6 +562,10 @@ int main() {
 - `*ANALYSIS TYPE=NONLINEAR` 启用**方案 C**：Newton-Raphson 几何非线性（轴向单元） + cable/strut 开关；
   `TOL` 和 `MAXITER` 可分别控制收敛容差和最大迭代次数。
 - 方案 C 中 `SimplicialLDLT`、`CHOLMOD`、`AMGCL` 仍作为 Newton 迭代内部的线性求解器使用；切线非正定时可改用 `--solver LU` 或 `--solver BICGSTAB`。
+- 三维线性静力的 `*CABLE_TENSION_ONLY`（G22 opt-in）每轮同时执行：激活索
+  `N < -TOL` 退出、已退出索试探轴力 `N > TOL` 重新激活；活动集重复则报
+  `cycle`，达到 `MAX_ITER` 报 `max_iter`。轴力恢复包含 `ISTRN`、`ECS` 与
+  温度项，与装配等效荷载同源；仍不接受带垂度、`L0` 或施工阶段的模型。
 
 **混凝土梁预应力 `*PRESTRESS`**：
 

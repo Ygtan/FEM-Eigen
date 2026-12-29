@@ -29,17 +29,18 @@ jobs:
           repository: Ygtan/BridgeStudio
           path: BridgeStudio
 
-      - name: Setup UCRT64 toolchain
+      - name: Setup MINGW64 toolchain
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
           install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-suitesparse
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-python-numpy
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-suitesparse
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-numpy
 
       - name: Configure and build
         working-directory: FEM-Eigen
