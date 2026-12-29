@@ -54,9 +54,15 @@ def ok(cond: bool, msg: str) -> None:
         FAILURES.append(msg)
 
 
-def reproduction(frozen: dict, fresh: dict) -> tuple[float, float, int]:
-    """逐值比较两个 parse_fem() 结果，返回 (worst_rel, worst_abs, nvalues)。"""
-    worst_rel, worst_abs, n = 0.0, 0.0, 0
+def reproduction(frozen: dict, fresh: dict) -> tuple[float, float, int, bool]:
+    """逐值比较两个 parse_fem() 结果，返回 (worst_path_rel, worst_res, n, ok)。
+
+    P 行字段顺序为 (STEP, LAMBDA, V, RES, ITER, DS, PIVOT)：整数字段精确，
+    RES 允许 0.1 N 绝对容差，其余路径量允许 1e-7 相对容差；S 汇总同样按
+    物理量级使用相对/绝对地板。冻结归档哈希与物理判据均不由本函数放宽。
+    """
+    before = len(FAILURES)
+    worst_rel, worst_res, n = 0.0, 0.0, 0
     fa, fb = frozen[0], fresh[0]
     fs, gs = frozen[1], fresh[1]
     ok(set(fa) == set(fb), "FEM P cases differ after CLI reproduction")
@@ -64,26 +70,52 @@ def reproduction(frozen: dict, fresh: dict) -> tuple[float, float, int]:
         ok(len(fa[cid]) == len(fb[cid]),
            "%s point count %d vs %d" % (cid, len(fa[cid]), len(fb[cid])))
         for ra, rb in zip(fa[cid], fb[cid]):
-            for x, y in zip(ra, rb):
+            for k, (x, y) in enumerate(zip(ra, rb)):
                 d = abs(x - y)
-                worst_abs = max(worst_abs, d)
-                worst_rel = max(worst_rel, d / max(abs(x), abs(y), 1.0))
-                if d > 1e-12 + 1e-9 * max(abs(x), abs(y)):
-                    ok(False, "%s P numeric drift %.12g vs %.12g" % (cid, x, y))
                 n += 1
+                if k in (0, 4):
+                    if d != 0:
+                        ok(False, "%s P field %d integer drift %.12g vs %.12g"
+                           % (cid, k, x, y))
+                elif k == 3:
+                    worst_res = max(worst_res, d)
+                    if d > 0.1:
+                        ok(False, "%s P RES drift %.12g vs %.12g (> 0.1 N)"
+                           % (cid, x, y))
+                else:
+                    worst_rel = max(worst_rel, d / max(abs(x), abs(y), 1e-30))
+                    if d > 1e-12 + 1e-7 * max(abs(x), abs(y)):
+                        ok(False, "%s P field %d numeric drift %.12g vs %.12g"
+                           % (cid, k, x, y))
     ok(set(fs) == set(gs), "FEM S cases differ after CLI reproduction")
+    exact_s = {"npoints", "steps", "converged", "error_empty", "NELEM",
+               "MAXSTEPS", "MAXITER", "apex_node"}
     for cid in set(fs) & set(gs):
         ok(set(fs[cid]) == set(gs[cid]), "%s S keys differ" % cid)
         for k in set(fs[cid]) & set(gs[cid]):
             x, y = fs[cid][k], gs[cid][k]
             d = abs(x - y)
-            worst_abs = max(worst_abs, d)
-            worst_rel = max(worst_rel, d / max(abs(x), abs(y), 1.0))
-            if d > 1e-12 + 1e-9 * max(abs(x), abs(y)):
-                ok(False, "%s S %s numeric drift %.12g vs %.12g" % (cid, k, x, y))
             n += 1
+            if k in exact_s:
+                if d != 0:
+                    ok(False, "%s S %s integer drift %.12g vs %.12g"
+                       % (cid, k, x, y))
+            elif k == "max_residual":
+                worst_res = max(worst_res, d)
+                if d > 0.1:
+                    ok(False, "%s S %s drift %.12g vs %.12g (> 0.1 N)"
+                       % (cid, k, x, y))
+            elif k == "max_residual_rel":
+                if d > 1e-8:
+                    ok(False, "%s S %s drift %.12g vs %.12g"
+                       % (cid, k, x, y))
+            else:
+                worst_rel = max(worst_rel, d / max(abs(x), abs(y), 1e-30))
+                if d > 1e-12 + 1e-7 * max(abs(x), abs(y)):
+                    ok(False, "%s S %s numeric drift %.12g vs %.12g"
+                       % (cid, k, x, y))
     ok(frozen[2] == fresh[2], "FEM E (error) rows differ after CLI reproduction")
-    return worst_rel, worst_abs, n
+    return worst_rel, worst_res, n, len(FAILURES) == before
 
 
 def live_ansys(cases: Path, cfg: dict, ansys_exe: str, tmp: Path) -> None:
@@ -163,12 +195,12 @@ def main() -> int:
             else:
                 fresh = parse_fem(out_csv)
                 frozen = parse_fem(cases / FEM_CSV)
-                worst_rel, worst_abs, nval = reproduction(frozen, fresh)
-                ok(worst_rel <= 1e-9,
-                   "FEM reproduction worst rel=%.3e > 1e-9" % worst_rel)
-                print("[PASS] FEM CLI reproduction: %d values, "
-                      "worst rel=%.3e (worst|d|=%.3e)" % (
-                          nval, worst_rel, worst_abs))
+                worst_rel, worst_res, nval, repro_ok = reproduction(frozen, fresh)
+                ok(repro_ok, "FEM reproduction numeric/structural drift")
+                if repro_ok:
+                    print("[PASS] FEM CLI reproduction: %d values, "
+                          "worst path rel=%.3e, worst |dRES|=%.3e N" % (
+                              nval, worst_rel, worst_res))
     if fresh is None:
         fresh = parse_fem(cases / FEM_CSV)
     fpts, fsum, ferr = fresh

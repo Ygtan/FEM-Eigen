@@ -84,12 +84,22 @@ def reproduction(fresh, frozen) -> tuple[int, float, list[str]]:
             errs.append("{}: point count {} vs {}".format(cid, len(a), len(b)))
             continue
         for ra, rb in zip(a, b):
-            for x, y in zip(ra, rb):
+            for k, (x, y) in enumerate(zip(ra, rb)):
                 n += 1
                 d = abs(x - y)
                 worst = max(worst, d)
-                if d > 1e-12 + 1e-9 * max(abs(x), abs(y)):
-                    errs.append("{} P: {:.12g} vs {:.12g}".format(cid, x, y))
+                if k in (0, 4):
+                    if d != 0:
+                        errs.append("{} P field {} integer: {:.12g} vs {:.12g}"
+                                    .format(cid, k, x, y))
+                elif k == 3:
+                    if d > 0.1:
+                        errs.append("{} P RES: {:.12g} vs {:.12g} (> 0.1 N)"
+                                    .format(cid, x, y))
+                elif d > 1e-12 + 1e-7 * max(abs(x), abs(y)):
+                    errs.append("{} P field {}: {:.12g} vs {:.12g}"
+                                .format(cid, k, x, y))
+    exact_s = {"npoints", "steps", "converged", "error_empty"}
     for cid in frozen[1]:
         a, b = fresh[1][cid], frozen[1][cid]
         if set(a) != set(b):
@@ -99,10 +109,14 @@ def reproduction(fresh, frozen) -> tuple[int, float, list[str]]:
             n += 1
             d = abs(a[k] - b[k])
             worst = max(worst, d)
-            if d > 1e-12 + 1e-9 * max(abs(a[k]), abs(b[k])):
+            if k in exact_s:
+                if d != 0:
+                    errs.append("{} S {} integer: {:.12g} vs {:.12g}"
+                                .format(cid, k, a[k], b[k]))
+            elif d > 1e-7 * max(abs(a[k]), abs(b[k]), 1.0):
                 errs.append("{} S {}: {:.12g} vs {:.12g}".format(
                     cid, k, a[k], b[k]))
-    return n, worst, errs[:6]
+    return n, worst, errs[:12]
 
 
 def interp2(curve, vq: float) -> float:

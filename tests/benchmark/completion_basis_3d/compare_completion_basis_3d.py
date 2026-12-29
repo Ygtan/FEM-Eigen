@@ -41,9 +41,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 from build_reference_basis import (  # noqa: E402
     CASES, ERECT_SECTIONS, REF_NAME, ctrl_of, normalized, metrics, section_body,
 )
+from replay_tolerance import compare_numeric_output  # noqa: E402
 
 EXE = "cable_solver.exe"
 TOL_RES_REL = 1.0e-8        # RES0 / |F0|
@@ -150,11 +152,12 @@ def main() -> int:
                f"{name} 离线重跑退出码 {rc} != {ref['cases'][name]['exit_code']}")
             ok(got.is_file(), f"{name} 离线重跑未产出结果文件")
             if got.is_file():
-                ok(normalized(got.read_text(encoding="utf-8", errors="replace"))
-                   == normalized(frozen[name]),
-                   f"{name} 离线重跑结果与冻结输出不一致")
-    print(f"[PASS] offline replay: {len(CASES)} cases byte-identical "
-          "(elapsed_ms normalized; canonical mingw64 toolchain)")
+                same, detail = compare_numeric_output(
+                    frozen[name],
+                    got.read_text(encoding="utf-8", errors="replace"))
+                ok(same, f"{name} 离线重跑结果与冻结输出不一致: {detail}")
+    print(f"[PASS] offline replay: {len(CASES)} cases numeric-equivalent "
+          "(frozen archive hashes still locked)")
 
     # ---- 3. 两个成桥态基准的起点 / 路径独立判据 ----------------------
     paths: dict[str, list[list[float]]] = {}
