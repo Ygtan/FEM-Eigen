@@ -54,9 +54,14 @@ jobs:
         working-directory: FEM-Eigen
         run: |
           ctest --test-dir build -N | tr -d '\r' | tee /tmp/ctest-list.txt
-          grep -q 'Total Tests: 60' /tmp/ctest-list.txt
+          total=$(sed -n 's/.*Total Tests: \([0-9][0-9]*\).*/\1/p' /tmp/ctest-list.txt | tail -n 1)
+          if [ -z "$total" ] || [ "$total" -lt 60 ]; then
+            echo "Expected at least 60 registered CTest cases, got '${total:-none}'" >&2
+            exit 1
+          fi
+          echo "Registered CTest cases: $total (>=60)"
 
-      - name: Run CTest 60/60
+      - name: Run CTest (>=60)
         working-directory: FEM-Eigen
         env:
           PYTHONUTF8: "1"
