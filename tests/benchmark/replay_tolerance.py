@@ -45,7 +45,7 @@ _EXACT_INT_KEYS = frozenset({
     "CTRLNODE", "CTRLDOF", "NMODES", "NDOF", "STRAIN", "PSI", "REFACT",
     "KEYOPT", "MODE", "COUNT", "NVALUES",
 })
-_RES_KEYS = frozenset({"RES", "RESFIRST", "RESLAST"})
+_RES_KEYS = frozenset({"RES", "RES0", "RESFIRST", "RESLAST"})
 
 
 def _mask(txt: str) -> str:

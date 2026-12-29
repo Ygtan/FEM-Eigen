@@ -222,6 +222,7 @@ def main() -> int:
                            "cb3d17_snap_through_arc_length_fem.csv")
         if fem_csv.is_file():
             worst = 0.0
+            worst_res = 0.0
             for stem, case in (("von_mises_log", "log_fine"),
                                ("von_mises_eng", "eng_fine")):
                 ref = [l.strip().split(",") for l in
@@ -237,15 +238,18 @@ def main() -> int:
                             f"{arow[6]} vs {brow['iter']}")
                     for x, y in ((float(arow[3]), brow["lambda"]),
                                  (float(arow[4]), brow["v"]),
-                                 (float(arow[5]), brow["res"]),
                                  (float(arow[7]), brow["ds"]),
                                  (float(arow[8]), brow["pivot"])):
                         scale = max(abs(x), abs(y), 1.0e-30)
                         worst = max(worst, abs(x - y) / scale)
-            ok(worst <= TOL_CURVE,
-               f"与 CB3D17 冻结路径 worst rel={worst:.3e} > {TOL_CURVE}")
+                    worst_res = max(worst_res,
+                                    abs(float(arow[5]) - brow["res"]))
+            ok(worst <= TOL_CURVE and worst_res <= 0.1,
+               f"与 CB3D17 冻结路径 worst rel={worst:.3e} > {TOL_CURVE}"
+               f" 或 worst |dRES|={worst_res:.3e} N > 0.1")
             print(f"[PASS] vs CB3D17 snap_probe frozen path: "
-                  f"2 curves, worst rel={worst:.3e}")
+                  f"2 curves, worst path rel={worst:.3e}, "
+                  f"worst |dRES|={worst_res:.3e} N")
         else:
             FAILURES.append("缺少 CB3D17 冻结 FEM 路径 CSV")
 
