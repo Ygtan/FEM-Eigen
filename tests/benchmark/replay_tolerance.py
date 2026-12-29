@@ -32,6 +32,21 @@ TOL_RES_ABS = 0.1       # RES 的绝对容差 (N)；物理量级判据另由各 
 _EXACT = (0, 4, 7)      # STEP / ITER / CONVERGED：字符串严格相等
 _REL = (1, 2, 5, 6)    # LAMBDA / CTRL / DS / PIVOT：相对容差
 
+# 一般数值输出文本（cable_solver 的 _cable.txt / _stability.txt）比对：
+# 结构骨架必须一致，整数索引/迭代/状态字段精确相等，浮点字段按「打印精度
+# 1 ULP + 1e-9 相对容差」判等；RES 类力残差沿用 0.1 N 绝对容差。
+_NUM_RE = re.compile(
+    r"(?<![A-Za-z_])[-+]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:[eE][-+]?\d+)?")
+_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*$")
+_ELAPSED_RE = re.compile(r"elapsed_ms=[^\s,;]+")
+_INT_TOKEN_RE = re.compile(r"^[+-]?\d+$")
+_EXACT_INT_KEYS = frozenset({
+    "STEP", "ITER", "CONVERGED", "NSTEP", "NPOINT", "NITER", "MAXITER",
+    "CTRLNODE", "CTRLDOF", "NMODES", "NDOF", "STRAIN", "PSI", "REFACT",
+    "KEYOPT", "MODE", "COUNT", "NVALUES",
+})
+_RES_KEYS = frozenset({"RES", "RESFIRST", "RESLAST"})
+
 
 def _mask(txt: str) -> str:
     return re.sub(r"elapsed_ms=[0-9.eE+-]+", "elapsed_ms=*", txt)
@@ -82,3 +97,84 @@ def compare_replay(frozen: str, got: str) -> tuple[bool, str]:
     if worst_res >= TOL_RES_ABS:
         return False, f"Newton 残差超出绝对容差: {detail}"
     return True, detail
+
+
+def _ulp_of(token: str) -> float:
+    """返回十进制打印文本末位的单位（ULP）。"""
+    mant, _, exp_txt = token.lower().partition("e")
+    exp = int(exp_txt) if exp_txt else 0
+    decimals = len(mant.split(".", 1)[1]) if "." in mant else 0
+    try:
+        return 10.0 ** (exp - decimals)
+    except OverflowError:
+        return float("inf")
+
+
+def _num_tol(a: float, b: float, tok_a: str, tok_b: str, key: str | None) -> float:
+    ulp = max(_ulp_of(tok_a), _ulp_of(tok_b))
+    if key in _RES_KEYS:
+        return max(0.1, ulp)
+    if key and key.lower().endswith("_err"):
+        return max(1.0e-6, ulp)
+    return max(ulp, 1.0e-9 * max(abs(a), abs(b)), 1.0e-12)
+
+
+def compare_numeric_output(frozen: str, got: str) -> tuple[bool, str]:
+    """逐行比对稳定性/非线性文本输出，允许浮点末位舍入差异。
+
+    适用于 ``cable_solver`` 的 ``_cable.txt`` / ``_stability.txt``：
+      * 行数、每行文本骨架（数字替换为 #）必须一致，忽略 ``elapsed_ms``；
+      * ``STEP/ITER/CONVERGED`` 等整数字段与表格整数索引精确相等；
+      * 浮点字段允许打印精度 1 ULP 与 1e-9 相对容差；
+      * ``RES`` / ``RESFIRST`` / ``RESLAST`` 残差允许 0.1 N 绝对容差。
+
+    冻结归档自身的 sha256 仍由调用方独立锁定，本函数只比较重跑结果。
+    """
+    flines = frozen.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    glines = got.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if len(flines) != len(glines):
+        return False, f"行数不一致: frozen={len(flines)} got={len(glines)}"
+    worst_rel = 0.0
+    for ln, (raw_f, raw_g) in enumerate(zip(flines, glines), 1):
+        line_f = _ELAPSED_RE.sub("elapsed_ms=*", raw_f)
+        line_g = _ELAPSED_RE.sub("elapsed_ms=*", raw_g)
+        mf = list(_NUM_RE.finditer(line_f))
+        mg = list(_NUM_RE.finditer(line_g))
+        skel_f = _NUM_RE.sub("#", line_f)
+        skel_g = _NUM_RE.sub("#", line_g)
+        if skel_f != skel_g:
+            return False, f"第 {ln} 行结构不一致: {raw_f[:100]!r} vs {raw_g[:100]!r}"
+        if len(mf) != len(mg):
+            return False, f"第 {ln} 行数值个数不一致"
+        is_stab_point = line_f.startswith("I STEP=")
+        for idx, (a_m, b_m) in enumerate(zip(mf, mg)):
+            ta, tb = a_m.group(0), b_m.group(0)
+            va, vb = float(ta), float(tb)
+            if va == vb:
+                continue
+            km = _KEY_RE.search(line_f[:a_m.start()])
+            key = km.group(1) if km else None
+            if is_stab_point:
+                # 与 compare_replay 的逐点口径一致：STEP/ITER/CONVERGED 精确，
+                # LAMBDA/CTRL/DS/PIVOT 相对 1e-9，RES 绝对 0.1 N。
+                if idx in (0, 4, 7):
+                    return False, f"第 {ln} 行稳定性点整数字段不一致: {ta} vs {tb}"
+                if idx == 3:
+                    tol = 0.1
+                else:
+                    tol = max(1.0e-12, 1.0e-9 * max(abs(va), abs(vb)))
+            elif key in _EXACT_INT_KEYS:
+                if _INT_TOKEN_RE.match(ta) and _INT_TOKEN_RE.match(tb):
+                    return False, f"第 {ln} 行整数字段 {key} 不一致: {ta} vs {tb}"
+                tol = _num_tol(va, vb, ta, tb, key)
+            elif key is None and _INT_TOKEN_RE.match(ta) and _INT_TOKEN_RE.match(tb):
+                return False, f"第 {ln} 行整数索引/计数不一致: {ta} vs {tb}"
+            else:
+                tol = _num_tol(va, vb, ta, tb, key)
+            d = abs(va - vb)
+            if d > tol:
+                return False, (f"第 {ln} 行数值超容差: {ta} vs {tb} "
+                               f"|d|={d:.3e} > tol={tol:.3e}")
+            if max(abs(va), abs(vb)) > 1e-300:
+                worst_rel = max(worst_rel, d / max(abs(va), abs(vb)))
+    return True, f"{len(flines)} 行数值等价，worst rel={worst_rel:.3e}"

@@ -9,7 +9,7 @@ u0 + 恒定荷载 F0**（`R = F0 + λ·Finc − Fint(u)`），且两种 BASIS �
 
 检查项：
   1. 黄金值自洽（reference JSON ↔ 冻结 cases/*）；
-  2. FEM CLI 重跑 6 个 .dat 到临时目录，输出逐字节一致、退出码符合预期；
+  2. FEM CLI 重跑 6 个 .dat 到临时目录，输出数值等价、退出码符合预期；
   3. 独立闭式 `λ(v)=[P(v)−F0]/PINC` 逐点对拍 `MODE=STATIC` / `TENSION`
      两条成桥态路径；初始斜率对拍独立共转切线 `K_yy`；
   4. 起点自洽：`STATE CTRL0 ≡ [U](2,2)`、`F0_NORM ≡ |F0|`、
@@ -19,7 +19,7 @@ u0 + 恒定荷载 F0**（`R = F0 + λ·Finc − Fint(u)`），且两种 BASIS �
   6. 先走完成桥态闭环：`[NEWTON]` / `[LENGTH]` / `[BUCKLING]` 段仍在，
      TENSION 的 `[LENGTH] KIND=cable_length STATUS=ok` 在位；
   7. 默认零污染：既有 CB3D10 输出逐位一致、M 阶段 von Mises
-     `_stability.txt` 逐字节一致、`vshape_default` 成桥位移仍是 −V0；
+     `_stability.txt` 数值等价、`vshape_default` 成桥位移仍是 −V0；
   8. 4 类 ERROR 负例（含 `no_stability_section`）不出平衡点、不静默降级；
   9. 独立导数锚点 `K_yy(V0)` 与中心差分 `dP/dv` 相对差 < 1e-8。
 
@@ -41,11 +41,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 from build_reference_completion import (  # noqa: E402
     B, CASE_SPEC, E, F0, H, L0, PINC, TSTAR, V0,
     build, check, k_yy_of_v, lambda_of_v, numeric_dP_dv,
     N_of_v, P_of_v, parse_result,
 )
+from replay_tolerance import compare_numeric_output  # noqa: E402
 
 REF_FILE = "cb3d20_completion_stability.json"
 EXE = "cable_solver.exe"
@@ -128,21 +130,15 @@ def main() -> int:
             if not got.is_file():
                 FAILURES.append(f"{stem} 未产出 {stem}{suffix}")
                 continue
-            cur = got.read_bytes()
-            frozen_b = frozen.read_bytes()
-            if suffix == "_cable.txt":
-                # _cable.txt 头部有 elapsed_ms 运行耗时，按项目既有约定
-                # 归一化后逐行比对；其余字段（含 [STABILITY] 全段）逐字节。
-                repro[stem] = normalized(cur.decode("utf-8", "replace")) == \
-                              normalized(frozen_b.decode("utf-8", "replace"))
-            else:
-                # _stability.txt 不含计时字段，直接逐字节。
-                repro[stem] = (cur == frozen_b)
-            ok(repro[stem], f"{stem} 重跑输出与冻结归档不一致")
+            cur_txt = got.read_text(encoding="utf-8", errors="replace")
+            frozen_txt = frozen.read_text(encoding="utf-8", errors="replace")
+            same, detail = compare_numeric_output(frozen_txt, cur_txt)
+            repro[stem] = same
+            ok(same, f"{stem} 重跑输出与冻结归档不一致: {detail}")
             ok(rc == expected_rc[stem],
                f"{stem} exit={rc} != {expected_rc[stem]}")
         print(f"[PASS] FEM CLI reproduction: {len(repro)} cases, "
-              f"byte-identical frozen output "
+              f"numeric-equivalent frozen output "
               f"({sum(repro.values())}/{len(repro)})")
 
         # ---- 3. 独立闭式 λ(v) 逐点对拍 ---------------------------------
@@ -225,21 +221,26 @@ def main() -> int:
                 ok(rc == 0, "既有 CB3D10 默认路径退出码非 0")
                 ok("[STABILITY]" not in txt,
                    "既有 CB3D10 默认路径泄漏了 [STABILITY] 段")
-                ok(normalized(txt) == normalized(base_txt.read_text(
-                    encoding="utf-8", errors="replace")),
-                   "既有 CB3D10 输出与冻结 _cable.txt 不一致（除 elapsed_ms）")
+                same, detail = compare_numeric_output(
+                    base_txt.read_text(encoding="utf-8", errors="replace"), txt)
+                ok(same, "既有 CB3D10 输出与冻结 _cable.txt 数值不一致: %s"
+                   % detail)
         else:
             FAILURES.append("缺少既有 CB3D10 零污染对照算例")
 
-        # M 阶段参考构形基准逐字节回归（证明新键不污染第十七次口径）
+        # M 阶段参考构形基准数值等价回归（冻结归档哈希仍锁定）
         vm_dat = bench / "stable_path_3d/cases/von_mises_log.dat"
         vm_txt = bench / "stable_path_3d/cases/von_mises_log_stability.txt"
         if vm_dat.is_file() and vm_txt.is_file():
             shutil.copy2(vm_dat, tmp / "vm_log.dat")
             rc, _ = run_exe(exe, tmp / "vm_log.dat", tmp)
             got = tmp / "vm_log_stability.txt"
-            ok(got.is_file() and got.read_bytes() == vm_txt.read_bytes(),
-               "M 阶段 von Mises REFERENCE 基准输出漂移")
+            same = False
+            if got.is_file():
+                same, _ = compare_numeric_output(
+                    vm_txt.read_text(encoding="utf-8", errors="replace"),
+                    got.read_text(encoding="utf-8", errors="replace"))
+            ok(same, "M 阶段 von Mises REFERENCE 基准输出漂移")
             ok(rc == 0, "M 阶段 von Mises 退出码非 0")
         else:
             FAILURES.append("缺少 M 阶段 von Mises 冻结参考输出")

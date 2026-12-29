@@ -54,9 +54,9 @@ def ok(cond: bool, msg: str) -> None:
         FAILURES.append(msg)
 
 
-def reproduction(frozen: dict, fresh: dict) -> tuple[float, int]:
-    """逐值比较两个 parse_fem() 结果，返回 (worst|d|, nvalues)。"""
-    worst, n = 0.0, 0
+def reproduction(frozen: dict, fresh: dict) -> tuple[float, float, int]:
+    """逐值比较两个 parse_fem() 结果，返回 (worst_rel, worst_abs, nvalues)。"""
+    worst_rel, worst_abs, n = 0.0, 0.0, 0
     fa, fb = frozen[0], fresh[0]
     fs, gs = frozen[1], fresh[1]
     ok(set(fa) == set(fb), "FEM P cases differ after CLI reproduction")
@@ -65,16 +65,25 @@ def reproduction(frozen: dict, fresh: dict) -> tuple[float, int]:
            "%s point count %d vs %d" % (cid, len(fa[cid]), len(fb[cid])))
         for ra, rb in zip(fa[cid], fb[cid]):
             for x, y in zip(ra, rb):
-                worst = max(worst, abs(x - y))
+                d = abs(x - y)
+                worst_abs = max(worst_abs, d)
+                worst_rel = max(worst_rel, d / max(abs(x), abs(y), 1.0))
+                if d > 1e-12 + 1e-9 * max(abs(x), abs(y)):
+                    ok(False, "%s P numeric drift %.12g vs %.12g" % (cid, x, y))
                 n += 1
     ok(set(fs) == set(gs), "FEM S cases differ after CLI reproduction")
     for cid in set(fs) & set(gs):
         ok(set(fs[cid]) == set(gs[cid]), "%s S keys differ" % cid)
         for k in set(fs[cid]) & set(gs[cid]):
-            worst = max(worst, abs(fs[cid][k] - gs[cid][k]))
+            x, y = fs[cid][k], gs[cid][k]
+            d = abs(x - y)
+            worst_abs = max(worst_abs, d)
+            worst_rel = max(worst_rel, d / max(abs(x), abs(y), 1.0))
+            if d > 1e-12 + 1e-9 * max(abs(x), abs(y)):
+                ok(False, "%s S %s numeric drift %.12g vs %.12g" % (cid, k, x, y))
             n += 1
     ok(frozen[2] == fresh[2], "FEM E (error) rows differ after CLI reproduction")
-    return worst, n
+    return worst_rel, worst_abs, n
 
 
 def live_ansys(cases: Path, cfg: dict, ansys_exe: str, tmp: Path) -> None:
@@ -154,19 +163,23 @@ def main() -> int:
             else:
                 fresh = parse_fem(out_csv)
                 frozen = parse_fem(cases / FEM_CSV)
-                worst, nval = reproduction(frozen, fresh)
-                ok(worst <= tol["reproduce"],
-                   "FEM reproduction worst|d|=%.3e > %.1e" % (
-                       worst, tol["reproduce"]))
-                print("[PASS] FEM CLI reproduction: %d values, worst|d|=%.3e" % (
-                    nval, worst))
+                worst_rel, worst_abs, nval = reproduction(frozen, fresh)
+                ok(worst_rel <= 1e-9,
+                   "FEM reproduction worst rel=%.3e > 1e-9" % worst_rel)
+                print("[PASS] FEM CLI reproduction: %d values, "
+                      "worst rel=%.3e (worst|d|=%.3e)" % (
+                          nval, worst_rel, worst_abs))
     if fresh is None:
         fresh = parse_fem(cases / FEM_CSV)
     fpts, fsum, ferr = fresh
 
     # ---- 3. 独立线性刚度锚点（第三套实现）----
     k0 = linear_frame_stiffness(cfg)
-    ok(abs(k0 - doc["k0_analytic"]) <= 1.0e-6,
+    k0_ref = doc["k0_analytic"]
+    # 绝对 1e-6 对 1.2e7 量级仅 ~8e-14 相对容差，会被 libm 末位差异触发；
+    # 1e-10 相对容差仍比 k0_rel=1e-8 严格 100 倍。
+    k0_tol = 1.0e-10 * max(abs(k0), abs(k0_ref), 1.0)
+    ok(abs(k0 - k0_ref) <= k0_tol,
        "independent k0 %.9e vs golden %.9e" % (k0, doc["k0_analytic"]))
     for cid in FEM_CASES:
         kf = fsum.get(cid, {}).get("k0_fem", 0.0)

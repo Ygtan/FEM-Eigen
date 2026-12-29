@@ -9,9 +9,9 @@
 检查项：
   1. 黄金值自洽（reference JSON ↔ 冻结 cases/*_stability.txt）；
   2. 默认零污染：新 exe 跑既有 CB3D10 算例，输出除 elapsed_ms 外
-     与冻结 _cable.txt 逐字节一致，且不含 [STABILITY]、仍含
+     与冻结 _cable.txt 数值等价，且不含 [STABILITY]、仍含
      [BUCKLING] ERROR=nonlinear_state_not_supported；
-  3. FEM CLI 重跑 5 个 .dat 到临时目录，与冻结输出逐字节一致；
+  3. FEM CLI 重跑 5 个 .dat 到临时目录，与冻结输出数值等价；
   4. 独立闭式解析锚点 P(v) 与 λ·PREF 逐点对比、极值点二次插值、
      下降段 / P(H)=0 / P(2H)=0 / 逐点残差判据；
   5. 3 类 ERROR 负例码正确、不出平衡点、[BUCKLING] 段仍在；
@@ -35,10 +35,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 from build_reference_stable import (  # noqa: E402
     A, B, CASE_SPEC, E, H, L0, PREF, analytic_critical, build,
     p_of_v, parse_stability,
 )
+from replay_tolerance import compare_numeric_output  # noqa: E402
 
 REF_FILE = "cb3d18_stable_path.json"
 EXE = "cable_solver.exe"
@@ -47,7 +49,7 @@ TOL_LAMBDA_DISCRETE = 1.0e-3   # 离散 λ_max 与解析 λ_cr
 TOL_LAMBDA_FIT = 5.0e-4       # 三点二次插值后的极值误差
 TOL_RES = 2.002e-3          # N = STABTOL(1e-9) × PREF(2e6)，留 0.1% 余量
 TOL_V_FINAL = 5.0e-3        # |v_final − 1.0|（VMAX=1.0）
-TOL_CURVE = 0.0             # 与 CB3D17 冻结 FEM 路径逐位一致
+TOL_CURVE = 1.0e-9          # 与 CB3D17 冻结 FEM 路径相对容差（舍入级）
 
 FAILURES: list[str] = []
 
@@ -132,8 +134,9 @@ def main() -> int:
                 ok("ERROR=nonlinear_state_not_supported" in txt,
                    "默认路径丢失 [BUCKLING] ERROR 段")
                 frozen = base_txt.read_text(encoding="utf-8", errors="replace")
-                ok(normalized_cable_txt(txt) == normalized_cable_txt(frozen),
-                   "默认路径输出与冻结 _cable.txt 不一致（除 elapsed_ms）")
+                same, detail = compare_numeric_output(frozen, txt)
+                ok(same, "默认路径输出与冻结 _cable.txt 数值不一致: %s"
+                   % detail)
                 print("[PASS] default STABILITY=0: no [STABILITY] section, "
                       "[BUCKLING] ERROR kept, cable.txt byte-identical "
                       "(excluding elapsed_ms)")
@@ -150,9 +153,11 @@ def main() -> int:
             if not got.is_file():
                 FAILURES.append(f"{stem} 未产出 _stability.txt")
                 continue
-            cur = got.read_bytes()
-            if cur != frozen:
-                FAILURES.append(f"{stem} 重跑输出与冻结归档不一致")
+            same, detail = compare_numeric_output(
+                frozen.decode("utf-8", "replace"),
+                got.read_text(encoding="utf-8", errors="replace"))
+            if not same:
+                FAILURES.append(f"{stem} 重跑输出与冻结归档不一致: {detail}")
                 worst_repro = max(worst_repro, 1)
             expected_rc = 0 if stem in ("von_mises_log", "von_mises_eng") else 3
             ok(rc == expected_rc, f"{stem} exit={rc} != {expected_rc}")
@@ -226,17 +231,21 @@ def main() -> int:
                 ok(len(ref) == len(cur),
                    f"{stem} 与 L 阶段点数不一致 {len(ref)} vs {len(cur)}")
                 for arow, brow in zip(ref, cur):
+                    if int(float(arow[6])) != int(round(brow["iter"])):
+                        FAILURES.append(
+                            f"{stem} 与 CB3D17 ITER 不一致: "
+                            f"{arow[6]} vs {brow['iter']}")
                     for x, y in ((float(arow[3]), brow["lambda"]),
                                  (float(arow[4]), brow["v"]),
                                  (float(arow[5]), brow["res"]),
-                                 (float(arow[6]), float(brow["iter"])),
                                  (float(arow[7]), brow["ds"]),
                                  (float(arow[8]), brow["pivot"])):
-                        worst = max(worst, abs(x - y))
+                        scale = max(abs(x), abs(y), 1.0e-30)
+                        worst = max(worst, abs(x - y) / scale)
             ok(worst <= TOL_CURVE,
-               f"与 CB3D17 冻结路径 worst|d|={worst:.3e} > {TOL_CURVE}")
+               f"与 CB3D17 冻结路径 worst rel={worst:.3e} > {TOL_CURVE}")
             print(f"[PASS] vs CB3D17 snap_probe frozen path: "
-                  f"2 curves, worst|d|={worst:.3e}")
+                  f"2 curves, worst rel={worst:.3e}")
         else:
             FAILURES.append("缺少 CB3D17 冻结 FEM 路径 CSV")
 

@@ -88,7 +88,7 @@ def reproduction(fresh, frozen) -> tuple[int, float, list[str]]:
                 n += 1
                 d = abs(x - y)
                 worst = max(worst, d)
-                if d > 1e-12 + 1e-12 * abs(y):
+                if d > 1e-12 + 1e-9 * max(abs(x), abs(y)):
                     errs.append("{} P: {:.12g} vs {:.12g}".format(cid, x, y))
     for cid in frozen[1]:
         a, b = fresh[1][cid], frozen[1][cid]
@@ -99,7 +99,7 @@ def reproduction(fresh, frozen) -> tuple[int, float, list[str]]:
             n += 1
             d = abs(a[k] - b[k])
             worst = max(worst, d)
-            if d > 1e-12 + 1e-12 * abs(b[k]):
+            if d > 1e-12 + 1e-9 * max(abs(a[k]), abs(b[k])):
                 errs.append("{} S {}: {:.12g} vs {:.12g}".format(
                     cid, k, a[k], b[k]))
     return n, worst, errs[:6]

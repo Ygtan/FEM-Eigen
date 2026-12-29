@@ -84,16 +84,24 @@ jobs:
             $lines = @()
             if ($m.Success) {
               $body = @($m.Groups[1].Value -split "\r?\n" | Where-Object { $_.Trim() })
-              $hits = @($body | Where-Object {
-                $_ -match '(?i)(FAIL|ERROR|Traceback|Assertion|mismatch|exception|not found|missing|timeout|\u5931\u8d25|\u9519\u8bef|\u4e0d\u4e00\u81f4)'
-              })
-              if ($hits.Count -gt 0) { $lines = @($hits | Select-Object -First 12) }
-              else { $lines = @($body | Select-Object -Last 12) }
+              $pick = New-Object System.Collections.Generic.List[int]
+              for ($i = 0; $i -lt $body.Count; $i++) {
+                if ($body[$i] -match '(?i)(\[FAIL\]|^FAILED|\bFAIL\b|Traceback|AssertionError|mismatch|not enough|ValueError|KeyError|TypeError|RuntimeError|FileNotFoundError|UnicodeEncodeError|\u4e0d\u4e00\u81f4|\u672a\u901a\u8fc7|\u5931\u8d25)') {
+                  for ($j = $i; $j -le [Math]::Min($body.Count - 1, $i + 5); $j++) {
+                    if (-not $pick.Contains($j)) { [void]$pick.Add($j) }
+                  }
+                }
+              }
+              if ($pick.Count -gt 0) {
+                $lines = @($pick | Sort-Object | Select-Object -First 60 | ForEach-Object { $body[$_] })
+              } else {
+                $lines = @($body | Select-Object -Last 60)
+              }
             } else {
               $lines = @("output not found in LastTest.log")
             }
             $summary = (($lines -join "`n") -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A')
-            if ($summary.Length -gt 1800) { $summary = $summary.Substring(0, 1800) + '...' }
+            if ($summary.Length -gt 6000) { $summary = $summary.Substring(0, 6000) + '...' }
             Write-Host "::error title=CTest failed: $name::$summary"
             Write-Host "===== $name ====="
             $lines | ForEach-Object { Write-Host $_ }

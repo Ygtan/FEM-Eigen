@@ -341,7 +341,7 @@ def build(cases_dir: Path | None = None) -> dict:
             "curve": 1.0e-3,
             "extremum": 2.0e-3,
             "res_rel": 1.0e-8,
-            "reproduce": 1.0e-12,
+            "reproduce": 1.0e-9,
         },
         "meta": {
             "source": "BridgeStudio/cases/CB3D19_frame_postbuckling_arc_length",
@@ -378,7 +378,10 @@ def check(doc: dict, cases_dir: Path | None = None) -> tuple[bool, str]:
     for k, v in fresh["criteria"].items():
         if abs(v - doc["criteria"][k]) > 1e-12 + 1e-12 * abs(v):
             return False, "criteria.%s 漂移 %.3e" % (k, v - doc["criteria"][k])
-    if abs(fresh["k0_analytic"] - doc["k0_analytic"]) > 1e-6:
+    # k0 ~ 1.2e7；不同 CPython/libm 构建的末位舍入可有 ~1e-12 相对差。
+    # 用 1e-10 相对容差，仍比物理判据 k0_rel=1e-8 严格 100 倍。
+    k0_scale = max(abs(fresh["k0_analytic"]), abs(doc["k0_analytic"]), 1.0)
+    if abs(fresh["k0_analytic"] - doc["k0_analytic"]) > 1e-10 * k0_scale:
         return False, "k0_analytic 漂移"
     return True, ("%d checks + %d strings + %d criteria consistent"
                   % (len(doc["checks"]), len(doc["strings"]),

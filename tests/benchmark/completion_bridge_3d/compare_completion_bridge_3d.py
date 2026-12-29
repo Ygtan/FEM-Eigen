@@ -9,7 +9,7 @@
 
 检查项：
   1. 黄金值自洽（reference JSON ↔ 冻结 cases/*）；
-  2. FEM CLI 重跑 2 个 .dat，输出除 elapsed_ms 外逐行一致、退出码 0；
+  2. FEM CLI 重跑 2 个 .dat，输出除 elapsed_ms 外数值等价、退出码 0；
   3. 起点自洽：`STATE CTRL0 ≡ [U](1016,3)`、
      `RES0/|F0| < 1e-6`、`RES0` 与 `[NEWTON] RESLAST` 同量级；
   4. FEM 路径单调硬化、λ_final 覆盖 ANSYS 全部子步；
@@ -23,7 +23,7 @@
   8. BASIS 分列：主 job 荷载控制、arc job ARCLEN，两个 job 都恰有
      2 个 SOLVE（step1 + step2），不得拿参考构形 ARCLEN 冒充成桥态；
   9. 默认零污染：cs_default 无 `[STABILITY]`、既有 CB3D10 与 M 阶段
-     von Mises REFERENCE 输出逐位不变；
+     von Mises REFERENCE 输出数值等价（冻结归档哈希不变）；
  10. 冻结对比报告 `ALL CHECKS PASSED`、两个 ANSYS job 0 error；
  11. 可选 --live-ansys：临时目录重跑 2 个 ANSYS job，逐 CSV 单元 diff，
      绝不写回冻结 cases/。
@@ -45,10 +45,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 from build_reference_bridge import (  # noqa: E402
     ANSYS_JOBS, DEFAULT_STEM, REF, STEM, build, check, interp_ctrl,
     parse_apdl, parse_curve, parse_log, parse_stability, split_curve,
 )
+from replay_tolerance import compare_numeric_output  # noqa: E402
 
 EXE = "cable_solver.exe"
 DEFAULT_ANSYS = r"C:\Program Files\ANSYS Inc\v180\ANSYS\bin\winx64\ANSYS180.exe"
@@ -213,7 +215,7 @@ def main() -> int:
     ok(cnt >= 20 and worst <= TOL_CURVE,
        "FEM↔ANSYS 逐子步 worst|dUZ|=%.3e m (n=%d) > %.1e" % (
            worst, cnt, TOL_CURVE))
-    ok(abs(worst - crit["worst_duz"]) <= 1e-12,
+    ok(abs(worst - crit["worst_duz"]) <= 1e-9 * max(1.0, abs(crit["worst_duz"])),
        "重算 worst|dUZ| 与黄金值不符")
     ok(crit["initial_slope_rel"] <= TOL_SLOPE_REL,
        "初始斜率相对差 %.3e > %.1e" % (
@@ -267,12 +269,12 @@ def main() -> int:
                 FAILURES.append("%s 未产出 %s_cable.txt" % (stem, stem))
                 continue
             ok(rc == 0, "%s exit=%d != 0" % (stem, rc))
-            ok(normalized(got.read_text(encoding="utf-8", errors="replace"))
-               == normalized(frozen.read_text(encoding="utf-8",
-                                              errors="replace")),
-               "%s 重跑输出与冻结归档不一致" % stem)
+            same, detail = compare_numeric_output(
+                frozen.read_text(encoding="utf-8", errors="replace"),
+                got.read_text(encoding="utf-8", errors="replace"))
+            ok(same, "%s 重跑输出与冻结归档数值不一致: %s" % (stem, detail))
         print("[PASS] FEM CLI reproduction: 2 cases, "
-              "byte-identical frozen _cable.txt (except elapsed_ms)")
+              "numeric-equivalent frozen _cable.txt (except elapsed_ms)")
 
         # ---- 7. 默认零污染（含跨算例）---------------------------------
         fresh_fem = parse_stability(tmp / (STEM + "_cable.txt"), CN, CD)
@@ -298,9 +300,9 @@ def main() -> int:
                 txt = got.read_text(encoding="utf-8", errors="replace")
                 ok("[STABILITY]" not in txt,
                    "既有 CB3D10 默认路径泄漏了 [STABILITY] 段")
-                ok(normalized(txt) == normalized(base_txt.read_text(
-                    encoding="utf-8", errors="replace")),
-                   "既有 CB3D10 输出与冻结归档不一致")
+                same, detail = compare_numeric_output(
+                    base_txt.read_text(encoding="utf-8", errors="replace"), txt)
+                ok(same, "既有 CB3D10 输出与冻结归档数值不一致: %s" % detail)
         else:
             FAILURES.append("缺少既有 CB3D10 零污染对照算例")
         vm_dat = bench / "stable_path_3d/cases/von_mises_log.dat"
@@ -309,8 +311,12 @@ def main() -> int:
             shutil.copy2(vm_dat, tmp / "vm_log.dat")
             rc, _ = run_exe(exe, tmp / "vm_log.dat", tmp)
             got = tmp / "vm_log_stability.txt"
-            ok(got.is_file() and got.read_bytes() == vm_txt.read_bytes(),
-               "M 阶段 von Mises REFERENCE 基准输出漂移")
+            same = False
+            if got.is_file():
+                same, _ = compare_numeric_output(
+                    vm_txt.read_text(encoding="utf-8", errors="replace"),
+                    got.read_text(encoding="utf-8", errors="replace"))
+            ok(same, "M 阶段 von Mises REFERENCE 基准输出漂移")
             ok(rc == 0, "M 阶段 von Mises 退出码非 0")
         else:
             FAILURES.append("缺少 M 阶段 von Mises 冻结参考输出")

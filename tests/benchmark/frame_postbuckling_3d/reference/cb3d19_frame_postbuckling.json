@@ -87520,7 +87520,7 @@
   "curve": 0.001,
   "extremum": 0.002,
   "res_rel": 1e-08,
-  "reproduce": 1e-12
+  "reproduce": 1e-9
  },
  "meta": {
   "source": "BridgeStudio/cases/CB3D19_frame_postbuckling_arc_length",

@@ -5,6 +5,15 @@
 
 当前已支持：
 
+> **2026-12-29 CI 跨机数值回归与失败诊断**：`*CABLE_TENSION_ONLY` 与 `*STAGE`
+> 同时出现时优先报只受拉不支持阶段并指向 `cable_stayed`；`completion_bridge_3d` /
+> `completion_stability_3d` / `frame_postbuckling_3d` / `stable_path_3d` /
+> `snap_through_ansys_3d` 五项稳定性基准仍以冻结归档 sha256 锁定原证据，CLI 重跑
+> 输出改用 `replay_tolerance.compare_numeric_output` 做结构严格 + 打印精度 1 ULP /
+> 1e-9 相对容差比对，消除 GitHub Runner 与开发机间的浮点末位舍入误报；
+> `frame_postbuckling_3d` 的独立 `k0` 锚点用 1e-10 相对容差（比物理判据
+> `k0_rel=1e-8` 严格 100 倍）。CTest 失败时输出失败用例注解并上传
+> `ctest-results.xml` / `LastTest.log` 诊断产物。
 > **2026-12-23 `example_3d_grillage` CLI 异常受控返回**：主体抽为
 > `runGrillage()`，`main()` 调用 `setupConsoleUTF8()` 并捕获 `std::exception`/
 > 未知异常，stderr 输出 `错误: ...`、退出码 1，不再让任意模型校验或求解异常在
