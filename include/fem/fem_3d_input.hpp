@@ -742,6 +742,13 @@ inline Model3D readModel3D(const std::string& path) {
                         st.creepDphi = std::stod(kv.substr(5));
                     } else if (kv.rfind("TIME=",0)==0) {
                         st.time = std::stod(kv.substr(5));
+                    } else if (kv.rfind("SECONDARY=",0)==0) {
+                        const int v = std::stoi(kv.substr(10));
+                        if (v != 0 && v != 1)
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 SECONDARY= 只接受 0 或 1，收到「"
+                                + kv.substr(10) + "」");
+                        st.secondary = (v == 1);
                     } else if (kv.rfind("CE=",0)==0) {
                         // 分级顶推：CE=<id>:<δ>,<id>:<δ>;... 逐对「CE编号:数值」。
                         // 分隔符 ',' 与 ';' 都接受（规格允许 ';' 分隔多组），':'

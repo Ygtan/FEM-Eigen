@@ -6,6 +6,7 @@
 #include "fem_3d.hpp"
 #include "fem_3d_nl.hpp"
 #include "nlstage_output_3d.hpp"
+#include "psc_secondary_output_3d.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -185,6 +186,7 @@ void write_summary(const std::string& summary_path,
     out << "final stage displacement\n";
     for (const auto& e : finalDisp)
         out << "N" << e.node << " dof" << e.dof << " u=" << nz(e.minVal) << "\n";
+    fem::write_stage_prestress_secondary(out, stages);
     if (!out) throw std::runtime_error("写出三维结果摘要失败: " + summary_path);
 }
 

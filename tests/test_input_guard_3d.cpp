@@ -157,6 +157,40 @@ int main() {
 *END
 )", "顶层 *CLOAD"), "阶段模型顶层 *CLOAD 必须拒绝而非静默丢弃");
 
+    // B-6 内核主线：*STAGE SECONDARY= 只接受 0/1，拒绝任意数值。
+    const auto stageBody = [](const std::string& opt) {
+        return std::string(R"(*NODE
+1 0 0 0
+2 1 0 0
+*ET
+1 BEAM
+*MP
+1 E=200e9
+*R
+1 A=0.01 IY=1e-8 IZ=1e-8 J=1e-8 G=80e9
+*TYPE,1
+*MAT,1
+*REAL,1
+*EN,1,1,2
+*BOUNDARY
+1 1-6 0.0
+*STAGE
+1 ACTIVE=1 )") + opt + "\n*END\n";
+    };
+    check(rejects(stageBody("SECONDARY=2"), "SECONDARY="),
+          "*STAGE SECONDARY=2 必须拒绝而非静默当成关闭");
+    {
+        const auto okp = writeCase("secondary_ok", stageBody("SECONDARY=1"));
+        bool ok = false;
+        try {
+            const auto mm = readModel3D(okp.string());
+            ok = mm.stages.size() == 1 && mm.stages[0].secondary;
+        } catch (const std::exception&) {}
+        std::error_code ec;
+        std::filesystem::remove(okp, ec);
+        check(ok, "*STAGE SECONDARY=1 正确置位且不影响默认关闭");
+    }
+
     // Factorization3D 回代后必须与一次求解同级检查残差，不能只查 NaN/Inf。
     SparseMat3D badMat(2, 2);
     badMat.insert(0, 0) = 1.0;

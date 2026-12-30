@@ -1,6 +1,7 @@
 #include "fem_3d.hpp"
 #include "modal_output_3d.hpp"
 #include "buckling_output_3d.hpp"
+#include "psc_secondary_output_3d.hpp"
 
 #include <chrono>
 #include <exception>
@@ -235,6 +236,10 @@ static int runGrillage(int argc, char** argv) {
             out.precision(oldPrec);
         }
     }
+
+    // B-6 内核主线 opt-in（*STAGE SECONDARY=1）：仅预应力工况逐梁端分离
+    // JTG 3362 §6.1.6 主/次弯矩 M_p2 = M_r − M_1，与 C ABI 共用写出函数。
+    fem::write_stage_prestress_secondary(out, stages);
 
     if (!m.influences.empty()) {
         auto live = compute3DStageLiveEnvelope(m, m.influences.front());

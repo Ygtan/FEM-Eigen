@@ -1006,3 +1006,12 @@ add_test(NAME c_abi_nonlinear
                  "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam_stage.dat"
                  "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_nlstage.txt")
 set_tests_properties(c_abi_nonlinear PROPERTIES TIMEOUT 120 LABELS "c_abi")
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME psc_secondary_3d
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psc_secondary_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(psc_secondary_3d PROPERTIES
+        TIMEOUT 180 LABELS "psc;stage")
+endif()

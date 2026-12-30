@@ -27,6 +27,24 @@ struct CableStageState3D {
     double devDes = 0.0;
 };
 
+// B-6 内核主线 opt-in（*STAGE SECONDARY=1）：JTG 3362-2018 §6.1.6 条文说明的
+// 主/次弯矩分离 M_p2 = M_r − M_1。M_r 来自「仅预应力等效荷载」工况的梁端
+// 真实回算；M_1 = −Pe·e_pn 由同阶段张拉束的净截面偏心直接给出，逐单元端
+// 记录，不重算力学、不把外荷载或累计效应混进 M_r。
+struct StagePrestressSecondary3D {
+    int stage = 0;
+    int elem = 0;
+    int end = 1;                 // 1=i, 2=j
+    double Np = 0.0;             // 仅预应力工况下的梁端轴力（压为负）
+    double Mr = 0.0;             // 仅预应力等效荷载产生的端弯矩 My（N·m）
+    double M1 = 0.0;             // 同端各束主弯矩之和 −Pe·e_pn（N·m）
+    double Mp2 = 0.0;            // Mr − M1（N·m）
+    std::vector<int> tendons;    // 经过该端并贡献 M1 的阶段束号
+    std::vector<double> pe;      // 与各束对应的有效预加力 Pe（N）
+    std::vector<double> ecc;     // 与各束对应的该端偏心 e_pn（m）
+    std::vector<double> m1;      // 各束主弯矩（N·m）
+};
+
 struct StageResult3D {
     int stage = 0;
     std::vector<double> U;
@@ -49,6 +67,8 @@ struct StageResult3D {
     std::vector<std::tuple<int, PrestressLossResult, double>> prestressLossDetails;
     // STAGEEVOL=1（opt-in）：本阶段末每束已张拉演化束的当前状态。默认空。
     std::vector<StagePrestressState> prestressStates;
+    // SECONDARY=1（opt-in）：本阶段梁端主/次弯矩分离明细。默认空。
+    std::vector<StagePrestressSecondary3D> prestressSecondary;
     // 本阶段施加的徐变等效杆端力（局部坐标，12 分量）。
     // 位移里已经含徐变变形，再按 K·Δu 取内力会把同一批应力算第二遍。
     // 报告用的截面内力要扣掉这一项：静定、均匀 Δφ 时应力增量应为 0。
@@ -1270,6 +1290,163 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 sr.prestressLossDetails.push_back({ps.id, ps.lossDetail, sc});
             }
         }
+
+        // ---- B-6 opt-in：*STAGE SECONDARY=1，仅预应力工况分离主/次弯矩 ----
+        // JTG 3362-2018 §6.1.6 条文说明：M_p2 = M_r − M_1，M_1 = N_p·e_pn。
+        // M_r 是真跑「仅本阶段预应力等效荷载」得到的梁端 My；M_1 由同批已张拉
+        // 束的净截面偏心给出。默认 SECONDARY=0 时本段不执行，默认逐位不变。
+        if (st.secondary && !stepPrestresses.empty()) {
+            if (!st.tensions.empty() || !st.unstrained.empty())
+                throw std::runtime_error("SECONDARY=1 不支持同阶段索张拉（TENSION=/L0=）");
+            Model3D mps = mc;
+            mps.loads.clear();
+            mps.elemLoads.clear();
+            mps.gravityLoads.clear();
+            mps.selfWeights.clear();
+            mps.uniformTemp = 0.0;
+            mps.elemTemps.clear();
+            mps.tempProfiles.clear();
+            mps.creepPhi = 0.0;
+            mps.creepChi = 0.0;
+            mps.shrinkageEcs = 0.0;
+            mps.ces.clear();
+            mps.g = Vec3(0.0, 0.0, 0.0);
+            for (const auto& q : psLoads) {
+                if (q.ni != 0 && q.nj != 0) {
+                    mps.loads.push_back({q.ni, 1,  q.fx});
+                    mps.loads.push_back({q.ni, 2,  q.fy});
+                    mps.loads.push_back({q.ni, 3,  q.fz});
+                    mps.loads.push_back({q.ni, 4,  q.mx});
+                    mps.loads.push_back({q.ni, 5,  q.my});
+                    mps.loads.push_back({q.ni, 6,  q.mz});
+                    mps.loads.push_back({q.nj, 1, -q.fx});
+                    mps.loads.push_back({q.nj, 2, -q.fy});
+                    mps.loads.push_back({q.nj, 3, -q.fz});
+                    mps.loads.push_back({q.nj, 4, -q.mx});
+                    mps.loads.push_back({q.nj, 5, -q.my});
+                    mps.loads.push_back({q.nj, 6, -q.mz});
+                    if (q.tz != 0.0) {
+                        mps.loads.push_back({q.ni, 3, q.tz});
+                        mps.loads.push_back({q.nj, 3, q.tz});
+                    }
+                    for (const auto& [nd, f] : q.distFz)
+                        mps.loads.push_back({nd, 3, f});
+                }
+                for (const auto& [nd, dof, val] : q.extraLoads)
+                    mps.loads.push_back({nd, dof, val});
+            }
+            const std::vector<double> Ups = solveModel3D(mps, type);
+
+            struct M1Contrib {
+                double M1 = 0.0;
+                int ps = 0;
+                double Pe = 0.0, e = 0.0;
+            };
+            std::map<std::pair<int, int>, std::vector<M1Contrib>> contrib;
+            for (const auto& ps : stepPrestresses) {
+                const double Pe = ps.P * ps.loss;
+                std::vector<const Element3D*> edges;
+                for (int eid : ps.elems) {
+                    const Element3D* ep = nullptr;
+                    for (const auto& el : mc.elements)
+                        if (el.id == eid) { ep = &el; break; }
+                    if (!ep)
+                        throw std::runtime_error("SECONDARY=1 找不到束引用的单元 "
+                                                 + std::to_string(eid));
+                    edges.push_back(ep);
+                }
+                int a = edges[0]->n1, b = edges[0]->n2;
+                if (edges.size() >= 2) {
+                    const Element3D* e1 = edges[1];
+                    const bool atB = (e1->n1 == b || e1->n2 == b);
+                    const bool atA = (e1->n1 == a || e1->n2 == a);
+                    if (!atB && atA) std::swap(a, b);
+                    else if (!atB && !atA)
+                        throw std::runtime_error("SECONDARY=1 束单元链不连续");
+                }
+                std::vector<int> chain{a, b};
+                for (std::size_t k = 1; k < edges.size(); ++k) {
+                    const int prev = chain.back();
+                    const Element3D* e = edges[k];
+                    const int next = (e->n1 == prev) ? e->n2
+                                   : ((e->n2 == prev) ? e->n1 : -1);
+                    if (next < 0)
+                        throw std::runtime_error("SECONDARY=1 束单元链不连续");
+                    chain.push_back(next);
+                }
+                const Vec3 d = m.nodes.at(chain.back()) - m.nodes.at(chain.front());
+                const double L = d.norm();
+                const double ax = d.x() / L;
+                if (L <= 1e-12 || std::abs(d.y()) > 1e-9 * L
+                    || std::abs(d.z()) > 1e-9 * L || std::abs(ax) < 1.0 - 1e-9)
+                    throw std::runtime_error(
+                        "SECONDARY=1 仅支持沿水平 X 轴的共线束（斜/空间束暂不支持，"
+                        "不伪造 M1）");
+                const int n = static_cast<int>(edges.size());
+                std::vector<double> ecc(static_cast<std::size_t>(n) + 1, ps.e);
+                if (!ps.profile.empty()) {
+                    if (static_cast<int>(ps.profile.size()) != n + 1)
+                        throw std::runtime_error("SECONDARY=1 的 PROFILE 点数与链不符");
+                    ecc = ps.profile;
+                } else if (ps.s != 0.0) {
+                    for (int k = 0; k <= n; ++k) {
+                        const double xi = static_cast<double>(k) / n;
+                        ecc[static_cast<std::size_t>(k)] =
+                            ps.e + ps.s * 4.0 * xi * (1.0 - xi);
+                    }
+                }
+                for (int k = 0; k < n; ++k) {
+                    const Element3D& el = *edges[static_cast<std::size_t>(k)];
+                    const bool fwd = (el.n1 == chain[static_cast<std::size_t>(k)]
+                                      && el.n2 == chain[static_cast<std::size_t>(k) + 1]);
+                    const bool rev = (el.n2 == chain[static_cast<std::size_t>(k)]
+                                      && el.n1 == chain[static_cast<std::size_t>(k) + 1]);
+                    if (!fwd && !rev)
+                        throw std::runtime_error("SECONDARY=1 束单元方向与链不符");
+                    const double eI = fwd ? ecc[static_cast<std::size_t>(k)]
+                                          : ecc[static_cast<std::size_t>(k) + 1];
+                    const double eJ = fwd ? ecc[static_cast<std::size_t>(k) + 1]
+                                          : ecc[static_cast<std::size_t>(k)];
+                    contrib[{el.id, fwd ? 1 : 2}].push_back(
+                        {-Pe * eI * ax, ps.id, Pe, eI});
+                    contrib[{el.id, fwd ? 2 : 1}].push_back(
+                        {-Pe * eJ * ax, ps.id, Pe, eJ});
+                }
+            }
+            for (const auto& e : mc.elements) {
+                if (e.type != "BEAM" && e.type != "BEAM7") continue;
+                const int dpe = (e.type == "BEAM7") ? 14 : 12;
+                const Eigen::VectorXd fl = beam3DLocalEndForces(mps, dm, e, Ups);
+                for (int end = 1; end <= 2; ++end) {
+                    // 与 beamEndForcesAt 同源：My=-fl(4)/fl(10 or 11)，N=-fl(0)/fl(6 or 7)
+                    const double my = (dpe == 14)
+                        ? (end == 1 ? -fl(4) : fl(11))
+                        : (end == 1 ? -fl(4) : fl(10));
+                    const double np = (dpe == 14)
+                        ? (end == 1 ? -fl(0) : fl(7))
+                        : (end == 1 ? -fl(0) : fl(6));
+                    StagePrestressSecondary3D row;
+                    row.stage = st.id;
+                    row.elem = e.id;
+                    row.end = end;
+                    row.Np = np;
+                    row.Mr = my;
+                    const auto it = contrib.find({e.id, end});
+                    if (it != contrib.end()) {
+                        for (const auto& c : it->second) {
+                            row.M1 += c.M1;
+                            row.tendons.push_back(c.ps);
+                            row.pe.push_back(c.Pe);
+                            row.ecc.push_back(c.e);
+                            row.m1.push_back(c.M1);
+                        }
+                    }
+                    row.Mp2 = row.Mr - row.M1;
+                    sr.prestressSecondary.push_back(row);
+                }
+            }
+        }
+
         for (const auto& e : mc.elements) {
             if (e.type != "BEAM") continue;
             const Eigen::VectorXd fel = beam3DLocalEndForces(mc, dm, e, U);

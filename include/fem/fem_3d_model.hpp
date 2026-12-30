@@ -559,6 +559,10 @@ struct Model3D {
         // removedConstraints，再追加 addedConstraints；added 仅本阶段有效。
         std::vector<Constraint3D> addedConstraints;
         std::vector<std::pair<int, int>> removedConstraints;
+        // B-6 内核主线 opt-in：*STAGE SECONDARY=1，在本阶段用「仅预应力」
+        // 工况真跑分离 JTG 3362 §6.1.6 主/次弯矩 M_p2 = M_r − M_1。
+        // 默认 false：不追加求解、不输出新段，既有算例逐位不变。
+        bool secondary = false;
     };
     std::vector<Stage3D> stages;
     // *PRESTRESS_LOSS 表：编号 → JTG 3362-2018 §6.2 分项损失参数。
