@@ -492,6 +492,11 @@ struct Model3D {
         // STAGEEVOL=1（opt-in）：resolvePrestressLosses3D 只校验配置并标记；
         // 真正的有效比在阶段求解时按本束张拉龄期 t0 与当前阶段 TIME=t 算。
         bool stageEvolveConfigured = false;
+        // B-6b opt-in（*STAGE_PRESTRESS 关键字模式 AP= / EP=）：
+        // 钢束截面积 Ap（m²）与弹性模量 Ep（Pa），两者同时 >0 时参与
+        // *STAGE COUPLE=1 的组合截面协同刚度 ΣEp·Ap 与 ΣEp·Ap·⟨e_z²⟩。
+        // 默认 0 → 等效荷载口径，既有算例逐位不变。
+        double Ap = 0.0, Ep = 0.0;
     };
 
     struct Stage3D {
@@ -563,6 +568,10 @@ struct Model3D {
         // 工况真跑分离 JTG 3362 §6.1.6 主/次弯矩 M_p2 = M_r − M_1。
         // 默认 false：不追加求解、不输出新段，既有算例逐位不变。
         bool secondary = false;
+        // B-6b 内核主线 opt-in：*STAGE COUPLE=1，把本阶段活跃的 AP/EP 束
+        // 按平行轴定理并入混凝土阶段组合截面刚度 EA / EIy（见 fem_3d_stages.hpp）。
+        // 默认 false：不修改装配刚度、不输出新段，既有算例逐位不变。
+        bool couple = false;
     };
     std::vector<Stage3D> stages;
     // *PRESTRESS_LOSS 表：编号 → JTG 3362-2018 §6.2 分项损失参数。

@@ -1014,4 +1014,10 @@ if(Python3_Interpreter_FOUND)
                      --bin ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(psc_secondary_3d PROPERTIES
         TIMEOUT 180 LABELS "psc;stage")
+    add_test(NAME psc_section_stiffness_3d
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psc_section_stiffness_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(psc_section_stiffness_3d PROPERTIES
+        TIMEOUT 180 LABELS "psc;stage")
 endif()

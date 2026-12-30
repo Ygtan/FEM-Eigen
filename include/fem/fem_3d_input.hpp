@@ -749,6 +749,13 @@ inline Model3D readModel3D(const std::string& path) {
                                 "三维 *STAGE 的 SECONDARY= 只接受 0 或 1，收到「"
                                 + kv.substr(10) + "」");
                         st.secondary = (v == 1);
+                    } else if (kv.rfind("COUPLE=",0)==0) {
+                        const int v = std::stoi(kv.substr(7));
+                        if (v != 0 && v != 1)
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 COUPLE= 只接受 0 或 1，收到「"
+                                + kv.substr(7) + "」");
+                        st.couple = (v == 1);
                     } else if (kv.rfind("CE=",0)==0) {
                         // 分级顶推：CE=<id>:<δ>,<id>:<δ>;... 逐对「CE编号:数值」。
                         // 分隔符 ',' 与 ';' 都接受（规格允许 ';' 分隔多组），':'
@@ -795,8 +802,10 @@ inline Model3D readModel3D(const std::string& path) {
                         //   位置模式（直线筋，向后兼容）：
                         //     PRESTRESS=<elems>:<P>:<e>[:<loss>]
                         //   关键字模式（曲线筋用；S 为矢高，S=0 亦退化为直线筋）：
-                        //     PRESTRESS=<elems>:P=<P>:E=<e>[:S=<矢高>][:LOSS=<loss>|:LOSSREF=<编号>]
-                        //     PRESTRESS=<elems>:P=<P>:PROFILE=<e0,e1,...>[:LOSS=...|:LOSSREF=...]
+                        //     PRESTRESS=<elems>:P=<P>:E=<e>[:S=<矢高>][:LOSS=<loss>|:LOSSREF=<编号>][:AP=<m²>:EP=<Pa>]
+                        //     PRESTRESS=<elems>:P=<P>:PROFILE=<e0,e1,...>[:LOSS=...|:LOSSREF=...][:AP=<m²>:EP=<Pa>]
+                        //   AP=/EP= 必须成对给出（*STAGE COUPLE=1 组合截面协同刚度）；
+                        //   *STAGE 另支持 COUPLE=0/1，默认 0（等价荷载口径，逐位不变）。
                         //   LOSS= 与 LOSSREF= 互斥：前者把总损失打包成一个比值，
                         //   后者引用 *PRESTRESS_LOSS 表按 JTG 3362-2018 §6.2 分项算。
                         //   elems：a-b 范围或逗号列表（连续梁单元，首尾即锚固端）
@@ -835,6 +844,7 @@ inline Model3D readModel3D(const std::string& path) {
                             std::stringstream vs(valStr); std::string tok;
                             bool hasP = false, hasE = false, hasS = false;
                             bool hasProfile = false, hasLossRef = false;
+                            bool hasAp = false, hasEp = false;
                             while (std::getline(vs, tok, ':')) {
                                 if (tok.empty()) continue;
                                 const std::size_t eq = tok.find('=');
@@ -847,6 +857,16 @@ inline Model3D readModel3D(const std::string& path) {
                                 if (key == "LOSSREF") {
                                     ps.lossRef = std::stoi(val);
                                     hasLossRef = true;
+                                    continue;
+                                }
+                                if (key == "AP" || key == "EP") {
+                                    const double v = std::stod(val);
+                                    if (!std::isfinite(v) || v <= 0.0)
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 "
+                                            + key + " 必须为正有限数");
+                                    if (key == "AP") { ps.Ap = v; hasAp = true; }
+                                    else { ps.Ep = v; hasEp = true; }
                                     continue;
                                 }
                                 if (key == "PROFILE") {
@@ -881,8 +901,12 @@ inline Model3D readModel3D(const std::string& path) {
                                 else if (key == "LOSS") { ps.loss = v; ps.lossGiven = true; }
                                 else throw std::runtime_error(
                                     "三维 *STAGE 的 PRESTRESS= 未知关键字「" + key
-                                    + "」（支持 P/E/S/PROFILE/LOSS/LOSSREF）");
+                                    + "」（支持 P/E/S/PROFILE/LOSS/LOSSREF/AP/EP）");
                             }
+                            if (hasAp != hasEp)
+                                throw std::runtime_error(
+                                    "三维 *STAGE 的 PRESTRESS= 的 AP= 与 EP= "
+                                    "必须同时给出（组合截面协同刚度）");
                             if (!hasP || (!hasE && !hasProfile))
                                 throw std::runtime_error(
                                     "三维 *STAGE 的 PRESTRESS= 关键字模式必须含 P= 与 E= 或 PROFILE=");

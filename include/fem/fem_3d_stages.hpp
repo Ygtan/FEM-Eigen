@@ -45,6 +45,25 @@ struct StagePrestressSecondary3D {
     std::vector<double> m1;      // 各束主弯矩（N·m）
 };
 
+// B-6b 内核主线 opt-in（*STAGE COUPLE=1）：本阶段梁单元的钢束—混凝土
+// 组合截面刚度演化明细。混凝土项用 B2c 同一 Eeff(t)，钢束项按平行轴定理
+// 取 ΣEp·Ap 与 ΣEp·Ap·⟨e_z²⟩（⟨e_z²⟩ 是竖向偏心沿单元长度的精确积分均值）。
+// 只覆盖竖向偏心（My / EIy）；水平向偏心与扭转不含协同，如实披露。
+struct StageSectionStiffness3D {
+    int stage = 0;
+    int elem = 0;
+    double Eeff = 0.0;           // 混凝土阶段有效模量（Pa）
+    double A = 0.0;              // 原混凝土截面面积（m²）
+    double Iy = 0.0;             // 原混凝土截面惯性矩（m^4）
+    double EAc = 0.0;            // Eeff·A（N）
+    double EIyc = 0.0;           // Eeff·Iy（N·m²）
+    double EAp = 0.0;            // Σ Ep·Ap（N）
+    double EIyp = 0.0;           // Σ Ep·Ap·⟨e_z²⟩（N·m²）
+    double EA = 0.0;             // EAc + EAp（N）
+    double EIy = 0.0;            // EIyc + EIyp（N·m²）
+    std::vector<std::string> tendons; // 本阶段活跃的 AP/EP 束（张拉阶段:束号）
+};
+
 struct StageResult3D {
     int stage = 0;
     std::vector<double> U;
@@ -69,6 +88,8 @@ struct StageResult3D {
     std::vector<StagePrestressState> prestressStates;
     // SECONDARY=1（opt-in）：本阶段梁端主/次弯矩分离明细。默认空。
     std::vector<StagePrestressSecondary3D> prestressSecondary;
+    // COUPLE=1（opt-in）：本阶段组合截面协同刚度明细。默认空。
+    std::vector<StageSectionStiffness3D> sectionStiffness;
     // 本阶段施加的徐变等效杆端力（局部坐标，12 分量）。
     // 位移里已经含徐变变形，再按 K·Δu 取内力会把同一批应力算第二遍。
     // 报告用的截面内力要扣掉这一项：静定、均匀 Δφ 时应力增量应为 0。
@@ -435,6 +456,20 @@ inline std::vector<StageResult3D> solveModel3DStages(
     SolverType type = SolverType::SimplicialLDLT) {
     validateBeamReleases3D(m);
     if (m.stages.empty()) return solveModel3DStaticAsStages3D(m, type);
+    // COUPLE=1 是全模型 opt-in：若没有任何阶段定义 AP/EP 束，显式拒绝
+    // （避免静默开启一个没有组合贡献的分支）；放张阶段允许无活跃组合束，
+    // 此时自然回退为纯混凝土刚度。
+    if (std::any_of(m.stages.begin(), m.stages.end(),
+            [](const Model3D::Stage3D& s) { return s.couple; })
+        && !std::any_of(m.stages.begin(), m.stages.end(),
+            [](const Model3D::Stage3D& s) {
+                return std::any_of(s.prestresses.begin(), s.prestresses.end(),
+                    [](const Model3D::Prestress3D& p) {
+                        return p.Ap > 0.0 && p.Ep > 0.0;
+                    });
+            }))
+        throw std::runtime_error(
+            "三维 *STAGE COUPLE=1 需要模型至少一根带 AP/EP 的 PRESTRESS 束");
     if (m.cableTensionOnly)
         throw std::runtime_error(
             "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
@@ -1106,6 +1141,86 @@ inline std::vector<StageResult3D> solveModel3DStages(
             }
         }
 
+        // ---- B-6b opt-in（*STAGE COUPLE=1）：钢束—混凝土组合截面协同刚度 ----
+        // 混凝土刚度沿用 B2c 的 Eeff(t)（含徐变时变）；本阶段活跃且给了
+        // AP/EP 的束按平行轴定理并入 EA / EIy：
+        //   EA  = Eeff·A   + Σ Ep·Ap
+        //   EIy = Eeff·Iy  + Σ Ep·Ap·⟨e_z²⟩
+        // ⟨e_z²⟩ 是竖向偏心沿单元长度的精确积分均值（线性端点 e1/e2 时
+        // (e1²+e1·e2+e2²)/3）。只覆盖竖向偏心（My/EIy），水平向与扭转
+        // 不含协同。st.couple=false 时整段不执行，既有算例逐位不变。
+        std::vector<StageSectionStiffness3D> sectionStiffnessRows;
+        if (st.couple) {
+            struct ActiveTendon {
+                int stage = 0;
+                int id = 0;
+                Model3D::Prestress3D ps;
+            };
+            std::vector<ActiveTendon> activeTendons;
+            for (const auto& ev : evolvedPrestresses)
+                if (ev.active && ev.ps.Ap > 0.0 && ev.ps.Ep > 0.0)
+                    activeTendons.push_back({ev.tensionStage, ev.ps.id, ev.ps});
+            for (const auto& [key, rec] : lifecyclePrestresses)
+                if (rec.active && rec.ps.Ap > 0.0 && rec.ps.Ep > 0.0)
+                    activeTendons.push_back({key.first, key.second, rec.ps});
+            std::map<int, double> eAp, eiYp;
+            std::map<int, std::vector<std::string>> tendRefs;
+            for (const auto& at : activeTendons) {
+                const auto& ps = at.ps;
+                const int n = static_cast<int>(ps.elems.size());
+                for (int k = 0; k < n; ++k) {
+                    const int eid = ps.elems[k];
+                    const Element3D* e = elemIn(eid);
+                    if (!e)
+                        throw std::runtime_error(stag + " 组合截面束 "
+                            + std::to_string(at.stage) + ":" + std::to_string(at.id)
+                            + " 引用了本阶段未激活的单元 " + std::to_string(eid));
+                    if (e->type != "BEAM" && e->type != "BEAM7")
+                        throw std::runtime_error(stag + " 组合截面束 "
+                            + std::to_string(at.stage) + ":" + std::to_string(at.id)
+                            + " 只能作用于梁单元（单元 " + std::to_string(eid) + "）");
+                    double z1 = 0.0, z2 = 0.0;
+                    if (!ps.profile.empty()) {
+                        z1 = ps.profile[k];
+                        z2 = ps.profile[k + 1];
+                    } else {
+                        const double u0 = static_cast<double>(k) / n;
+                        const double u1 = static_cast<double>(k + 1) / n;
+                        z1 = ps.e + 4.0 * ps.s * u0 * (1.0 - u0);
+                        z2 = ps.e + 4.0 * ps.s * u1 * (1.0 - u1);
+                    }
+                    const double z2avg = (z1 * z1 + z1 * z2 + z2 * z2) / 3.0;
+                    eAp[eid] += ps.Ep * ps.Ap;
+                    eiYp[eid] += ps.Ep * ps.Ap * z2avg;
+                    tendRefs[eid].push_back(
+                        std::to_string(at.stage) + ":" + std::to_string(at.id));
+                }
+            }
+            for (auto& e : mc.elements) {
+                if (e.type != "BEAM" && e.type != "BEAM7") continue;
+                const double Eeff = effectiveModulus3D(mc, e);
+                if (!(Eeff > 0.0) || !std::isfinite(Eeff))
+                    throw std::runtime_error(stag
+                        + " COUPLE=1 的混凝土有效模量非正（单元 "
+                        + std::to_string(e.id) + "）");
+                const double A0 = e.A, Iy0 = e.Iy;
+                const double EAc = Eeff * A0, EIyc = Eeff * Iy0;
+                const double EApv = eAp.count(e.id) ? eAp[e.id] : 0.0;
+                const double EIypv = eiYp.count(e.id) ? eiYp[e.id] : 0.0;
+                e.A += EApv / Eeff;
+                e.Iy += EIypv / Eeff;
+                StageSectionStiffness3D row;
+                row.stage = st.id;
+                row.elem = e.id;
+                row.Eeff = Eeff; row.A = A0; row.Iy = Iy0;
+                row.EAc = EAc; row.EIyc = EIyc;
+                row.EAp = EApv; row.EIyp = EIypv;
+                row.EA = EAc + EApv; row.EIy = EIyc + EIypv;
+                if (tendRefs.count(e.id)) row.tendons = tendRefs[e.id];
+                sectionStiffnessRows.push_back(row);
+            }
+        }
+
         // ---- 求解；有目标索力时在阶段内迭代 ----
         //
         // 张拉量必须按**索力状态**算，不能按"参考几何上的初张力"算：
@@ -1263,6 +1378,7 @@ inline std::vector<StageResult3D> solveModel3DStages(
         sr.elemLoads = stageDeltaElemLoads;
         sr.gravityLoads = stageDeltaGravity;
         sr.prestressStates = std::move(stagePrestressStates);
+        sr.sectionStiffness = std::move(sectionStiffnessRows);
         for (const auto& e : mc.elements) {
             if (e.type != "CABLE") continue;
             CableStageState3D cs;

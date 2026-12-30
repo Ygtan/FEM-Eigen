@@ -190,6 +190,19 @@ int main() {
         std::filesystem::remove(okp, ec);
         check(ok, "*STAGE SECONDARY=1 正确置位且不影响默认关闭");
     }
+    check(rejects(stageBody("COUPLE=2"), "COUPLE="),
+          "*STAGE COUPLE=2 必须拒绝而非静默当成关闭");
+    {
+        const auto okp = writeCase("couple_ok", stageBody("COUPLE=1"));
+        bool ok = false;
+        try {
+            const auto mm = readModel3D(okp.string());
+            ok = mm.stages.size() == 1 && mm.stages[0].couple;
+        } catch (const std::exception&) {}
+        std::error_code ec;
+        std::filesystem::remove(okp, ec);
+        check(ok, "*STAGE COUPLE=1 正确置位且不影响默认关闭");
+    }
 
     // Factorization3D 回代后必须与一次求解同级检查残差，不能只查 NaN/Inf。
     SparseMat3D badMat(2, 2);
