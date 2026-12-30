@@ -10,7 +10,11 @@
  *
  * v1 范围：3D 线性阶段求解（与 example_3d_grillage.exe 同一内核入口），
  * 写出的摘要兼容 <stem>_summary.txt 的 solver info / 位移包络 / 梁内力包络 /
- * 成桥态段，可直接被 fem_eigen_3d.parse_summary 消费。2D 与非线性排 v2。
+ * 成桥态段，可直接被 fem_eigen_3d.parse_summary 消费。
+ * v1.1 增补（只增符号，ABI 主版本不变）：3D 几何非线性施工阶段求解
+ * （共转列式 CR + Newton + 荷载步），与 example_3d_stage_nl.exe 共用
+ * nlstage_output_3d.hpp 写出 <stem>.nlstage.txt，逐字节一致。
+ * 2D 导出排后续版本。
  */
 #ifndef FEM_EIGEN_C_H
 #define FEM_EIGEN_C_H
@@ -30,7 +34,7 @@ extern "C" {
 #endif
 
 #define FEM_EIGEN_C_ABI_VERSION 1
-#define FEM_EIGEN_C_VERSION_STRING "1.0.0"
+#define FEM_EIGEN_C_VERSION_STRING "1.1.0"
 
 #define FEM_EIGEN_C_OK 0
 #define FEM_EIGEN_C_ERR_ARGUMENT 1
@@ -65,6 +69,27 @@ FEM_EIGEN_C_API int fem_eigen_c_solve_3d(const char* dat_path,
 
 /** 释放本库分配的字符串；NULL 安全。 */
 FEM_EIGEN_C_API void fem_eigen_c_free_string(char* s);
+
+/**
+ * 进程内求解 3D 几何非线性施工阶段并写出 .nlstage.txt（v1.1 增补）。
+ *
+ * 与 example_3d_stage_nl 默认口径一致：loadSteps=4、maxIter=25、默认
+ * tolTensionStage=1e-4，输出格式逐字节相同（共用 nlstage_output_3d.hpp）。
+ * 阶段位移是每阶段全量平衡，不得跨阶段累加。
+ *
+ * @param dat_path      输入 .dat 路径
+ * @param result_path   输出 .nlstage.txt 路径；NULL/空串时取 <dat_path>.nlstage.txt
+ * @param out_diag_json 可选；非 NULL 时写入 malloc 分配的 JSON 诊断串，
+ *                      含 abi_version/version/kind/converged/stages/failed_stages/
+ *                      load_steps/max_iter/tol_force/tol_disp/total_iterations/
+ *                      residual_first/residual_last/nodes/elements/elapsed_ms/
+ *                      result_path
+ * @return FEM_EIGEN_C_OK；存在未收敛阶段时仍写出结果与诊断，并返回
+ *         FEM_EIGEN_C_ERR_SOLVE (3)
+ */
+FEM_EIGEN_C_API int fem_eigen_c_solve_3d_nonlinear(const char* dat_path,
+                                                   const char* result_path,
+                                                   char** out_diag_json);
 
 #ifdef __cplusplus
 }

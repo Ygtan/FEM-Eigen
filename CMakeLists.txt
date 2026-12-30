@@ -967,7 +967,7 @@ install(FILES
     DESTINATION lib/cmake/FEM_Solver
 )
 
-# ---- B-5 稳定 C ABI 共享库（进程内 3D 线性求解，异常不跨 ABI 边界）----
+# ---- B-5 稳定 C ABI 共享库（进程内 3D 线性/几何非线性求解，异常不跨 ABI 边界）----
 add_library(fem_eigen_c SHARED src/fem_eigen_c.cpp)
 target_compile_definitions(fem_eigen_c PRIVATE FEM_EIGEN_C_BUILD)
 target_include_directories(fem_eigen_c PUBLIC
@@ -999,3 +999,10 @@ add_test(NAME c_abi_surface
                  "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam.dat"
                  "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_summary.txt")
 set_tests_properties(c_abi_surface PROPERTIES TIMEOUT 120 LABELS "c_abi")
+add_test(NAME c_abi_nonlinear
+         COMMAND test_c_abi
+                 "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam.dat"
+                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_summary.txt"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam_stage.dat"
+                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_nlstage.txt")
+set_tests_properties(c_abi_nonlinear PROPERTIES TIMEOUT 120 LABELS "c_abi")

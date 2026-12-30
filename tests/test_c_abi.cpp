@@ -65,6 +65,46 @@ int main(int argc, char** argv) {
               && text.find("final stage beam force\n") != std::string::npos
               && text.find("final stage displacement\n") != std::string::npos);
 
+    // v1.1 增补：3D 几何非线性施工阶段（可选参数，c_abi_nonlinear 用例传入）
+    if (argc >= 5) {
+        const std::string nlDat = argv[3];
+        const std::string nlResult = argv[4];
+        char* nlDiag = reinterpret_cast<char*>(0x1);
+        check("非线性空 dat_path 返回参数错误",
+              fem_eigen_c_solve_3d_nonlinear(nullptr, nlResult.c_str(), &nlDiag)
+                  == FEM_EIGEN_C_ERR_ARGUMENT && nlDiag == nullptr);
+        check("非线性不存在 .dat 返回输入错误",
+              fem_eigen_c_solve_3d_nonlinear("no_such_nl_abi.dat", nullptr, nullptr)
+                  == FEM_EIGEN_C_ERR_INPUT);
+        const int nrc = fem_eigen_c_solve_3d_nonlinear(
+            nlDat.c_str(), nlResult.c_str(), &nlDiag);
+        check("真实阶段模型进程内非线性求解成功", nrc == FEM_EIGEN_C_OK);
+        if (nrc != FEM_EIGEN_C_OK) {
+            std::cerr << "nl last_error=" << fem_eigen_c_last_error() << "\n";
+        }
+        if (nlDiag) {
+            const std::string s(nlDiag);
+            check("非线性诊断 JSON 含收敛/阶段/Newton/残差",
+                  s.find("\"abi_version\":1") != std::string::npos
+                      && s.find("\"kind\":\"nonlinear_stages\"") != std::string::npos
+                      && s.find("\"converged\":true") != std::string::npos
+                      && s.find("\"stages\":") != std::string::npos
+                      && s.find("\"total_iterations\":") != std::string::npos
+                      && s.find("\"residual_worst\":") != std::string::npos);
+            fem_eigen_c_free_string(nlDiag);
+        } else {
+            check("非线性诊断 JSON 已分配", false);
+        }
+        std::ifstream nin(nlResult);
+        const std::string ntext((std::istreambuf_iterator<char>(nin)),
+                                std::istreambuf_iterator<char>());
+        check(".nlstage.txt 含阶段全量平衡与 [NEWTON] 段",
+              ntext.find("NSTAGES ") != std::string::npos
+                  && ntext.find("converged=1") != std::string::npos
+                  && ntext.find("[NEWTON]\n") != std::string::npos
+                  && ntext.find("[ENDSTAGE]\n") != std::string::npos);
+    }
+
     std::cout << "C ABI 测试: " << (g_fail == 0 ? "PASS" : "FAIL") << "\n";
     return g_fail == 0 ? 0 : 1;
 }

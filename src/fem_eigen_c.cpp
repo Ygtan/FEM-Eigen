@@ -4,7 +4,10 @@
 #include "fem_eigen_c.h"
 
 #include "fem_3d.hpp"
+#include "fem_3d_nl.hpp"
+#include "nlstage_output_3d.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -12,6 +15,7 @@
 #include <exception>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -81,6 +85,45 @@ std::string make_diag_json(const fem::SolveDiagnostics3D& sd,
        << ",\"nodes\":" << nodes
        << ",\"elements\":" << elements
        << ",\"summary_path\":\"" << json_escape(summary_path) << "\"}";
+    return os.str();
+}
+
+std::string make_nl_diag_json(const std::vector<fem::NLStageResult3D>& stages,
+                              const fem::NonlinearOptions3D& opt,
+                              double elapsed_ms, int failed_stages,
+                              std::size_t nodes, std::size_t elements,
+                              const std::string& result_path) {
+    int total_iter = 0;
+    double residual_worst = 0.0;
+    for (const auto& s : stages) {
+        total_iter += s.newton.totalIterations;
+        if (s.newton.steps.empty()) {
+            residual_worst = std::numeric_limits<double>::infinity();
+        } else {
+            residual_worst = std::max(residual_worst, s.newton.residualLast);
+        }
+    }
+    const double res_first = stages.empty() ? 0.0 : stages.front().newton.residualFirst;
+    const double res_last = stages.empty() ? 0.0 : stages.back().newton.residualLast;
+    std::ostringstream os;
+    os << "{\"abi_version\":" << FEM_EIGEN_C_ABI_VERSION
+       << ",\"version\":\"" << FEM_EIGEN_C_VERSION_STRING << "\""
+       << ",\"kind\":\"nonlinear_stages\""
+       << ",\"converged\":" << json_bool(failed_stages == 0)
+       << ",\"stages\":" << stages.size()
+       << ",\"failed_stages\":" << failed_stages
+       << ",\"load_steps\":" << opt.loadSteps
+       << ",\"max_iter\":" << opt.maxIter
+       << ",\"tol_force\":" << json_num(opt.tolForce)
+       << ",\"tol_disp\":" << json_num(opt.tolDisp)
+       << ",\"total_iterations\":" << total_iter
+       << ",\"residual_first\":" << json_num(res_first)
+       << ",\"residual_last\":" << json_num(res_last)
+       << ",\"residual_worst\":" << json_num(residual_worst)
+       << ",\"elapsed_ms\":" << json_num(elapsed_ms)
+       << ",\"nodes\":" << nodes
+       << ",\"elements\":" << elements
+       << ",\"result_path\":\"" << json_escape(result_path) << "\"}";
     return os.str();
 }
 
@@ -213,6 +256,75 @@ FEM_EIGEN_C_API int fem_eigen_c_solve_3d(const char* dat_path,
         return FEM_EIGEN_C_ERR_EXCEPTION;
     } catch (...) {
         set_error("3D 求解发生未知异常（已阻断在 C ABI 边界内）");
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    }
+}
+
+FEM_EIGEN_C_API int fem_eigen_c_solve_3d_nonlinear(const char* dat_path,
+                                                   const char* result_path,
+                                                   char** out_diag_json) {
+    g_last_error.clear();
+    if (out_diag_json) *out_diag_json = nullptr;
+    if (!dat_path || !*dat_path) {
+        set_error("fem_eigen_c_solve_3d_nonlinear: dat_path 不能为空");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    if (result_path && !*result_path) {
+        set_error("fem_eigen_c_solve_3d_nonlinear: result_path 不能为空串");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    try {
+        const std::string dat(dat_path);
+        const std::string out = (result_path && *result_path)
+                                    ? std::string(result_path)
+                                    : (dat + ".nlstage.txt");
+        {
+            std::ifstream probe(dat);
+            if (!probe) {
+                set_error("输入 .dat 不存在或不可读: " + dat);
+                return FEM_EIGEN_C_ERR_INPUT;
+            }
+        }
+        fem::Model3D m = fem::readModel3D(dat);
+        fem::NonlinearOptions3D nl;
+        nl.loadSteps = 4;
+        nl.maxIter = 25;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto stages = fem::solveModel3DStagesNonlinear(m, nl);
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        int failed_stages = 0;
+        for (const auto& s : stages)
+            if (!s.converged || !s.newton.converged) ++failed_stages;
+        try {
+            fem::writeNLStageResult(out, m, stages, 0);
+        } catch (const std::exception& e) {
+            set_error(e.what());
+            return FEM_EIGEN_C_ERR_OUTPUT;
+        }
+        if (out_diag_json) {
+            const std::string js = make_nl_diag_json(
+                stages, nl, elapsed_ms, failed_stages,
+                m.nodes.size(), m.elements.size(), out);
+            *out_diag_json = dup_c_string(js);
+            if (!*out_diag_json) {
+                set_error("非线性诊断 JSON 内存分配失败");
+                return FEM_EIGEN_C_ERR_OUTPUT;
+            }
+        }
+        if (failed_stages > 0) {
+            set_error("3D 非线性阶段存在未收敛阶段: " +
+                      std::to_string(failed_stages) + "/" +
+                      std::to_string(stages.size()));
+            return FEM_EIGEN_C_ERR_SOLVE;
+        }
+        return FEM_EIGEN_C_OK;
+    } catch (const std::exception& e) {
+        set_error(std::string("3D 非线性求解异常: ") + e.what());
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    } catch (...) {
+        set_error("3D 非线性求解发生未知异常（已阻断在 C ABI 边界内）");
         return FEM_EIGEN_C_ERR_EXCEPTION;
     }
 }
