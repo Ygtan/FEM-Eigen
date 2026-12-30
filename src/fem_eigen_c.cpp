@@ -1,0 +1,224 @@
+// FEM-Eigen 稳定 C ABI 实现（B-5）。
+// 进程内直接调用 fem_3d.hpp 内核；C++ 异常一律在边界内捕获，
+// 绝不越过 extern "C" 接口。诊断 JSON 由本库 malloc 分配。
+#include "fem_eigen_c.h"
+
+#include "fem_3d.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_last_error;
+
+void set_error(const std::string& msg) { g_last_error = msg; }
+
+char* dup_c_string(const std::string& s) {
+    char* p = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!p) return nullptr;
+    std::memcpy(p, s.c_str(), s.size() + 1);
+    return p;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
+std::string json_num(double v) {
+    if (!std::isfinite(v)) return "null";
+    std::ostringstream os;
+    os << std::setprecision(17) << v;
+    return os.str();
+}
+
+std::string json_bool(bool v) { return v ? "true" : "false"; }
+
+std::string make_diag_json(const fem::SolveDiagnostics3D& sd,
+                           double elapsed_ms, int stages,
+                           std::size_t nodes, std::size_t elements,
+                           const std::string& summary_path) {
+    std::ostringstream os;
+    os << "{\"abi_version\":" << FEM_EIGEN_C_ABI_VERSION
+       << ",\"version\":\"" << FEM_EIGEN_C_VERSION_STRING << "\""
+       << ",\"backend\":\"" << json_escape(sd.backend) << "\""
+       << ",\"fell_back\":" << json_bool(sd.fellBack)
+       << ",\"fallback_reason\":\"" << json_escape(sd.fallbackReason) << "\""
+       << ",\"relative_residual\":" << json_num(sd.relativeResidual)
+       << ",\"solves\":" << sd.solves
+       << ",\"dofs\":" << sd.dofs
+       << ",\"elapsed_ms\":" << json_num(elapsed_ms)
+       << ",\"stages\":" << stages
+       << ",\"nodes\":" << nodes
+       << ",\"elements\":" << elements
+       << ",\"summary_path\":\"" << json_escape(summary_path) << "\"}";
+    return os.str();
+}
+
+void write_summary(const std::string& summary_path,
+                   const fem::Model3D& m,
+                   const std::vector<fem::StageResult3D>& stages,
+                   const std::vector<fem::DisplacementEnvelope3D>& dispEnv,
+                   const std::vector<fem::BeamEnvelope3D>& beamEnv,
+                   const fem::SolveDiagnostics3D& sd,
+                   double elapsed_ms) {
+    std::ofstream out(summary_path);
+    if (!out) throw std::runtime_error("无法写出三维结果摘要: " + summary_path);
+    {
+        const std::streamsize oldPrec = out.precision();
+        const std::ios::fmtflags oldFlags = out.flags();
+        out << "solver info\n"
+            << "backend=" << sd.backend
+            << " fallback=" << (sd.fellBack ? 1 : 0)
+            << " residual=" << std::setprecision(6) << sd.relativeResidual
+            << " solves=" << sd.solves
+            << " dofs=" << sd.dofs
+            << " elapsed_ms=" << std::fixed << std::setprecision(1) << elapsed_ms << "\n";
+        out.flags(oldFlags);
+        out.precision(oldPrec);
+        if (sd.fellBack)
+            out << "fallback_reason=" << sd.fallbackReason << "\n";
+        if (sd.tensionOnly != "off")
+            out << "tension_only=" << sd.tensionOnly
+                << " rounds=" << sd.tensionOnlyRounds
+                << " deactivated=" << (sd.tensionOnlyDeactivated.empty()
+                                       ? std::string("-") : sd.tensionOnlyDeactivated)
+                << " min_active_n=" << std::setprecision(6) << sd.tensionOnlyMinActiveN
+                << "\n";
+    }
+    out << "stage displacement envelope\n";
+    for (const auto& e : dispEnv)
+        out << "N" << e.node << " dof" << e.dof
+            << " min=" << e.minVal << " max=" << e.maxVal << "\n";
+    out << "beam force envelope\n";
+    for (const auto& e : beamEnv) {
+        out << "E" << e.id
+            << " Nmin=" << e.Nmin << " Nmax=" << e.Nmax
+            << " VyMin=" << e.VyMin << " VyMax=" << e.VyMax
+            << " VzMin=" << e.VzMin << " VzMax=" << e.VzMax
+            << " Tmin=" << e.Tmin << " Tmax=" << e.Tmax
+            << " MyMin=" << e.MyMin << " MyMax=" << e.MyMax
+            << " MzMin=" << e.MzMin << " MzMax=" << e.MzMax
+            << (e.valid ? "" : " invalid=1") << "\n";
+    }
+    auto nz = [](double v) { return v == 0.0 ? 0.0 : v; };
+    auto endName = [](int end) { return end == 1 ? " i" : " j"; };
+    auto finalBeam = fem::compute3DFinalStageBeamForces(m, stages);
+    out << "final stage beam force\n";
+    for (const auto& e : finalBeam)
+        out << "E" << e.elem << endName(e.end)
+            << " N=" << nz(e.N) << " Vy=" << nz(e.Vy) << " Vz=" << nz(e.Vz)
+            << " T=" << nz(e.T) << " My=" << nz(e.My) << " Mz=" << nz(e.Mz) << "\n";
+    auto finalDisp = fem::compute3DFinalStageDisplacement(m, stages);
+    out << "final stage displacement\n";
+    for (const auto& e : finalDisp)
+        out << "N" << e.node << " dof" << e.dof << " u=" << nz(e.minVal) << "\n";
+    if (!out) throw std::runtime_error("写出三维结果摘要失败: " + summary_path);
+}
+
+}  // namespace
+
+extern "C" {
+
+FEM_EIGEN_C_API int fem_eigen_c_abi_version(void) {
+    return FEM_EIGEN_C_ABI_VERSION;
+}
+
+FEM_EIGEN_C_API const char* fem_eigen_c_version_string(void) {
+    return FEM_EIGEN_C_VERSION_STRING;
+}
+
+FEM_EIGEN_C_API const char* fem_eigen_c_last_error(void) {
+    return g_last_error.c_str();
+}
+
+FEM_EIGEN_C_API int fem_eigen_c_solve_3d(const char* dat_path,
+                                         const char* summary_path,
+                                         char** out_diag_json) {
+    g_last_error.clear();
+    if (out_diag_json) *out_diag_json = nullptr;
+    if (!dat_path || !*dat_path || !summary_path || !*summary_path) {
+        set_error("fem_eigen_c_solve_3d: dat_path / summary_path 不能为空");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    try {
+        const std::string dat(dat_path);
+        const std::string summary(summary_path);
+        {
+            std::ifstream probe(dat);
+            if (!probe) {
+                set_error("输入 .dat 不存在或不可读: " + dat);
+                return FEM_EIGEN_C_ERR_INPUT;
+            }
+        }
+        fem::Model3D m = fem::readModel3D(dat);
+        fem::lastSolveDiagnostics3D() = fem::SolveDiagnostics3D{};
+        const auto t0 = std::chrono::steady_clock::now();
+        auto stages = fem::solveModel3DStages(
+            m, 6, 1e-4, fem::SolverType::SimplicialLDLT);
+        auto dispEnv = fem::compute3DDisplacementEnvelope(m, stages);
+        auto beamEnv = fem::compute3DBeamEnvelope(m, stages);
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        const auto& sd = fem::lastSolveDiagnostics3D();
+        try {
+            write_summary(summary, m, stages, dispEnv, beamEnv, sd, elapsed_ms);
+        } catch (const std::exception& e) {
+            set_error(e.what());
+            return FEM_EIGEN_C_ERR_OUTPUT;
+        }
+        if (out_diag_json) {
+            const std::string js = make_diag_json(
+                sd, elapsed_ms, static_cast<int>(stages.size()),
+                m.nodes.size(), m.elements.size(), summary);
+            *out_diag_json = dup_c_string(js);
+            if (!*out_diag_json) {
+                set_error("诊断 JSON 内存分配失败");
+                return FEM_EIGEN_C_ERR_OUTPUT;
+            }
+        }
+        return FEM_EIGEN_C_OK;
+    } catch (const std::exception& e) {
+        set_error(std::string("3D 求解异常: ") + e.what());
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    } catch (...) {
+        set_error("3D 求解发生未知异常（已阻断在 C ABI 边界内）");
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    }
+}
+
+FEM_EIGEN_C_API void fem_eigen_c_free_string(char* s) {
+    std::free(s);
+}
+
+}  // extern "C"

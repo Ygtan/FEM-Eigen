@@ -966,3 +966,36 @@ install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/FEM_SolverConfigVersion.cmake"
     DESTINATION lib/cmake/FEM_Solver
 )
+
+# ---- B-5 稳定 C ABI 共享库（进程内 3D 线性求解，异常不跨 ABI 边界）----
+add_library(fem_eigen_c SHARED src/fem_eigen_c.cpp)
+target_compile_definitions(fem_eigen_c PRIVATE FEM_EIGEN_C_BUILD)
+target_include_directories(fem_eigen_c PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/fem>
+    $<INSTALL_INTERFACE:include/FEM_Solver>
+)
+target_link_libraries(fem_eigen_c PRIVATE fem_2d fem_3d)
+if(FEM_AMGCL_INCLUDE_DIR)
+    target_include_directories(fem_eigen_c PRIVATE "${FEM_AMGCL_INCLUDE_DIR}")
+    target_compile_definitions(fem_eigen_c PRIVATE AMGCL_NO_BOOST)
+endif()
+if(MINGW)
+    # 纯 C ABI 不向调用方传递 C++ 对象，静态链接运行库使 DLL 无第三方依赖
+    # （含 libwinpthread-1.dll），Python ctypes 与便携包均可直接加载。
+    target_link_options(fem_eigen_c PRIVATE -static)
+endif()
+if(WIN32)
+    set_target_properties(fem_eigen_c PROPERTIES PREFIX "")
+endif()
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/fem/fem_eigen_c.h"
+    DESTINATION include/FEM_Solver)
+install(TARGETS fem_eigen_c RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+
+add_executable(test_c_abi tests/test_c_abi.cpp)
+target_include_directories(test_c_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/fem")
+target_link_libraries(test_c_abi PRIVATE fem_eigen_c)
+add_test(NAME c_abi_surface
+         COMMAND test_c_abi
+                 "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam.dat"
+                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_summary.txt")
+set_tests_properties(c_abi_surface PROPERTIES TIMEOUT 120 LABELS "c_abi")
