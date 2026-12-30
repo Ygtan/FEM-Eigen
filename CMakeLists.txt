@@ -997,14 +997,14 @@ target_link_libraries(test_c_abi PRIVATE fem_eigen_c)
 add_test(NAME c_abi_surface
          COMMAND test_c_abi
                  "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam.dat"
-                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_summary.txt")
+                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_surface_summary.txt")
 set_tests_properties(c_abi_surface PROPERTIES TIMEOUT 120 LABELS "c_abi")
 add_test(NAME c_abi_nonlinear
          COMMAND test_c_abi
                  "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam.dat"
-                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_summary.txt"
+                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_nonlinear_summary.txt"
                  "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam_stage.dat"
-                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_smoke_nlstage.txt")
+                 "${CMAKE_CURRENT_BINARY_DIR}/c_abi_nonlinear_nlstage.txt")
 set_tests_properties(c_abi_nonlinear PROPERTIES TIMEOUT 120 LABELS "c_abi")
 
 if(Python3_Interpreter_FOUND)
@@ -1019,5 +1019,11 @@ if(Python3_Interpreter_FOUND)
                      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psc_section_stiffness_3d.py
                      --bin ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(psc_section_stiffness_3d PROPERTIES
+        TIMEOUT 180 LABELS "psc;stage")
+    add_test(NAME psc_section_stiffness_3d_lateral
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psc_section_stiffness_3d_lateral.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(psc_section_stiffness_3d_lateral PROPERTIES
         TIMEOUT 180 LABELS "psc;stage")
 endif()

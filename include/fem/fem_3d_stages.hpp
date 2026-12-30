@@ -45,10 +45,12 @@ struct StagePrestressSecondary3D {
     std::vector<double> m1;      // 各束主弯矩（N·m）
 };
 
-// B-6b 内核主线 opt-in（*STAGE COUPLE=1）：本阶段梁单元的钢束—混凝土
-// 组合截面刚度演化明细。混凝土项用 B2c 同一 Eeff(t)，钢束项按平行轴定理
-// 取 ΣEp·Ap 与 ΣEp·Ap·⟨e_z²⟩（⟨e_z²⟩ 是竖向偏心沿单元长度的精确积分均值）。
-// 只覆盖竖向偏心（My / EIy）；水平向偏心与扭转不含协同，如实披露。
+// B-6b / B-6c 内核主线 opt-in（*STAGE COUPLE=1）：本阶段梁单元的钢束—
+// 混凝土组合截面刚度演化明细。混凝土项用 B2c 同一 Eeff(t)，钢束项按平行轴
+// 定理取 ΣEp·Ap、ΣEp·Ap·⟨e_z²⟩；仅当本阶段活跃束显式给出 EY=/EYPROFILE=
+// （B-6c）时追加水平向与扭转列 ΣEp·Ap·⟨e_y²⟩ 与 ΣEp·Ap·⟨e_y²+e_z²⟩。
+// 不含惯性积耦合 ⟨e_y·e_z⟩、钢束自身 Saint-Venant 极惯性、BEAM7 翘曲 Iw，
+// 也不含粘结滑移与开裂非线性本构，如实披露。
 struct StageSectionStiffness3D {
     int stage = 0;
     int elem = 0;
@@ -61,6 +63,12 @@ struct StageSectionStiffness3D {
     double EIyp = 0.0;           // Σ Ep·Ap·⟨e_z²⟩（N·m²）
     double EA = 0.0;             // EAc + EAp（N）
     double EIy = 0.0;            // EIyc + EIyp（N·m²）
+    // B-6c：仅 lateral=true 时写出并参与互核；lateral=false 时保持 B-6b 列序逐字节不变。
+    bool lateral = false;        // 本阶段存在显式水平偏心（EY=/EYPROFILE=）活跃束
+    double Iz = 0.0, J = 0.0, G = 0.0;   // 原混凝土 Iz（m^4）、J（m^4）、G（Pa）
+    double EIzc = 0.0, GJc = 0.0;        // Eeff·Iz、θ·G·J（θ=Eeff/E）
+    double EIzp = 0.0, GJp = 0.0;        // ΣEp·Ap·⟨e_y²⟩、ΣEp·Ap·⟨e_y²+e_z²⟩
+    double EIz = 0.0, GJ = 0.0;          // EIzc+EIzp、GJc+GJp
     std::vector<std::string> tendons; // 本阶段活跃的 AP/EP 束（张拉阶段:束号）
 };
 
@@ -470,6 +478,17 @@ inline std::vector<StageResult3D> solveModel3DStages(
             }))
         throw std::runtime_error(
             "三维 *STAGE COUPLE=1 需要模型至少一根带 AP/EP 的 PRESTRESS 束");
+    // B-6c：EY=/EYPROFILE= 仅定义水平向组合截面协同刚度通道（COUPLE=1），
+    // 等效荷载通道不含水平偏心；无 COUPLE=1 时显式拒绝而不静默忽略。
+    for (const auto& s : m.stages) {
+        for (const auto& p : s.prestresses) {
+            if (!p.eyGiven) continue;
+            if (!s.couple || !(p.Ap > 0.0 && p.Ep > 0.0))
+                throw std::runtime_error(
+                    "三维 *STAGE PRESTRESS 的 EY=/EYPROFILE= 需要同阶段 "
+                    "COUPLE=1 且给出 AP=/EP=");
+        }
+    }
     if (m.cableTensionOnly)
         throw std::runtime_error(
             "*CABLE_TENSION_ONLY 只适用于无阶段静力线性模型；"
@@ -1163,7 +1182,7 @@ inline std::vector<StageResult3D> solveModel3DStages(
             for (const auto& [key, rec] : lifecyclePrestresses)
                 if (rec.active && rec.ps.Ap > 0.0 && rec.ps.Ep > 0.0)
                     activeTendons.push_back({key.first, key.second, rec.ps});
-            std::map<int, double> eAp, eiYp;
+            std::map<int, double> eAp, eiYp, eiZp, gjP;
             std::map<int, std::vector<std::string>> tendRefs;
             for (const auto& at : activeTendons) {
                 const auto& ps = at.ps;
@@ -1189,13 +1208,27 @@ inline std::vector<StageResult3D> solveModel3DStages(
                         z1 = ps.e + 4.0 * ps.s * u0 * (1.0 - u0);
                         z2 = ps.e + 4.0 * ps.s * u1 * (1.0 - u1);
                     }
+                    double y1 = 0.0, y2 = 0.0;
+                    if (ps.eyGiven) {
+                        y1 = ps.eyProfile.empty() ? ps.ey : ps.eyProfile[k];
+                        y2 = ps.eyProfile.empty() ? ps.ey : ps.eyProfile[k + 1];
+                    }
                     const double z2avg = (z1 * z1 + z1 * z2 + z2 * z2) / 3.0;
-                    eAp[eid] += ps.Ep * ps.Ap;
-                    eiYp[eid] += ps.Ep * ps.Ap * z2avg;
+                    const double y2avg = (y1 * y1 + y1 * y2 + y2 * y2) / 3.0;
+                    const double EpAp = ps.Ep * ps.Ap;
+                    eAp[eid] += EpAp;
+                    eiYp[eid] += EpAp * z2avg;
+                    eiZp[eid] += EpAp * y2avg;
+                    gjP[eid] += EpAp * (z2avg + y2avg);
                     tendRefs[eid].push_back(
                         std::to_string(at.stage) + ":" + std::to_string(at.id));
                 }
             }
+            // B-6c：仅当本阶段有显式水平偏心活跃束时追加 EIz/GJ 协同，
+            // 否则保持 B-6b 的列序与逐字节输出不变（不臆造补零）。
+            const bool hasLateral = std::any_of(activeTendons.begin(),
+                activeTendons.end(),
+                [](const ActiveTendon& at) { return at.ps.eyGiven; });
             for (auto& e : mc.elements) {
                 if (e.type != "BEAM" && e.type != "BEAM7") continue;
                 const double Eeff = effectiveModulus3D(mc, e);
@@ -1216,6 +1249,28 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 row.EAc = EAc; row.EIyc = EIyc;
                 row.EAp = EApv; row.EIyp = EIypv;
                 row.EA = EAc + EApv; row.EIy = EIyc + EIypv;
+                if (hasLateral) {
+                    if (!(e.E > 0.0) || !(e.G > 0.0) || !(e.Iz > 0.0) || !(e.J > 0.0))
+                        throw std::runtime_error(stag
+                            + " COUPLE=1 带 EY=/EYPROFILE= 需要混凝土 E/Iz/G/J "
+                              "均为正（单元 " + std::to_string(e.id) + "）");
+                    // 混凝土 E/G 同按 θ=Eeff/E0 时变折减（等效恒定泊松比），
+                    // GJ 的钢束项按平行轴极惯性 ΣEp·Ap·⟨e_y²+e_z²⟩ 并入。
+                    const double theta = Eeff / e.E;
+                    const double Geff = theta * e.G;
+                    const double EIzc = Eeff * e.Iz;
+                    const double GJc = Geff * e.J;
+                    const double EIzpv = eiZp.count(e.id) ? eiZp[e.id] : 0.0;
+                    const double GJpv = gjP.count(e.id) ? gjP[e.id] : 0.0;
+                    row.lateral = true;
+                    row.Iz = e.Iz; row.J = e.J; row.G = e.G;
+                    row.EIzc = EIzc; row.GJc = GJc;
+                    row.EIzp = EIzpv; row.GJp = GJpv;
+                    row.EIz = EIzc + EIzpv; row.GJ = GJc + GJpv;
+                    e.Iz += EIzpv / Eeff;
+                    e.G = Geff;
+                    e.J = (GJc + GJpv) / Geff;
+                }
                 if (tendRefs.count(e.id)) row.tendons = tendRefs[e.id];
                 sectionStiffnessRows.push_back(row);
             }

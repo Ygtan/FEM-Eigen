@@ -497,6 +497,14 @@ struct Model3D {
         // *STAGE COUPLE=1 的组合截面协同刚度 ΣEp·Ap 与 ΣEp·Ap·⟨e_z²⟩。
         // 默认 0 → 等效荷载口径，既有算例逐位不变。
         double Ap = 0.0, Ep = 0.0;
+        // B-6c opt-in（*STAGE COUPLE=1 水平向偏心与扭转协同）：
+        // 沿梁局部 y 轴的水平偏心 ey（m），eyProfile 为逐节点水平偏心
+        // （点数同 elems+1，语义同 profile）。只能由关键字模式
+        // EY= / EYPROFILE= 显式给出，且必须配合 COUPLE=1；默认
+        // ey=0、eyProfile 空、eyGiven=false → 既有算例与 B-6b 输出逐位不变。
+        double ey = 0.0;
+        std::vector<double> eyProfile;
+        bool eyGiven = false;
     };
 
     struct Stage3D {

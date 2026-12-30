@@ -802,10 +802,12 @@ inline Model3D readModel3D(const std::string& path) {
                         //   位置模式（直线筋，向后兼容）：
                         //     PRESTRESS=<elems>:<P>:<e>[:<loss>]
                         //   关键字模式（曲线筋用；S 为矢高，S=0 亦退化为直线筋）：
-                        //     PRESTRESS=<elems>:P=<P>:E=<e>[:S=<矢高>][:LOSS=<loss>|:LOSSREF=<编号>][:AP=<m²>:EP=<Pa>]
-                        //     PRESTRESS=<elems>:P=<P>:PROFILE=<e0,e1,...>[:LOSS=...|:LOSSREF=...][:AP=<m²>:EP=<Pa>]
+                        //     PRESTRESS=<elems>:P=<P>:E=<e>[:S=<矢高>][:LOSS=<loss>|:LOSSREF=<编号>][:AP=<m²>:EP=<Pa>][:EY=<m>|:EYPROFILE=<y0,y1,...>]
+                        //     PRESTRESS=<elems>:P=<P>:PROFILE=<e0,e1,...>[:LOSS=...|:LOSSREF=...][:AP=<m²>:EP=<Pa>][:EY=<m>|:EYPROFILE=<y0,y1,...>]
                         //   AP=/EP= 必须成对给出（*STAGE COUPLE=1 组合截面协同刚度）；
                         //   *STAGE 另支持 COUPLE=0/1，默认 0（等价荷载口径，逐位不变）。
+                        //   EY=/EYPROFILE= 为 B-6c 水平向偏心（局部 y 轴，m），
+                        //   仅关键字模式支持且必须配合 COUPLE=1 与 AP=/EP=。
                         //   LOSS= 与 LOSSREF= 互斥：前者把总损失打包成一个比值，
                         //   后者引用 *PRESTRESS_LOSS 表按 JTG 3362-2018 §6.2 分项算。
                         //   elems：a-b 范围或逗号列表（连续梁单元，首尾即锚固端）
@@ -845,6 +847,7 @@ inline Model3D readModel3D(const std::string& path) {
                             bool hasP = false, hasE = false, hasS = false;
                             bool hasProfile = false, hasLossRef = false;
                             bool hasAp = false, hasEp = false;
+                            bool hasEy = false, hasEyProfile = false;
                             while (std::getline(vs, tok, ':')) {
                                 if (tok.empty()) continue;
                                 const std::size_t eq = tok.find('=');
@@ -894,6 +897,42 @@ inline Model3D readModel3D(const std::string& path) {
                                     hasProfile = true;
                                     continue;
                                 }
+                                if (key == "EYPROFILE") {
+                                    if (hasEyProfile)
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 EYPROFILE 只能给一次");
+                                    if (val.empty() || val.front() == ',' || val.back() == ',')
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 EYPROFILE 含空值");
+                                    std::stringstream pv(val);
+                                    std::string part;
+                                    while (std::getline(pv, part, ',')) {
+                                        if (part.empty())
+                                            throw std::runtime_error(
+                                                "三维 *STAGE 的 PRESTRESS= 的 EYPROFILE 含空值");
+                                        const double ev = std::stod(part);
+                                        if (!std::isfinite(ev))
+                                            throw std::runtime_error(
+                                                "三维 *STAGE 的 PRESTRESS= 的 EYPROFILE 含非有限偏心距");
+                                        ps.eyProfile.push_back(ev);
+                                    }
+                                    if (ps.eyProfile.empty())
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 EYPROFILE 不能为空");
+                                    ps.eyGiven = true;
+                                    hasEyProfile = true;
+                                    continue;
+                                }
+                                if (key == "EY") {
+                                    const double v = std::stod(val);
+                                    if (!std::isfinite(v))
+                                        throw std::runtime_error(
+                                            "三维 *STAGE 的 PRESTRESS= 的 EY 必须为有限数");
+                                    ps.ey = v;
+                                    ps.eyGiven = true;
+                                    hasEy = true;
+                                    continue;
+                                }
                                 const double v = std::stod(val);
                                 if (key == "P")      { ps.P = v; hasP = true; }
                                 else if (key == "E") { ps.e = v; hasE = true; }
@@ -901,7 +940,7 @@ inline Model3D readModel3D(const std::string& path) {
                                 else if (key == "LOSS") { ps.loss = v; ps.lossGiven = true; }
                                 else throw std::runtime_error(
                                     "三维 *STAGE 的 PRESTRESS= 未知关键字「" + key
-                                    + "」（支持 P/E/S/PROFILE/LOSS/LOSSREF/AP/EP）");
+                                    + "」（支持 P/E/S/PROFILE/LOSS/LOSSREF/AP/EP/EY/EYPROFILE）");
                             }
                             if (hasAp != hasEp)
                                 throw std::runtime_error(
@@ -920,6 +959,9 @@ inline Model3D readModel3D(const std::string& path) {
                             if (hasLossRef && ps.lossRef <= 0)
                                 throw std::runtime_error(
                                     "三维 *STAGE 的 PRESTRESS= 的 LOSSREF 必须为正整数");
+                            if (hasEy && hasEyProfile)
+                                throw std::runtime_error(
+                                    "三维 *STAGE 的 PRESTRESS= 的 EY 与 EYPROFILE 只能指定一个");
                         }
                         std::stringstream es(elemsStr); std::string tok;
                         while (std::getline(es, tok, ',')) {
@@ -940,6 +982,11 @@ inline Model3D readModel3D(const std::string& path) {
                                 && ps.profile.size() != ps.elems.size() + 1)
                             throw std::runtime_error(
                                 "三维 *STAGE 的 PRESTRESS= 的 PROFILE 点数必须等于"
+                                " ELEM 链节点数（单元数+1）");
+                        if (!ps.eyProfile.empty()
+                                && ps.eyProfile.size() != ps.elems.size() + 1)
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 PRESTRESS= 的 EYPROFILE 点数必须等于"
                                 " ELEM 链节点数（单元数+1）");
                         st.prestresses.push_back(ps);
                     } else if (kv.rfind("PRESTRESS_OFF=",0)==0
