@@ -14,7 +14,10 @@
  * v1.1 增补（只增符号，ABI 主版本不变）：3D 几何非线性施工阶段求解
  * （共转列式 CR + Newton + 荷载步），与 example_3d_stage_nl.exe 共用
  * nlstage_output_3d.hpp 写出 <stem>.nlstage.txt，逐字节一致。
- * 2D 导出排后续版本。
+ * v1.2 增补（只增符号，ABI 主版本不变）：2D 线性求解
+ * （readModel2D + solveModel2D + writeResult），与 example_mixed.exe
+ * 同一内核入口与写出函数，产出 <stem>.result 逐字节一致；默认
+ * SimplicialLDLT，与 exe 主链路一致。
  */
 #ifndef FEM_EIGEN_C_H
 #define FEM_EIGEN_C_H
@@ -34,7 +37,7 @@ extern "C" {
 #endif
 
 #define FEM_EIGEN_C_ABI_VERSION 1
-#define FEM_EIGEN_C_VERSION_STRING "1.1.0"
+#define FEM_EIGEN_C_VERSION_STRING "1.2.0"
 
 #define FEM_EIGEN_C_OK 0
 #define FEM_EIGEN_C_ERR_ARGUMENT 1
@@ -90,6 +93,25 @@ FEM_EIGEN_C_API void fem_eigen_c_free_string(char* s);
 FEM_EIGEN_C_API int fem_eigen_c_solve_3d_nonlinear(const char* dat_path,
                                                    const char* result_path,
                                                    char** out_diag_json);
+
+/**
+ * 进程内求解 2D 线性模型并写出 .result（v1.2 增补）。
+ *
+ * 与 example_mixed.exe 主链路一致：readModel2D + solveModel2D
+ * （SimplicialLDLT）+ elementForces2D + writeResult，产出文件逐字节相同
+ * （不含控制台明细与耗时打印）。非线性分析类型（*ANALYSIS NONLINEAR）
+ * 的 Newton 链路不在本导出范围，保持与 exe 主口径相同的线性解。
+ *
+ * @param dat_path      输入 .dat 路径
+ * @param result_path   输出 .result 路径；NULL/空串时取 <dat_path>.result
+ * @param out_diag_json 可选；非 NULL 时写入 malloc 分配的 JSON 诊断串，
+ *                      含 abi_version/version/kind/solver/nodes/elements/
+ *                      dofs/max_abs_disp/elapsed_ms/result_path
+ * @return FEM_EIGEN_C_OK 或上述错误码
+ */
+FEM_EIGEN_C_API int fem_eigen_c_solve_2d(const char* dat_path,
+                                         const char* result_path,
+                                         char** out_diag_json);
 
 #ifdef __cplusplus
 }

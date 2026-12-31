@@ -1015,6 +1015,11 @@ add_test(NAME c_abi_nonlinear
                  "${CMAKE_CURRENT_SOURCE_DIR}/verify_3d_beam_stage.dat"
                  "${CMAKE_CURRENT_BINARY_DIR}/c_abi_nonlinear_nlstage.txt")
 set_tests_properties(c_abi_nonlinear PROPERTIES TIMEOUT 120 LABELS "c_abi")
+add_test(NAME c_abi_2d
+         COMMAND ${Python3_EXECUTABLE}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_abi_2d.py
+                 --bin ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(c_abi_2d PROPERTIES TIMEOUT 120 LABELS "c_abi")
 
 if(Python3_Interpreter_FOUND)
     add_test(NAME psc_secondary_3d

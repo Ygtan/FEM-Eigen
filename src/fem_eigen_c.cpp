@@ -3,6 +3,7 @@
 // 绝不越过 extern "C" 接口。诊断 JSON 由本库 malloc 分配。
 #include "fem_eigen_c.h"
 
+#include "fem_2d.hpp"
 #include "fem_3d.hpp"
 #include "fem_3d_nl.hpp"
 #include "nlstage_output_3d.hpp"
@@ -331,6 +332,76 @@ FEM_EIGEN_C_API int fem_eigen_c_solve_3d_nonlinear(const char* dat_path,
         return FEM_EIGEN_C_ERR_EXCEPTION;
     } catch (...) {
         set_error("3D 非线性求解发生未知异常（已阻断在 C ABI 边界内）");
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    }
+}
+
+FEM_EIGEN_C_API int fem_eigen_c_solve_2d(const char* dat_path,
+                                         const char* result_path,
+                                         char** out_diag_json) {
+    g_last_error.clear();
+    if (out_diag_json) *out_diag_json = nullptr;
+    if (!dat_path || !*dat_path) {
+        set_error("fem_eigen_c_solve_2d: dat_path 不能为空");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    if (result_path && !*result_path) {
+        set_error("fem_eigen_c_solve_2d: result_path 不能为空串");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    try {
+        const std::string dat(dat_path);
+        const std::string out = (result_path && *result_path)
+                                    ? std::string(result_path)
+                                    : (dat + ".result");
+        {
+            std::ifstream probe(dat);
+            if (!probe) {
+                set_error("输入 .dat 不存在或不可读: " + dat);
+                return FEM_EIGEN_C_ERR_INPUT;
+            }
+        }
+        fem::Model2D m = fem::readModel2D(dat);
+        const auto t0 = std::chrono::steady_clock::now();
+        const fem::ModelResult r = fem::solveModel2D(
+            m, fem::SolverType::SimplicialLDLT);
+        const std::vector<fem::ElementForce> forces = fem::elementForces2D(m, r.U);
+        double max_abs_disp = 0.0;
+        for (int i = 0; i < r.U.size(); ++i)
+            max_abs_disp = std::max(max_abs_disp, std::abs(r.U(i)));
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        try {
+            fem::writeResult(out, m, r, forces);
+        } catch (const std::exception& e) {
+            set_error(e.what());
+            return FEM_EIGEN_C_ERR_OUTPUT;
+        }
+        if (out_diag_json) {
+            std::ostringstream os;
+            os << "{\"abi_version\":" << FEM_EIGEN_C_ABI_VERSION
+               << ",\"version\":\"" << FEM_EIGEN_C_VERSION_STRING << "\""
+               << ",\"kind\":\"2d_linear\""
+               << ",\"solver\":\"SimplicialLDLT\""
+               << ",\"nodes\":" << m.nodes.size()
+               << ",\"elements\":" << m.elements.size()
+               << ",\"dofs\":" << r.U.size()
+               << ",\"max_abs_disp\":" << json_num(max_abs_disp)
+               << ",\"elapsed_ms\":" << json_num(elapsed_ms)
+               << ",\"result_path\":\"" << json_escape(out) << "\"}";
+            *out_diag_json = dup_c_string(os.str());
+            if (!*out_diag_json) {
+                set_error("诊断 JSON 内存分配失败");
+                return FEM_EIGEN_C_ERR_OUTPUT;
+            }
+        }
+        return FEM_EIGEN_C_OK;
+    } catch (const std::exception& e) {
+        set_error(std::string("2D 求解异常: ") + e.what());
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    } catch (...) {
+        set_error("2D 求解发生未知异常（已阻断在 C ABI 边界内）");
         return FEM_EIGEN_C_ERR_EXCEPTION;
     }
 }
