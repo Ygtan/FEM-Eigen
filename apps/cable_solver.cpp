@@ -308,6 +308,11 @@ struct Cfg {
     // 残差命中或到 coopFindMax 轮。默认关时既有算例逐字节不变。
     bool coopFind = false;
     int coopFindMax = 16;
+    // B-7b opt-in（*CABLE_BRIDGE LIVE_STATE=1）：在成桥态一致切线刚度上
+    // 保留逐车道 × 逐主梁端 N/My/Vz 活载影响线数组，供下游按同一车头位置
+    // 构造多车道并发完整状态向量。默认 false：不写 [GIRDER_LIVE_STATE]，
+    // 既有 *_cable.txt 逐字节不变。
+    bool liveState = false;
     // ---- 悬索桥（*SUSP_BRIDGE / *MAINCABLE / *HANGER）----
     std::string system;             // "" = 非悬索桥；"EARTH" 地锚式；"SELF" 自锚式
     double sag = 0.0;               // 主跨矢高 m（>0 时优先于矢跨比）
@@ -397,6 +402,13 @@ Cfg readCfg(const std::string& path) {
                 else if (key == "COOP_FIND") c.coopFind = (std::stod(val) != 0.0);
                 else if (key == "COOP_FIND_MAX")
                     c.coopFindMax = std::max(1, std::stoi(val));
+                else if (key == "LIVE_STATE") {
+                    const double v = std::stod(val);
+                    if (v != 0.0 && v != 1.0)
+                        throw std::runtime_error(
+                            "*CABLE_BRIDGE 的 LIVE_STATE= 只接受 0 或 1");
+                    c.liveState = (v == 1.0);
+                }
                 // ---- B3 [STABILITY] opt-in：全部带独立前缀 / 独立字段 ----
                 else if (key == "STABILITY") c.stability.enabled = (std::stod(val) != 0.0);
                 else if (key == "PATHMETHOD") c.stability.pathMethod = upper(val);
@@ -2030,6 +2042,9 @@ int main(int argc, char** argv) {
             double Nmin = 0, Nmax = 0, MyMin = 0, MyMax = 0, VzMin = 0, VzMax = 0;
         };
         std::vector<GirderLiveEnd> girderLive;
+        // B-7b opt-in：成桥态一致切线刚度上的逐车道 × 逐梁端活载影响线
+        // 明细（N/My/Vz），用于下游全并发状态组合；默认空，不写新段。
+        std::string liveStateSection;
         // 成桥态切线刚度上的完整模态（频率 / 周期 / 参与质量 / 节点振型）。
         // 在下面算 f1Vertical 的同一次 modalFromTangent 里就地格式化成文本，
         // 避免把 K/M 的生命周期拖到输出段；没有就是没有，输出 ERROR 段。
@@ -2054,6 +2069,16 @@ int main(int argc, char** argv) {
                     for (int d : tangent.cdofs)
                         if (d >= 0 && d < static_cast<int>(isC.size())) isC[d] = 1;
                     const Factorization3D fac(tangent.K, SolverType::SimplicialLDLT, false);
+                    if (cfg.liveState) {
+                        char hdr[256];
+                        std::snprintf(hdr, sizeof(hdr),
+                                      "[GIRDER_LIVE_STATE]\n"
+                                      "schema=bridgestudio.cable_live_state_influence\n"
+                                      "schema_version=1\n"
+                                      "basis=completion_state_tangent_stiffness_linearized_live_load\n"
+                                      "lane_count=%zu\n", m.lanes.size());
+                        liveStateSection += hdr;
+                    }
 
                     // ---- 汽车冲击系数 μ（JTG D60，竖向一阶弯曲基频）----
                     // 索承体系基频必须用成桥态一致切线刚度（张紧索切线刚度
@@ -2089,7 +2114,26 @@ int main(int argc, char** argv) {
                         tgt.push_back(&e);
                     }
 
-                    for (const auto& lane : m.lanes) {
+                    auto csvD = [](const std::vector<double>& v) {
+                        std::string s;
+                        char b[64];
+                        for (std::size_t i = 0; i < v.size(); ++i) {
+                            if (i) s += ',';
+                            std::snprintf(b, sizeof(b), "%.10g", v[i]);
+                            s += b;
+                        }
+                        return s;
+                    };
+                    auto csvI = [](const std::vector<int>& v) {
+                        std::string s;
+                        for (std::size_t i = 0; i < v.size(); ++i) {
+                            if (i) s += ',';
+                            s += std::to_string(v[i]);
+                        }
+                        return s;
+                    };
+                    for (std::size_t li = 0; li < m.lanes.size(); ++li) {
+                        const auto& lane = m.lanes[li];
                         const std::size_t npos = lane.nodes.size();
                         if (npos == 0) continue;
                         // 汽车冲击：默认 IMPACT=1.0 时用自动 (1+μ)；用户显式
@@ -2117,6 +2161,24 @@ int main(int argc, char** argv) {
                                     }
                                 }
                             });
+                        if (cfg.liveState) {
+                            const std::vector<double> w = laneWeights3D(m, laneEff);
+                            char h[512];
+                            std::snprintf(h, sizeof(h),
+                                          "L%zu npos=%zu q=%.10g p=%.10g "
+                                          "impact=%.10g reduction=%.10g "
+                                          "lane_count=%d eccentricity=%.10g "
+                                          "factor=%.10g weights=",
+                                          li, laneEff.nodes.size(),
+                                          laneEff.q, laneEff.p, laneEff.impact,
+                                          laneEff.reduction, laneEff.laneCount,
+                                          laneEff.eccentricity,
+                                          laneEff.impact * laneEff.reduction
+                                              * static_cast<double>(laneEff.laneCount)
+                                              * laneEff.eccentricity);
+                            liveStateSection += h + csvD(w)
+                                + " nodes=" + csvI(laneEff.nodes) + "\n";
+                        }
                         for (std::size_t t = 0; t < tgt.size(); ++t)
                             for (int end = 1; end <= 2; ++end) {
                                 const auto eN  = envelope3DFromInfluence(
@@ -2129,8 +2191,18 @@ int main(int argc, char** argv) {
                                                       eN.second, eN.first,
                                                       eMy.second, eMy.first,
                                                       eVz.second, eVz.first});
+                                if (cfg.liveState) {
+                                    const std::size_t b0 = t * 6 + (end - 1) * 3;
+                                    char h[256];
+                                    std::snprintf(h, sizeof(h),
+                                                  "T %zu E%d%d N=", li,
+                                                  tgt[t]->id, end);
+                                    liveStateSection += h + csvD(eta[b0 + 0])
+                                        + " My=" + csvD(eta[b0 + 1])
+                                        + " Vz=" + csvD(eta[b0 + 2]) + "\n";
+                                }
                             }
-                    }
+                }
                 }
             }
         }
@@ -2486,6 +2558,7 @@ int main(int argc, char** argv) {
                              g.elem, g.end, g.Nmin, g.Nmax,
                              g.MyMin, g.MyMax, g.VzMin, g.VzMax);
         }
+        if (!liveStateSection.empty()) fputs(liveStateSection.c_str(), f);
 
         // 支座反力（平动）。计算书的"支座反力"一览直接取这里；
         // 也是自锚式"主缆水平力 H 压进梁端"的量化证据：梁端节点的 R_x 应 ≈ −H。

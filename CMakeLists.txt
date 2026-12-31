@@ -260,6 +260,15 @@ if(Python3_Interpreter_FOUND)
         TIMEOUT 600
         LABELS "benchmark")
 
+    # B-7b 索承体系全并发：成桥态切线刚度活载并发状态影响线
+    # （独立 R(k) 闭式锚点 + 默认零污染 + LIVE_STATE 负向拒绝）
+    add_test(NAME cable_live_state_3d
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cable_live_state_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(cable_live_state_3d PROPERTIES
+        TIMEOUT 180 LABELS "psc;stage;cable")
+
     # 3D 分布荷载 / 自重：*ELEMENT_LOAD、*GRAVITY、*SELF_WEIGHT 的一致节点
     # 荷载与固端力扣除。CB3D06/07/08 由同一 ModelSpec3D 导出，参考值冻结
     # 自 ANSYS 18.0 BEAM4 实测 CSV。默认离线运行，不需要 ANSYS 许可。
