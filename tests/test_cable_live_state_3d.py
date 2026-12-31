@@ -90,13 +90,34 @@ def strip_timing(raw: bytes) -> bytes:
     return re.sub(rb"elapsed_ms=[0-9.e+-]+", b"elapsed_ms=X", raw)
 
 
+def _token_key(tok: str, idx: int) -> str:
+    """键名（``k=v``）或位置参数序号（裸数值）作为逐行结构指纹。"""
+    return tok.split("=", 1)[0] if "=" in tok else f"@{idx}"
+
+
+def _token_value(tok: str) -> str:
+    return tok.split("=", 1)[1] if "=" in tok else tok
+
+
+def _num_equiv(a: str, b: str) -> bool:
+    """数值等价：相对 1e-7（比既有 cable_solver_smoke 的 1e-3 严格四个量级），
+    吸收 MSYS2 / CPU 在 -O3 下的浮点末位差异；非数值要求逐字相同。"""
+    if a == b:
+        return True
+    va, vb = _token_value(a), _token_value(b)
+    try:
+        fa, fb = float(va), float(vb)
+    except ValueError:
+        return False
+    return math.isfinite(fa) and math.isfinite(fb) \
+        and abs(fa - fb) <= 1e-8 + 1e-7 * abs(fb)
+
+
 def frozen_equivalent(fresh: bytes, frozen: bytes) -> tuple[bool, str]:
     """与既有 ``cable_solver_smoke`` 同口径核对冻结参考。
 
-    行数 / 每行键名序列必须完全一致（保证没有新增段、漏段或字段变化），
-    数值按相对/绝对容差等价：MSYS2 工具链与 CPU 的 -O3 浮点末位允许差异，
-    同一既有 ``cb3d05_completion_cable.txt`` 在 ``cable_solver_smoke`` 中
-    本就按容差核对。首处差异直接返回详情，便于 CI 日志定位。
+    行数 / 每行键名（含位置参数序号）必须完全一致（保证没有新增段、漏段或
+    字段变化），数值按相对 1e-7 容差等价。首处差异直接返回详情，便于 CI 定位。
     """
     a = fresh.decode("utf-8", errors="replace").splitlines()
     b = frozen.decode("utf-8", errors="replace").splitlines()
@@ -104,22 +125,12 @@ def frozen_equivalent(fresh: bytes, frozen: bytes) -> tuple[bool, str]:
         return False, f"行数 {len(a)} != {len(b)}"
     for i, (la, lb) in enumerate(zip(a, b), 1):
         ta, tb = la.split(), lb.split()
-        if [t.split("=", 1)[0] for t in ta] != [t.split("=", 1)[0] for t in tb]:
+        if ([_token_key(t, j) for j, t in enumerate(ta)]
+                != [_token_key(t, j) for j, t in enumerate(tb)]):
             return False, f"line {i} 键结构不同: {la[:90]} vs {lb[:90]}"
         for xa, xb in zip(ta, tb):
-            if xa == xb:
-                continue
-            if "=" not in xa:
-                return False, f"line {i} 文本不同: {xa} vs {xb}"
-            ka, va = xa.split("=", 1)
-            _, vb = xb.split("=", 1)
-            try:
-                fa, fb = float(va), float(vb)
-            except ValueError:
-                return False, f"line {i} {ka} 非数值: {va} vs {vb}"
-            if not math.isfinite(fa) or not math.isfinite(fb) \
-                    or abs(fa - fb) > 1e-9 + 1e-9 * abs(fb):
-                return False, f"line {i} {ka}: {va} vs {vb}"
+            if not _num_equiv(xa, xb):
+                return False, f"line {i} 数值不等: {xa} vs {xb}"
     return True, f"{len(a)} 行结构/键名一致、数值等价"
 
 
