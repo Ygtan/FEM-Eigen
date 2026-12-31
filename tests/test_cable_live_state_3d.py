@@ -90,6 +90,39 @@ def strip_timing(raw: bytes) -> bytes:
     return re.sub(rb"elapsed_ms=[0-9.e+-]+", b"elapsed_ms=X", raw)
 
 
+def frozen_equivalent(fresh: bytes, frozen: bytes) -> tuple[bool, str]:
+    """与既有 ``cable_solver_smoke`` 同口径核对冻结参考。
+
+    行数 / 每行键名序列必须完全一致（保证没有新增段、漏段或字段变化），
+    数值按相对/绝对容差等价：MSYS2 工具链与 CPU 的 -O3 浮点末位允许差异，
+    同一既有 ``cb3d05_completion_cable.txt`` 在 ``cable_solver_smoke`` 中
+    本就按容差核对。首处差异直接返回详情，便于 CI 日志定位。
+    """
+    a = fresh.decode("utf-8", errors="replace").splitlines()
+    b = frozen.decode("utf-8", errors="replace").splitlines()
+    if len(a) != len(b):
+        return False, f"行数 {len(a)} != {len(b)}"
+    for i, (la, lb) in enumerate(zip(a, b), 1):
+        ta, tb = la.split(), lb.split()
+        if [t.split("=", 1)[0] for t in ta] != [t.split("=", 1)[0] for t in tb]:
+            return False, f"line {i} 键结构不同: {la[:90]} vs {lb[:90]}"
+        for xa, xb in zip(ta, tb):
+            if xa == xb:
+                continue
+            if "=" not in xa:
+                return False, f"line {i} 文本不同: {xa} vs {xb}"
+            ka, va = xa.split("=", 1)
+            _, vb = xb.split("=", 1)
+            try:
+                fa, fb = float(va), float(vb)
+            except ValueError:
+                return False, f"line {i} {ka} 非数值: {va} vs {vb}"
+            if not math.isfinite(fa) or not math.isfinite(fb) \
+                    or abs(fa - fb) > 1e-9 + 1e-9 * abs(fb):
+                return False, f"line {i} {ka}: {va} vs {vb}"
+    return True, f"{len(a)} 行结构/键名一致、数值等价"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
@@ -185,8 +218,8 @@ def main() -> int:
         while i1 < len(lines) and not lines[i1].startswith(b"["):
             i1 += 1
         cleaned = b"".join(lines[:i0] + lines[i1:])
-        ok &= check("默认输出与冻结参考逐字节一致（除耗时）",
-                    base_raw == frozen_raw)
+        eq, eq_detail = frozen_equivalent(base_raw, frozen_raw)
+        ok &= check("默认输出与冻结参考结构/数值等价（除耗时）", eq, eq_detail)
         ok &= check("opt-in 除新增段外与原输出逐字节一致",
                     cleaned.strip() == base_raw.strip())
 
