@@ -1041,4 +1041,10 @@ if(Python3_Interpreter_FOUND)
                      --bin ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(psc_bond_slip_3d PROPERTIES
         TIMEOUT 240 LABELS "psc;stage")
+    add_test(NAME psc_crack_hist_3d
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psc_crack_hist_3d.py
+                     --bin ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(psc_crack_hist_3d PROPERTIES
+        TIMEOUT 240 LABELS "psc;stage")
 endif()

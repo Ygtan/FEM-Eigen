@@ -769,6 +769,13 @@ inline Model3D readModel3D(const std::string& path) {
                         st.bondS0 = std::stod(kv.substr(7));
                     } else if (kv.rfind("BONDSU=",0)==0) {
                         st.bondSu = std::stod(kv.substr(7));
+                    } else if (kv.rfind("CRACKHIST=",0)==0) {
+                        const int v = std::stoi(kv.substr(10));
+                        if (v != 0 && v != 1)
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 CRACKHIST= 只接受 0 或 1，收到「"
+                                + kv.substr(10) + "」");
+                        st.crackHist = (v == 1);
                     } else if (kv.rfind("CE=",0)==0) {
                         // 分级顶推：CE=<id>:<δ>,<id>:<δ>;... 逐对「CE编号:数值」。
                         // 分隔符 ',' 与 ';' 都接受（规格允许 ';' 分隔多组），':'
@@ -1751,8 +1758,16 @@ inline Model3D readModel3D(const std::string& path) {
         if (!st.bond) {
             if (st.bondL != 0.0 || st.bondS0 != 0.0 || st.bondSu != 0.0)
                 throw std::runtime_error(stag + "给出 BONDL/BONDS0/BONDSU 但未开启 BOND=1");
+            if (st.crackHist)
+                throw std::runtime_error(stag
+                    + "CRACKHIST=1 必须与 BOND=1 同时使用（累计开裂比只作用于"
+                    "粘结滑移链路）");
             continue;
         }
+        if (st.crackHist && st.id <= 1)
+            throw std::runtime_error(stag
+                + "CRACKHIST=1 需要至少一个先行阶段提供累计开裂历史"
+                "（首个阶段没有历史可累计，用 BOND=1 即可）");
         if (!st.couple)
             throw std::runtime_error(stag + "BOND=1 必须与 COUPLE=1 同时使用");
         if (!(st.bondL > 0.0) || !std::isfinite(st.bondL)

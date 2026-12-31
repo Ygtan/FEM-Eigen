@@ -587,6 +587,13 @@ struct Model3D {
         // 默认 false / 0：不追加预解与迭代、不输出新段，既有算例逐位不变。
         bool bond = false;
         double bondL = 0.0, bondS0 = 0.0, bondSu = 0.0;
+        // B-6e 内核主线 opt-in：*STAGE CRACKHIST=1，在 BOND=1 的基础上启用
+        // **累计裂缝历史**——受拉开裂不可逆（施工阶段时间尺度上不愈合），
+        // 本阶段有效开裂比取 ρ_hist = max(此前各阶段累计 ρ_hist, 本阶段即时
+        // ρ)，并按 ρ_hist 计算滑移与 η；阶段收敛后把 ρ_hist 更新为包络。
+        // 默认 false：ρ_hist 恒等于本阶段即时 ρ，链路与 B-6d 完全一致，
+        // 既有算例逐位不变。循环荷载退化（疲劳 S-N）无输入数据源，仍不在列。
+        bool crackHist = false;
     };
     std::vector<Stage3D> stages;
     // *PRESTRESS_LOSS 表：编号 → JTG 3362-2018 §6.2 分项损失参数。

@@ -40,6 +40,10 @@ inline void write_stage_bond_slip(
                     << " EIZ=" << nz(r.EIz)
                     << " GJ=" << nz(r.GJ);
             }
+            // B-6e：仅 CRACKHIST=1 的阶段行追加累计开裂比列；默认（无
+            // CRACKHIST）行不追加，B-6d 冻结输出逐字节不变。
+            if (r.crackHist)
+                out << " RHOHIST=" << nz(r.rhoHist);
             out << " ITER=" << r.iters
                 << " CONV=" << (r.converged ? 1 : 0)
                 << " T=";

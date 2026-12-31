@@ -581,6 +581,12 @@ inline std::vector<StageResult3D> solveModel3DStages(
             return s.hasGravity || !s.selfWeights.empty();
         });
     StageGravityState3D gravityState;
+    // B-6e 累计裂缝历史（opt-in *STAGE CRACKHIST=1）：受拉开裂不可逆（施工
+    // 阶段时间尺度上不愈合），按单元累计各 BOND=1 阶段收敛后的即时 ρcr
+    // 包络。CRACKHIST=1 的阶段消费该包络计算滑移 s 与 η；默认（无
+    // CRACKHIST）链路与 B-6d 完全一致，既有算例逐位不变。循环荷载退化
+    // （疲劳 S-N）无输入数据源，不在列。
+    std::map<int, double> rhoCrHist;
 
     for (const auto& st : m.stages) {
         if (m.k0CreepCouple && st.time > 0.0 && st.time < prevStageTime)
@@ -1353,7 +1359,7 @@ inline std::vector<StageResult3D> solveModel3DStages(
             };
             // 由本阶段增量位移反算开裂纤维比与相对滑移，与 crFiberLocalForce 同源。
             auto bondStateOf = [&](int eid, const std::vector<double>& U,
-                                   double& rho, double& s, double& sigmaP) {
+                                   double& rho, double& sigmaP) {
                 const Element3D& e = *elemIn(eid);
                 const auto& r = *secRowOf.at(eid);
                 const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
@@ -1383,12 +1389,22 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 rho = 0.5 * (
                     pscCrackedFiberRatio3D(ec, r.Eeff, eps0, kz0, ky0)
                     + pscCrackedFiberRatio3D(ec, r.Eeff, eps0, kz1, ky1));
-                const double EpAvg = r.EAp / tendAp[eid];
                 sigmaP = tendPe[eid] / tendAp[eid];
+            };
+            // 有效开裂比：CRACKHIST=1 时消费累计包络（裂缝不愈合），否则即时。
+            auto rhoEffOf = [&](int eid, double rhoNow) {
+                if (!st.crackHist) return rhoNow;
+                const auto it = rhoCrHist.find(eid);
+                return it != rhoCrHist.end() ? std::max(it->second, rhoNow)
+                                             : rhoNow;
+            };
+            auto slipOf = [&](int eid, double rhoEff) {
+                const auto& r = *secRowOf.at(eid);
+                const double EpAvg = r.EAp / tendAp[eid];
                 if (!(EpAvg > 0.0) || !std::isfinite(EpAvg))
                     throw std::runtime_error(stag + " BOND=1 的单元 "
                         + std::to_string(eid) + " 钢束等效 Ep 非正");
-                s = st.bondL * rho * (sigmaP / EpAvg);
+                return st.bondL * rhoEff * (tendPe[eid] / tendAp[eid] / EpAvg);
             };
             auto makeBondModel = [&]() -> Model3D {
                 Model3D mcs = mc;
@@ -1430,10 +1446,12 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 const std::vector<double> Utry = solveModel3D(makeBondModel(), type);
                 double maxChange = 0.0;
                 for (int eid : bondElems) {
-                    double rho = 0.0, s = 0.0, sigmaP = 0.0;
-                    bondStateOf(eid, Utry, rho, s, sigmaP);
-                    rhoRec[eid] = rho; slipRec[eid] = s; sigPRec[eid] = sigmaP;
-                    const double target = pscBondEfficiency3D(s, st.bondS0, st.bondSu);
+                    double rho = 0.0, sigmaP = 0.0;
+                    bondStateOf(eid, Utry, rho, sigmaP);
+                    rhoRec[eid] = rho; sigPRec[eid] = sigmaP;
+                    slipRec[eid] = slipOf(eid, rhoEffOf(eid, rho));
+                    const double target = pscBondEfficiency3D(slipRec[eid],
+                                                              st.bondS0, st.bondSu);
                     const double etaNew = (1.0 - omega) * eta[eid] + omega * target;
                     maxChange = std::max(maxChange, std::abs(etaNew - eta[eid]));
                     eta[eid] = etaNew;
@@ -1450,14 +1468,20 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 }
             }
             applyBondEta(eta);
-            // 终态复评：用收敛后的 η 重解一次记录 ρcr/s/σp，确认 η 自洽。
+            // 终态复评：用收敛后的 η 重解一次记录 ρcr/s/σp，确认 η 自洽；
+            // CRACKHIST=1 时按包络 ρ 计算滑移，并把收敛后即时 ρ 并入累计
+            // 包络（裂缝不可逆，供后续阶段消费）。
             {
                 const std::vector<double> Ufin = solveModel3D(makeBondModel(), type);
                 for (int eid : bondElems) {
-                    double rho = 0.0, s = 0.0, sigmaP = 0.0;
-                    bondStateOf(eid, Ufin, rho, s, sigmaP);
-                    rhoRec[eid] = rho; slipRec[eid] = s; sigPRec[eid] = sigmaP;
-                    if (std::abs(pscBondEfficiency3D(s, st.bondS0, st.bondSu)
+                    double rho = 0.0, sigmaP = 0.0;
+                    bondStateOf(eid, Ufin, rho, sigmaP);
+                    rhoRec[eid] = rho; sigPRec[eid] = sigmaP;
+                    slipRec[eid] = slipOf(eid, rhoEffOf(eid, rho));
+                    double& hist = rhoCrHist[eid];
+                    hist = std::max(hist, rho);
+                    if (std::abs(pscBondEfficiency3D(slipRec[eid], st.bondS0,
+                                                     st.bondSu)
                             - eta[eid]) > 1.0e-6)
                         bondConverged = false;
                 }
@@ -1483,6 +1507,9 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 row.stage = st.id;
                 row.elem = eid;
                 row.rhoCr = rhoRec[eid];
+                const auto hit = rhoCrHist.find(eid);
+                row.rhoHist = hit != rhoCrHist.end() ? hit->second : rhoRec[eid];
+                row.crackHist = st.crackHist;
                 row.slip = slipRec[eid];
                 row.eta = eta[eid];
                 row.sigmaP = sigPRec[eid];

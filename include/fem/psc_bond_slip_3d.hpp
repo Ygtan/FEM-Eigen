@@ -17,9 +17,12 @@
 //        s >= su : η = 0                  （完全退粘，钢束刚度不再协同）
 //      以 η 折减钢束对组合截面 EA / EIy / EIz / GJ 的贡献并固定点迭代至收敛。
 //
-// 款项边界（如实披露）：唯象平均滑移折减；不含循环荷载退化、钢筋箍筋屈服、
-// 裂缝间张力 stiffening 的 3D 实体场、惯性积耦合 ⟨ey·ez⟩、钢束自身极惯性
-// 与 BEAM7 翘曲 Iw。默认 BOND=0 时整条链路不执行，既有算例逐位不变。
+// 款项边界（如实披露）：唯象平均滑移折减；B-6e opt-in（*STAGE CRACKHIST=1）
+// 提供**累计裂缝历史**——受拉开裂不可逆，跨阶段消费 ρ 包络（ρ_hist=max(
+// 此前包络, 本阶段即时 ρ)）计算滑移与 η，近似覆盖「重复作用不愈合」的
+// 保守效应；不含疲劳 S-N 循环退化、钢筋箍筋屈服、裂缝间张力 stiffening
+// 的 3D 实体场、惯性积耦合 ⟨ey·ez⟩、钢束自身极惯性与 BEAM7 翘曲 Iw。
+// 默认 BOND=0 时整条链路不执行，既有算例逐位不变。
 
 #include "fem_3d_model.hpp"
 #include "section.hpp"
@@ -34,7 +37,10 @@ namespace fem {
 struct StageBondSlip3D {
     int stage = 0;
     int elem = 0;
-    double rhoCr = 0.0;       // 受拉开裂纤维面积比（0..1，两端截面平均）
+    double rhoCr = 0.0;       // 本阶段即时受拉开裂纤维面积比（0..1，两端截面平均）
+    double rhoHist = 0.0;     // 累计开裂比 max(此前阶段包络, rhoCr)；仅
+                              // CRACKHIST=1 的阶段行有效（crackHist=true）
+    bool crackHist = false;   // 本阶段是否启用累计裂缝历史（CRACKHIST=1）
     double slip = 0.0;        // 平均相对滑移 s（m）
     double eta = 1.0;         // 粘结传递效率 η = τ(s)/τmax（0..1）
     double sigmaP = 0.0;      // 本单元活跃束有效应力 ΣPe/ΣAp（Pa）
