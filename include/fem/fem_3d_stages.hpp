@@ -2,6 +2,7 @@
 
 // 施工阶段（正拆）与倒拆。2026-12-28 自 fem_3d.hpp 拆出（内容逐行未改）。
 #include "fem_3d_modal.hpp"
+#include "psc_bond_slip_3d.hpp"   // B-6d 粘结滑移—开裂本构耦合（Gauss 纤维 + 滑移效率）
 
 namespace fem {
 
@@ -98,6 +99,8 @@ struct StageResult3D {
     std::vector<StagePrestressSecondary3D> prestressSecondary;
     // COUPLE=1（opt-in）：本阶段组合截面协同刚度明细。默认空。
     std::vector<StageSectionStiffness3D> sectionStiffness;
+    // BOND=1（opt-in）：本阶段粘结滑移—开裂耦合明细。默认空。
+    std::vector<StageBondSlip3D> bondSlip;
     // 本阶段施加的徐变等效杆端力（局部坐标，12 分量）。
     // 位移里已经含徐变变形，再按 K·Δu 取内力会把同一批应力算第二遍。
     // 报告用的截面内力要扣掉这一项：静定、均匀 Δφ 时应力增量应为 0。
@@ -478,6 +481,19 @@ inline std::vector<StageResult3D> solveModel3DStages(
             }))
         throw std::runtime_error(
             "三维 *STAGE COUPLE=1 需要模型至少一根带 AP/EP 的 PRESTRESS 束");
+    // B-6d：BOND=1 必须配合 COUPLE=1，参数须显式给出并满足 0<BONDL, 0<BONDS0<BONDSU。
+    for (const auto& s : m.stages) {
+        if (!s.bond) continue;
+        if (!s.couple)
+            throw std::runtime_error(
+                "三维 *STAGE " + std::to_string(s.id) + " BOND=1 必须配合 COUPLE=1");
+        if (!(s.bondL > 0.0) || !(s.bondS0 > 0.0) || !(s.bondSu > s.bondS0)
+                || !std::isfinite(s.bondL) || !std::isfinite(s.bondS0)
+                || !std::isfinite(s.bondSu))
+            throw std::runtime_error(
+                "三维 *STAGE " + std::to_string(s.id)
+                + " BOND=1 需要 BONDL>0 且 0<BONDS0<BONDSU（均为有限数）");
+    }
     // B-6c：EY=/EYPROFILE= 仅定义水平向组合截面协同刚度通道（COUPLE=1），
     // 等效荷载通道不含水平偏心；无 COUPLE=1 时显式拒绝而不静默忽略。
     for (const auto& s : m.stages) {
@@ -1169,21 +1185,27 @@ inline std::vector<StageResult3D> solveModel3DStages(
         // (e1²+e1·e2+e2²)/3）。只覆盖竖向偏心（My/EIy），水平向与扭转
         // 不含协同。st.couple=false 时整段不执行，既有算例逐位不变。
         std::vector<StageSectionStiffness3D> sectionStiffnessRows;
+        // B-6d：活跃组合束信息在 COUPLE 与 BOND 两段间共享；仅在 st.couple 时填充。
+        struct ActiveTendon {
+            int stage = 0;
+            int id = 0;
+            Model3D::Prestress3D ps;
+            double Pe = 0.0;
+        };
+        std::vector<ActiveTendon> activeTendons;
+        std::map<int, double> eAp, eiYp, eiZp, gjP;
+        std::map<int, double> tendPe, tendAp;
+        std::map<int, std::vector<std::string>> tendRefs;
+        bool hasLateral = false;
         if (st.couple) {
-            struct ActiveTendon {
-                int stage = 0;
-                int id = 0;
-                Model3D::Prestress3D ps;
-            };
-            std::vector<ActiveTendon> activeTendons;
             for (const auto& ev : evolvedPrestresses)
                 if (ev.active && ev.ps.Ap > 0.0 && ev.ps.Ep > 0.0)
-                    activeTendons.push_back({ev.tensionStage, ev.ps.id, ev.ps});
+                    activeTendons.push_back(
+                        {ev.tensionStage, ev.ps.id, ev.ps, ev.ps.P * ev.ratio});
             for (const auto& [key, rec] : lifecyclePrestresses)
                 if (rec.active && rec.ps.Ap > 0.0 && rec.ps.Ep > 0.0)
-                    activeTendons.push_back({key.first, key.second, rec.ps});
-            std::map<int, double> eAp, eiYp, eiZp, gjP;
-            std::map<int, std::vector<std::string>> tendRefs;
+                    activeTendons.push_back(
+                        {key.first, key.second, rec.ps, rec.Pe});
             for (const auto& at : activeTendons) {
                 const auto& ps = at.ps;
                 const int n = static_cast<int>(ps.elems.size());
@@ -1220,13 +1242,15 @@ inline std::vector<StageResult3D> solveModel3DStages(
                     eiYp[eid] += EpAp * z2avg;
                     eiZp[eid] += EpAp * y2avg;
                     gjP[eid] += EpAp * (z2avg + y2avg);
+                    tendPe[eid] += at.Pe;
+                    tendAp[eid] += ps.Ap;
                     tendRefs[eid].push_back(
                         std::to_string(at.stage) + ":" + std::to_string(at.id));
                 }
             }
             // B-6c：仅当本阶段有显式水平偏心活跃束时追加 EIz/GJ 协同，
             // 否则保持 B-6b 的列序与逐字节输出不变（不臆造补零）。
-            const bool hasLateral = std::any_of(activeTendons.begin(),
+            hasLateral = std::any_of(activeTendons.begin(),
                 activeTendons.end(),
                 [](const ActiveTendon& at) { return at.ps.eyGiven; });
             for (auto& e : mc.elements) {
@@ -1246,6 +1270,9 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 row.stage = st.id;
                 row.elem = e.id;
                 row.Eeff = Eeff; row.A = A0; row.Iy = Iy0;
+                // 原混凝土截面快照（BOND 纤维判据用；非 lateral 时不输出这些列，
+                // 保持 B-6b 段逐字节不变）。
+                row.Iz = e.Iz; row.G = e.G; row.J = e.J;
                 row.EAc = EAc; row.EIyc = EIyc;
                 row.EAp = EApv; row.EIyp = EIypv;
                 row.EA = EAc + EApv; row.EIy = EIyc + EIypv;
@@ -1273,6 +1300,208 @@ inline std::vector<StageResult3D> solveModel3DStages(
                 }
                 if (tendRefs.count(e.id)) row.tendons = tendRefs[e.id];
                 sectionStiffnessRows.push_back(row);
+            }
+        }
+
+        // ---- B-6d opt-in（*STAGE BOND=1）：粘结滑移—开裂本构耦合 ----
+        // 在 B-6b/c 组合刚度基础上，用 section.hpp 混凝土纤维受拉开裂本构
+        // （与 fem_3d_nl_cr.hpp::crMakeElemData 同源）逐单元求开裂纤维比 ρcr，
+        // 再按双线性 bond-slip 得传递效率 η，折减钢束组合刚度并固定点迭代。
+        // 口径：**本阶段增量位移**对应的截面应变；不含累计裂缝历史、循环退化、
+        // 钢筋屈服与 3D 实体粘结场。st.bond=false 时整段不执行。
+        std::vector<StageBondSlip3D> bondSlipRows;
+        if (st.bond) {
+            if (!Ngoal.empty())
+                throw std::runtime_error(stag + "BOND=1 暂不支持与 TENSION= 调索同模型");
+            if (st.creepDphi != 0.0 || (st.time > 0.0
+                    && (m.creepPhi0 > 0.0 || codeCreepModel)))
+                throw std::runtime_error(stag + "BOND=1 暂不支持与徐变等效荷载同阶段");
+            std::map<int, const StageSectionStiffness3D*> secRowOf;
+            for (const auto& r : sectionStiffnessRows) secRowOf[r.elem] = &r;
+            std::vector<int> bondElems;
+            for (const auto& [eid, apv] : eAp) {
+                (void)apv;
+                if (!secRowOf.count(eid))
+                    throw std::runtime_error(stag + " BOND=1 的单元 "
+                        + std::to_string(eid) + " 不在本阶段组合截面明细中");
+                const Element3D* e = elemIn(eid);
+                if (!e || e->matKind != "CONCRETE" || !(e->matFt > 0.0))
+                    throw std::runtime_error(stag + " BOND=1 的单元 "
+                        + std::to_string(eid) + " 缺少 MATKIND=CONCRETE 与 MATFT>0");
+                if (!tendAp.count(eid) || !(tendAp[eid] > 0.0))
+                    throw std::runtime_error(stag + " BOND=1 的单元 "
+                        + std::to_string(eid) + " 没有有效钢束面积 AP");
+                bondElems.push_back(eid);
+            }
+            std::map<int, double> eta, rhoRec, slipRec, sigPRec;
+            for (int eid : bondElems) eta[eid] = 1.0;
+            auto applyBondEta = [&](const std::map<int, double>& et) {
+                for (auto& e : mc.elements) {
+                    auto rit = secRowOf.find(e.id);
+                    if (rit == secRowOf.end()) continue;
+                    const auto& r = *rit->second;
+                    const double ev = et.count(e.id) ? et.at(e.id) : 1.0;
+                    e.A  = (r.EAc  + ev * r.EAp) / r.Eeff;
+                    e.Iy = (r.EIyc + ev * r.EIyp) / r.Eeff;
+                    if (r.lateral) {
+                        const double Geff = r.G * (r.Eeff / e.E);
+                        e.Iz = (r.EIzc + ev * r.EIzp) / r.Eeff;
+                        e.G = Geff;
+                        e.J = (r.GJc + ev * r.GJp) / Geff;
+                    }
+                }
+            };
+            // 由本阶段增量位移反算开裂纤维比与相对滑移，与 crFiberLocalForce 同源。
+            auto bondStateOf = [&](int eid, const std::vector<double>& U,
+                                   double& rho, double& s, double& sigmaP) {
+                const Element3D& e = *elemIn(eid);
+                const auto& r = *secRowOf.at(eid);
+                const Vec3 p1 = m.nodes.at(e.n1), p2 = m.nodes.at(e.n2);
+                const double L = std::max((p2 - p1).norm(), 1.0e-12);
+                Eigen::Matrix<double, 12, 1> ug =
+                    Eigen::Matrix<double, 12, 1>::Zero();
+                for (int k = 0; k < 6; ++k) {
+                    const int d1 = dm.safeDof(e.n1, k), d2 = dm.safeDof(e.n2, k);
+                    if (d1 >= 0 && d1 < static_cast<int>(U.size())) ug[k] = U[d1];
+                    if (d2 >= 0 && d2 < static_cast<int>(U.size())) ug[6 + k] = U[d2];
+                }
+                const Eigen::Matrix<double, 12, 1> uloc =
+                    beam3DTransformation(p1, p2) * ug;
+                // 纤维网格与截面刚度均取原混凝土截面（不含折减后的钢束项）。
+                Element3D ec = e;
+                ec.A = r.A; ec.Iy = r.Iy; ec.Iz = r.Iz;
+                const Eigen::Matrix<double, 12, 1> q =
+                    beam3DStiffnessForElement(m, ec, r.Eeff, L) * uloc;
+                // section.hpp 约定：N=∫σdA, Mz=−∫σ·y·dA=−Eeff·Iz·kz,
+                // My=+∫σ·z·dA=+Eeff·Iy·ky；局部端力 q[4]=−My(端1)、q[10]=+My(端2)，
+                // q[5]=−Mz(端1)、q[11]=+Mz(端2)（与 crFiberLocalForce 一致）。
+                const double eps0 = q[6] / (r.Eeff * r.A);
+                const double kz0 = q[5] / (r.Eeff * r.Iz);
+                const double kz1 = -q[11] / (r.Eeff * r.Iz);
+                const double ky0 = -q[4] / (r.Eeff * r.Iy);
+                const double ky1 = q[10] / (r.Eeff * r.Iy);
+                rho = 0.5 * (
+                    pscCrackedFiberRatio3D(ec, r.Eeff, eps0, kz0, ky0)
+                    + pscCrackedFiberRatio3D(ec, r.Eeff, eps0, kz1, ky1));
+                const double EpAvg = r.EAp / tendAp[eid];
+                sigmaP = tendPe[eid] / tendAp[eid];
+                if (!(EpAvg > 0.0) || !std::isfinite(EpAvg))
+                    throw std::runtime_error(stag + " BOND=1 的单元 "
+                        + std::to_string(eid) + " 钢束等效 Ep 非正");
+                s = st.bondL * rho * (sigmaP / EpAvg);
+            };
+            auto makeBondModel = [&]() -> Model3D {
+                Model3D mcs = mc;
+                mcs.loads = mc.loads;
+                for (const auto& q : psLoads) {
+                    if (q.ni != 0 && q.nj != 0) {
+                        mcs.loads.push_back({q.ni, 1,  q.fx});
+                        mcs.loads.push_back({q.ni, 2,  q.fy});
+                        mcs.loads.push_back({q.ni, 3,  q.fz});
+                        mcs.loads.push_back({q.ni, 4,  q.mx});
+                        mcs.loads.push_back({q.ni, 5,  q.my});
+                        mcs.loads.push_back({q.ni, 6,  q.mz});
+                        mcs.loads.push_back({q.nj, 1, -q.fx});
+                        mcs.loads.push_back({q.nj, 2, -q.fy});
+                        mcs.loads.push_back({q.nj, 3, -q.fz});
+                        mcs.loads.push_back({q.nj, 4, -q.mx});
+                        mcs.loads.push_back({q.nj, 5, -q.my});
+                        mcs.loads.push_back({q.nj, 6, -q.mz});
+                        if (q.tz != 0.0) {
+                            mcs.loads.push_back({q.ni, 3, q.tz});
+                            mcs.loads.push_back({q.nj, 3, q.tz});
+                        }
+                        for (const auto& [nd, f] : q.distFz)
+                            mcs.loads.push_back({nd, 3, f});
+                    }
+                    for (const auto& [nd, dof, val] : q.extraLoads)
+                        mcs.loads.push_back({nd, dof, val});
+                }
+                return mcs;
+            };
+            int bondIters = 0;
+            bool bondConverged = false;
+            // 纤维开裂比是离散阶梯函数，采用较小松弛抑制 2-周期振荡。
+            double omega = 0.25;
+            double prevChange = 1.0e300;
+            for (int it = 1; it <= 80; ++it) {
+                bondIters = it;
+                applyBondEta(eta);
+                const std::vector<double> Utry = solveModel3D(makeBondModel(), type);
+                double maxChange = 0.0;
+                for (int eid : bondElems) {
+                    double rho = 0.0, s = 0.0, sigmaP = 0.0;
+                    bondStateOf(eid, Utry, rho, s, sigmaP);
+                    rhoRec[eid] = rho; slipRec[eid] = s; sigPRec[eid] = sigmaP;
+                    const double target = pscBondEfficiency3D(s, st.bondS0, st.bondSu);
+                    const double etaNew = (1.0 - omega) * eta[eid] + omega * target;
+                    maxChange = std::max(maxChange, std::abs(etaNew - eta[eid]));
+                    eta[eid] = etaNew;
+                }
+                if (maxChange > prevChange * 0.9 && omega > 0.05) omega *= 0.5;
+                prevChange = maxChange;
+                if (maxChange <= 1.0e-8) { bondConverged = true; break; }
+            }
+            // 端段投影：滑移越过阈值时精确取 η=0 / η=1，避免阻尼迭代残留 1e-8 量级。
+            for (int eid : bondElems) {
+                if (slipRec.count(eid)) {
+                    if (slipRec[eid] >= st.bondSu) eta[eid] = 0.0;
+                    else if (slipRec[eid] <= st.bondS0) eta[eid] = 1.0;
+                }
+            }
+            applyBondEta(eta);
+            // 终态复评：用收敛后的 η 重解一次记录 ρcr/s/σp，确认 η 自洽。
+            {
+                const std::vector<double> Ufin = solveModel3D(makeBondModel(), type);
+                for (int eid : bondElems) {
+                    double rho = 0.0, s = 0.0, sigmaP = 0.0;
+                    bondStateOf(eid, Ufin, rho, s, sigmaP);
+                    rhoRec[eid] = rho; slipRec[eid] = s; sigPRec[eid] = sigmaP;
+                    if (std::abs(pscBondEfficiency3D(s, st.bondS0, st.bondSu)
+                            - eta[eid]) > 1.0e-6)
+                        bondConverged = false;
+                }
+            }
+            for (auto& r : sectionStiffnessRows) {
+                auto it = eta.find(r.elem);
+                if (it == eta.end()) continue;
+                const double ev = it->second;
+                r.EAp = ev * r.EAp;
+                r.EIyp = ev * r.EIyp;
+                r.EA = r.EAc + r.EAp;
+                r.EIy = r.EIyc + r.EIyp;
+                if (r.lateral) {
+                    r.EIzp = ev * r.EIzp;
+                    r.GJp = ev * r.GJp;
+                    r.EIz = r.EIzc + r.EIzp;
+                    r.GJ = r.GJc + r.GJp;
+                }
+            }
+            for (int eid : bondElems) {
+                const auto& r = *secRowOf.at(eid);
+                StageBondSlip3D row;
+                row.stage = st.id;
+                row.elem = eid;
+                row.rhoCr = rhoRec[eid];
+                row.slip = slipRec[eid];
+                row.eta = eta[eid];
+                row.sigmaP = sigPRec[eid];
+                row.eAp = eAp[eid];
+                row.eApEff = r.EAp;
+                row.eiYpEff = r.EIyp;
+                row.EA = r.EA;
+                row.EIy = r.EIy;
+                row.lateral = r.lateral;
+                if (r.lateral) {
+                    row.eiZpEff = r.EIzp;
+                    row.gjPeff = r.GJp;
+                    row.EIz = r.EIz;
+                    row.GJ = r.GJ;
+                }
+                row.iters = bondIters;
+                row.converged = bondConverged;
+                if (tendRefs.count(eid)) row.tendons = tendRefs[eid];
+                bondSlipRows.push_back(row);
             }
         }
 
@@ -1434,6 +1663,7 @@ inline std::vector<StageResult3D> solveModel3DStages(
         sr.gravityLoads = stageDeltaGravity;
         sr.prestressStates = std::move(stagePrestressStates);
         sr.sectionStiffness = std::move(sectionStiffnessRows);
+        sr.bondSlip = std::move(bondSlipRows);
         for (const auto& e : mc.elements) {
             if (e.type != "CABLE") continue;
             CableStageState3D cs;

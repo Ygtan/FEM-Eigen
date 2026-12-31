@@ -580,6 +580,13 @@ struct Model3D {
         // 按平行轴定理并入混凝土阶段组合截面刚度 EA / EIy（见 fem_3d_stages.hpp）。
         // 默认 false：不修改装配刚度、不输出新段，既有算例逐位不变。
         bool couple = false;
+        // B-6d 内核主线 opt-in：*STAGE BOND=1，在 COUPLE=1 的基础上耦合
+        // section.hpp 混凝土纤维受拉开裂本构与双线性粘结滑移退化，按固定点
+        // 迭代求钢束有效传递效率 η ∈ [0,1]（见 psc_bond_slip_3d.hpp）。
+        // bondL 特征传递长度 m；bondS0 / bondSu 峰值与完全退粘滑移 m。
+        // 默认 false / 0：不追加预解与迭代、不输出新段，既有算例逐位不变。
+        bool bond = false;
+        double bondL = 0.0, bondS0 = 0.0, bondSu = 0.0;
     };
     std::vector<Stage3D> stages;
     // *PRESTRESS_LOSS 表：编号 → JTG 3362-2018 §6.2 分项损失参数。

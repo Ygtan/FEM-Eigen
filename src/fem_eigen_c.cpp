@@ -8,6 +8,7 @@
 #include "nlstage_output_3d.hpp"
 #include "psc_secondary_output_3d.hpp"
 #include "psc_section_stiffness_output_3d.hpp"
+#include "psc_bond_slip_output_3d.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -189,6 +190,7 @@ void write_summary(const std::string& summary_path,
         out << "N" << e.node << " dof" << e.dof << " u=" << nz(e.minVal) << "\n";
     fem::write_stage_prestress_secondary(out, stages);
     fem::write_stage_section_stiffness(out, stages);
+    fem::write_stage_bond_slip(out, stages);
     if (!out) throw std::runtime_error("写出三维结果摘要失败: " + summary_path);
 }
 

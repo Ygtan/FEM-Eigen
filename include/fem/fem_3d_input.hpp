@@ -756,6 +756,19 @@ inline Model3D readModel3D(const std::string& path) {
                                 "三维 *STAGE 的 COUPLE= 只接受 0 或 1，收到「"
                                 + kv.substr(7) + "」");
                         st.couple = (v == 1);
+                    } else if (kv.rfind("BOND=",0)==0) {
+                        const int v = std::stoi(kv.substr(5));
+                        if (v != 0 && v != 1)
+                            throw std::runtime_error(
+                                "三维 *STAGE 的 BOND= 只接受 0 或 1，收到「"
+                                + kv.substr(5) + "」");
+                        st.bond = (v == 1);
+                    } else if (kv.rfind("BONDL=",0)==0) {
+                        st.bondL = std::stod(kv.substr(6));
+                    } else if (kv.rfind("BONDS0=",0)==0) {
+                        st.bondS0 = std::stod(kv.substr(7));
+                    } else if (kv.rfind("BONDSU=",0)==0) {
+                        st.bondSu = std::stod(kv.substr(7));
                     } else if (kv.rfind("CE=",0)==0) {
                         // 分级顶推：CE=<id>:<δ>,<id>:<δ>;... 逐对「CE编号:数值」。
                         // 分隔符 ',' 与 ';' 都接受（规格允许 ';' 分隔多组），':'
@@ -1730,6 +1743,37 @@ inline Model3D readModel3D(const std::string& path) {
         }
         if (!anyCable)
             throw std::runtime_error("*CABLE_TENSION_ONLY 要求模型至少含一根 CABLE 单元");
+    }
+
+    // B-6d：*STAGE BOND=1 完整性校验（默认 BOND=0 时完全不进入）。
+    for (const auto& st : m.stages) {
+        const std::string stag = "三维 *STAGE " + std::to_string(st.id) + " ";
+        if (!st.bond) {
+            if (st.bondL != 0.0 || st.bondS0 != 0.0 || st.bondSu != 0.0)
+                throw std::runtime_error(stag + "给出 BONDL/BONDS0/BONDSU 但未开启 BOND=1");
+            continue;
+        }
+        if (!st.couple)
+            throw std::runtime_error(stag + "BOND=1 必须与 COUPLE=1 同时使用");
+        if (!(st.bondL > 0.0) || !std::isfinite(st.bondL)
+                || !(st.bondS0 > 0.0) || !std::isfinite(st.bondS0)
+                || !(st.bondSu > st.bondS0) || !std::isfinite(st.bondSu))
+            throw std::runtime_error(stag
+                + "BOND=1 需要 BONDL>0 且 0<BONDS0<BONDSU（均为有限数）");
+    }
+    if (std::any_of(m.stages.begin(), m.stages.end(),
+            [](const Model3D::Stage3D& s) { return s.bond; })) {
+        bool hasCrackConcrete = false;
+        for (const auto& e : m.elements)
+            if ((e.type == "BEAM" || e.type == "BEAM7")
+                    && e.matKind == "CONCRETE" && e.matFt > 0.0) {
+                hasCrackConcrete = true;
+                break;
+            }
+        if (!hasCrackConcrete)
+            throw std::runtime_error(
+                "三维 *STAGE BOND=1 要求至少一根梁单元给出 MATKIND=CONCRETE 与 MATFT>0"
+                "（开裂本构判据）");
     }
 
     return m;
