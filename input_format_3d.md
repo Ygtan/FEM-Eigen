@@ -765,6 +765,41 @@ STAGE2 P1 Pe=1.275e+07
 
 `Pe` 为有效预加力（= `P·loss`），只在张拉那一阶段出现，不累加。
 
+### B-6 内核主线：阶段预应力高级验算键（全部 opt-in，默认关）
+
+以下键都写在 `*STAGE` 行上，**不开时既有 `.dat`、数值、结果与黄金哈希
+逐位不变**；缺输入时中文显式拒绝，不补零、不冒充校核完成。BridgeStudio
+侧解析/互核/血缘见《评审建议落实对照表.md》B-6 行。
+
+**`SECONDARY=1` 主次弯矩分离**：内核对每个阶段真跑「仅本阶段预应力等效
+荷载」工况回算 M_r，summary 输出 `stage prestress secondary` 段，逐梁端
+给 M_1=Σ(−Pe·e_pn)、M_p2=M_r−M_1（JTG 3362-2018 §6.1.6 口径）；Mr 不含
+外荷载与累计效应。与 `COUPLE=1` 的水平偏心（`EY=`/`EYPROFILE=`）互斥，
+组合显式拒绝。
+
+**`COUPLE=1` 组合截面协同刚度**：要求阶段束给出 `AP=`（m²）与 `EP=`
+（Pa，成对校验）；把本阶段活跃束按平行轴并入 EA/EIy：
+`EA=Eeff·A+ΣEp·Ap`、`EIy=Eeff·Iy+ΣEp·Ap·⟨e_z²⟩`（⟨·⟩ 为沿单元精确积分
+均值）。再给 `EY=`（常量竖向偏心）或 `EYPROFILE=`（逐节点，同 PROFILE
+语法）时进一步并入 `EIz=Eeff·Iz+ΣEp·Ap·⟨e_y²⟩`、
+`GJ=θ·G·J+ΣEp·Ap·⟨e_y²+e_z²⟩`，summary 的 `stage section stiffness`
+段追加 EIZ/GJC 等水平列；混凝土 E/G 按 Eeff(t) 同步折减。只折减钢束组合
+刚度，不虚构普通钢筋项。
+
+**`BOND=1` 粘结滑移—开裂耦合**：在 `COUPLE=1` 基础上给
+`BONDL=`（锚固长度 m）、`BONDS0=`/`BONDSU=`（双线性拐点 m，要求
+`0 < BONDS0 < BONDSU`）。按 8×4 Gauss 等效矩形纤维统计受拉开裂面积比
+ρcr，平均滑移 `s = Lb·ρcr·(σp/Ep)`，传递效率 η 三段式（1 / (su−s)/(su−s0)
+/ 0），阻尼固定点迭代收敛后折减钢束组合刚度；summary 输出
+`stage bond slip` 段（ρcr/滑移/η/迭代数/收敛标志逐行）。唯象平均滑移
+折减，不含钢筋屈服与 3D 实体粘结单元。
+
+**`CRACKHIST=1` 累计裂缝历史**：在 `BOND=1` 且**非首阶段**时开启——受拉
+开裂在施工阶段时间尺度上不可逆，跨阶段按单元取即时 ρcr 的累计包络，
+后续阶段消费包络计算滑移与 η；`stage bond slip` 段仅 CRACKHIST 行追加
+`RHOHIST=` 列。默认输出（无 CRACKHIST 行）逐字节不变。循环荷载退化
+（疲劳 S-N）无输入数据源，仍不在列。
+
 ### 阶段预应力分项损失：`*PRESTRESS_LOSS` + `LOSSREF=`
 
 3D 与 2D **共用** `prestress_loss.hpp` 的公式与键名（JTG 3362-2018 §6.2）。
@@ -949,6 +984,7 @@ MODE=COMPLETION NLSTEPS=3 NEWTON=30 MAXITER=20 TOL=1e-8 TOLT=1e-7 METHOD=MINENER
 | `MINABS` | `0.0` | 保力下限的绝对值（N），给定后优先于 `MINT` |
 | `DECKLOAD` | `0.0` | 桥面恒载合计（N），仅用于校核报告；0 = 未知 |
 | `SENSITIVITY` | `LOWRANK` | 仅 `COMPLETION`：几何闭合敏感度 `LOWRANK`（默认，低秩 Woodbury）/ `FULL`（P3-3b 完整形状敏感度 `K_shape`，二次收敛但更贵）/ `FIXEDPOINT`（纯不动点，仅供对照）。未知值报错，不静默回退 |
+| `LIVE_STATE` | `0` | `1` = 成桥态一致切线刚度下输出逐车道×逐梁端 N/My/Vz 活载影响线（`[GIRDER_LIVE_STATE]` 段，B-7b opt-in）；只接受 0/1 |
 | `VERBOSE` | `0` | 非 0 打印迭代细节；`FULL` 下另打印 `nt`、`|K_shape|max`、`|G_full|max`、`σ(I+G)` 与条件数 |
 
 `SENSITIVITY` 是内核级诊断开关，BridgeStudio 的 `.dat` 导出不写它，
@@ -1572,6 +1608,29 @@ T 1 ...            ; <序号> <T0(N)> <T*(N)> <lo(N)> <hi(N)>
 是塔两侧水平力差的绝对量（kN），供报告直接用；`coop_susp_share_pct` /
 `coop_stay_share_pct` 是暂用的分担比例诊断量，机制验证算例里斜拉索分担
 仅约 0.13%，**不代表真实均分协作桥**，真实比例属阶段二建造器口径。
+
+### 逐车道并发活载影响线（`[GIRDER_LIVE_STATE]`，`LIVE_STATE=1` opt-in）
+
+`*CABLE_BRIDGE LIVE_STATE=1` 时，在成桥态一致切线刚度下对每条车道、每根
+主梁两端输出 `N`/`My`/`Vz` 的**逐位置完整状态影响线**（与 `[GIRDER_LIVE]`
+的分量包络互补；`LIVE_STATE=2` 等非法值显式拒绝）。段格式：
+
+```text
+[GIRDER_LIVE_STATE]
+schema=bridgestudio.cable_live_state_influence
+schema_version=1
+basis=completion_state_tangent_stiffness_linearized_live_load
+lane_count=N
+L<lane> npos=... q=... p=... impact=... reduction=... lane_count=... eccentricity=... factor=... weights=... nodes=...
+T <lane> E<elem><end> N=... My=... Vz=...
+```
+
+`L` 行给车道定义（`factor = impact×reduction×lane_count×eccentricity`、
+逐位置权重、节点链），`T` 行给逐梁端逐分量的位置响应族
+`R(k) = factor·(q·qArea + p·eta[k])`。消费方按「同一车头位置 x」把多车道
+响应逐分量求和构造**并发完整状态**，再与 `[GIRDEREND]` 恒载组合——不把
+各车道独立包络角点冒充血缘。默认 `LIVE_STATE=0` 不输出该段，冻结参考
+除新增段外逐字节一致；不含几何非线性活载重解与车桥耦合。
 
 ---
 

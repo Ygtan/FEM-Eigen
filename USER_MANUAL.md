@@ -775,6 +775,25 @@ ANSYS 18.0 用 `step1 TIME=1` 求同一阶段平衡态、`step2` 以
 材料非线性、动力 snap-through 仍未闭环，因此 **B3 仍 `P` 不 `Y`**（第二十次当时状态）。
 **更新**：第二十二次已推 `Y`（见 `CHANGELOG.md` 第 350-371 行），本段保留作历史锚点。
 
+### 9.12 稳定 C ABI 导出（`fem_eigen_c.dll`，v1.2）
+
+`include/fem/fem_eigen_c.h` + `src/fem_eigen_c.cpp` 提供进程内稳定 C ABI
+（`FEM_EIGEN_C_ABI_VERSION=1`，语义版本 `1.2.0`），供宿主程序（如
+BridgeStudio 的 ctypes 客户端 `fem_eigen_cabi.py`）免起子进程调用：
+
+| 导出 | 功能 | 产物一致性 |
+|---|---|---|
+| `fem_eigen_c_solve_3d` | 3D 线性（阶段模型经 `readModel3DStages` 链） | summary 与 `example_3d_grillage.exe` 逐字节一致 |
+| `fem_eigen_c_solve_3d_nonlinear` | 3D 几何非线性施工阶段（共转 CR + Newton） | `.nlstage.txt` 与 `example_3d_stage_nl.exe` 逐字节一致；未收敛仍写出结果，调用方按诊断 `converged` 判别 |
+| `fem_eigen_c_solve_2d` | 2D 线性（`SimplicialLDLT`） | `.result` 与 `example_mixed.exe` 逐字节一致 |
+
+诊断走结构化 JSON（`kind` / `solver` / `dofs` / `version` 等），C++ 异常
+不跨 ABI（错误经 `fem_eigen_c_last_error` 与稳定返回码暴露，
+`fem_eigen_c_free_string` 释放）。MinGW 静态链接运行库，无第三方 DLL。
+**边界**：2D 导出与 exe 主口径同为线性解，2D 非线性不在列；C ABI 是可选
+进程内入口，默认求解链路仍走 exe。CTest `c_abi_surface` / `c_abi_nonlinear`
+/ `c_abi_2d` 逐字节对拍与负向（缺失输入/NULL 参数）全覆盖。
+
 ## 10. 输出与可视化
 
 - 二维 `example_mixed`：写 `<模型名>.result`（节点位移、单元内力、单元应力、支座反力）。
