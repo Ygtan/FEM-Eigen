@@ -2581,3 +2581,71 @@ f.M2 = fphys(5);    // 右端弯矩
   `verify_stage_prestress.py` 114 → **118/118**、
   `verify_stage_tension_3d.py` 143 → **145/145**。边界：状态表是已算出结果
   的只读展示，不重算损失，不构成规范承载力或裂缝合格判定。
+
+## 第五十三次：B-6c 水平偏心与扭转组合截面协同刚度（EY/EYPROFILE，opt-in，2026-12-30）
+
+- `*STAGE COUPLE=1` 束给出 `EY=<m>`（常量水平偏心）或 `EYPROFILE=<e0,e1,...>`
+  （逐节点，点数=单元数+1，与 EY 互斥）时，组合截面刚度进一步并入
+  `EIz=Eeff·Iz+ΣEp·Ap·⟨e_y²⟩`、`GJ=θ·G·J+ΣEp·Ap·⟨e_y²+e_z²⟩`（⟨·⟩ 为沿
+  单元精确积分均值）；混凝土 E/G 按 Eeff(t) 同步折减。
+- summary `stage section stiffness` 段仅在**显式水平偏心活跃束存在**时追加
+  `EIZC/EIZP/EIZ/GJC/GJP/GJ` 列；无水平偏心时保持 B-6b 列序，既有算例
+  逐字节不变。等效荷载通道不含水平偏心（`SECONDARY=1` 与 EY 同阶段互斥）。
+- 验证：新增 CTest `psc_section_stiffness_3d_lateral`（放张回退、水平位移
+  /扭转角闭式锚点）**27/27**；`psc_section_stiffness_3d` 18/18 保持。
+  BridgeStudio 侧 `psc_section_stiffness_3d.py` 解析/互核/血缘同批接入。
+
+## 第五十四次：B-6d 粘结滑移—开裂本构耦合（BOND=1，opt-in，2026-12-31）
+
+- 新增 `psc_bond_slip_3d.hpp`：受拉开裂纤维面积比 ρcr（8×4 Gauss 等效矩形
+  纤维，`materialStress(CONCRETE, ft)` 统计，截面快照取原混凝土截面）、
+  平均滑移 `s = Lb·ρcr·(σp/Ep)`、传递效率 η 三段式
+  （1 / (su−s)/(su−s0) / 0），双线性 bond-slip。
+- `fem_3d_stages.hpp` 在 COUPLE=1 组合截面上叠加阻尼固定点迭代：以 η 折减
+  钢束组合刚度重解至 η 自洽（终态复评），summary 输出 `stage bond slip` 段
+  （RHOCR/SLIP/ETA/SIGMAP/EAP_EFF/EIYP_EFF/ITER/CONV 逐行，exe 与 C ABI
+  共享 `psc_bond_slip_output_3d.hpp` 逐字节一致）。校验 `0<BONDS0<BONDSU`
+  且必须与 COUPLE=1 同用；默认 `BOND=0` 整条链路不执行，既有算例逐位不变。
+- 修复存量缺陷：非水平偏心阶段 `StageSectionStiffness3D` 未保存 Iz，纤维
+  等效矩形高度退化为 0 导致开裂比恒 0。
+- 验证：新增 CTest `psc_bond_slip_3d`（纯标准库独立 Gauss 纤维 + 4×4 FE
+  参考 + 负向突变）**27/27**。边界：唯象平均滑移折减，不含疲劳 S-N、
+  钢筋屈服、裂缝间张力 stiffening 场、惯性积耦合 ⟨ey·ez⟩ 与 BEAM7 翘曲 Iw。
+
+## 第五十五次：B-6e 累计裂缝历史（CRACKHIST=1，opt-in，2026-12-31）
+
+- 受拉开裂在施工阶段时间尺度上不可逆：`*STAGE CRACKHIST=1`（需 BOND=1 且
+  非首阶段）时，跨阶段按单元取即时 ρcr 的累计包络，本阶段有效开裂比取
+  `max(此前各阶段累计包络, 本阶段即时 ρ)` 计算滑移与 η；`stage bond slip`
+  段仅 CRACKHIST 行追加 `RHOHIST=` 列，默认输出逐字节不变。
+- 验证：新增 CTest `psc_crack_hist_3d`（A/B 对照包络真实生效：RHOHIST
+  严格大于回落后的即时 ρ、η 由 1.0 压低、三项负向拒绝）10 项全过，全量
+  **68/68**。边界：循环荷载退化（疲劳 S-N）无输入数据源，仍不在列。
+
+## 第五十六次：B-7b 索承体系全并发活载状态（LIVE_STATE=1，opt-in，2026-12-31）
+
+- `*CABLE_BRIDGE LIVE_STATE=1`（只接受 0/1）：成桥态一致切线刚度下对每条
+  车道、每根主梁两端输出 `N/My/Vz` 的逐位置完整状态影响线，summary 追加
+  `[GIRDER_LIVE_STATE]` 段（`schema=bridgestudio.cable_live_state_influence`
+  / `basis=completion_state_tangent_stiffness_linearized_live_load` /
+  逐车道 `L` 行 `factor=impact×reduction×lane_count×eccentricity` 与
+  `T` 行 `R(k)=factor·(q·qArea+p·eta[k])`）。默认 `LIVE_STATE=0` 不输出
+  新段；消费方按同一车头位置 x 构造多车道并发完整状态与恒载组合，
+  不把分量包络角点冒充血缘。
+- 验证：新增 CTest `cable_live_state_3d`（闭式锚点 worst_rel=5.058e-10、
+  多车道并发、默认/opt-in 冻结参考口径与既有 `cable_solver_smoke` 同源，
+  CI 三轮修复后定为「结构/键名/converged 严格一致 + 结果锚点容差 +
+  迭代过程量不逐位」口径）。CB3D05 双塔三跨真内核端到端 128 断面、
+  16640 并发状态。边界：不含几何非线性活载重解与车桥耦合。
+
+## 第五十七次：C ABI v1.2.0——2D 线性导出（fem_eigen_c_solve_2d，2026-12-31）
+
+- `fem_eigen_c.h`/`src/fem_eigen_c.cpp` 新增 `fem_eigen_c_solve_2d`
+  （ABI 主版本不变，语义版本 1.2.0）：与 `example_mixed.exe` 主链路同源
+  （`readModel2D` → `solveModel2D(SimplicialLDLT)` → `elementForces2D` →
+  `writeResult`），`.result` 逐字节一致；诊断 JSON（`kind=2d_linear`/
+  `solver`/`nodes`/`elements`/`dofs`/`max_abs_disp`/`version`），
+  dat 缺失 rc=2、NULL/空串参数 rc=1。头注释如实说明 2D 非线性不在列。
+- 验证：新增 CTest `c_abi_2d`（DLL 与 exe 逐字节对拍 + 诊断结构化 +
+  负向）**10/10**，全量 **69/69**。至此 C ABI 稳定面覆盖 3D 线性 +
+  3D 非线性 + 2D 线性三类入口。
