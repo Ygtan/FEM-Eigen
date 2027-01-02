@@ -775,10 +775,10 @@ ANSYS 18.0 用 `step1 TIME=1` 求同一阶段平衡态、`step2` 以
 材料非线性、动力 snap-through 仍未闭环，因此 **B3 仍 `P` 不 `Y`**（第二十次当时状态）。
 **更新**：第二十二次已推 `Y`（见 `CHANGELOG.md` 第 350-371 行），本段保留作历史锚点。
 
-### 9.12 稳定 C ABI 导出（`fem_eigen_c.dll`，v1.2）
+### 9.12 稳定 C ABI 导出（`fem_eigen_c.dll`，v1.3）
 
 `include/fem/fem_eigen_c.h` + `src/fem_eigen_c.cpp` 提供进程内稳定 C ABI
-（`FEM_EIGEN_C_ABI_VERSION=1`，语义版本 `1.2.0`），供宿主程序（如
+（`FEM_EIGEN_C_ABI_VERSION=1`，语义版本 `1.3.0`），供宿主程序（如
 BridgeStudio 的 ctypes 客户端 `fem_eigen_cabi.py`）免起子进程调用：
 
 | 导出 | 功能 | 产物一致性 |
@@ -786,13 +786,29 @@ BridgeStudio 的 ctypes 客户端 `fem_eigen_cabi.py`）免起子进程调用：
 | `fem_eigen_c_solve_3d` | 3D 线性（阶段模型经 `readModel3DStages` 链） | summary 与 `example_3d_grillage.exe` 逐字节一致 |
 | `fem_eigen_c_solve_3d_nonlinear` | 3D 几何非线性施工阶段（共转 CR + Newton） | `.nlstage.txt` 与 `example_3d_stage_nl.exe` 逐字节一致；未收敛仍写出结果，调用方按诊断 `converged` 判别 |
 | `fem_eigen_c_solve_2d` | 2D 线性（`SimplicialLDLT`） | `.result` 与 `example_mixed.exe` 逐字节一致 |
+| `fem_eigen_c_solve_2d_stage` | 2D 施工阶段（`solveModel2DStages`）+ 可选疲劳退化明细 | `_stages.txt` 与 `example_stage.exe` 逐字节一致；`.stage.fatigue.txt` 与 `--fatigue-detail` 一致（v1.3 增补） |
 
 诊断走结构化 JSON（`kind` / `solver` / `dofs` / `version` 等），C++ 异常
 不跨 ABI（错误经 `fem_eigen_c_last_error` 与稳定返回码暴露，
 `fem_eigen_c_free_string` 释放）。MinGW 静态链接运行库，无第三方 DLL。
 **边界**：2D 导出与 exe 主口径同为线性解，2D 非线性不在列；C ABI 是可选
 进程内入口，默认求解链路仍走 exe。CTest `c_abi_surface` / `c_abi_nonlinear`
-/ `c_abi_2d` 逐字节对拍与负向（缺失输入/NULL 参数）全覆盖。
+/ `c_abi_2d` / `c_abi_2d_stage` 逐字节对拍与负向（缺失输入/NULL 参数）全覆盖。
+
+### 9.13 2D 疲劳循环退化（`*STAGE FATIGUE=1` + `*FATIGUE2D`，opt-in）
+
+唯象循环退化：按显式应力谱档与显式 S-N 曲线做 Palmgren-Miner 线性累积损伤
+`D = Σ n_i/N_i`，对 `FATIGUE=1` 阶段已激活单元施加 `E_eff = E·(1−D)` 并重解
+阶段；折减在后续阶段保持。`*FATIGUE2D` 由一条 S-N 参数行
+（`SNC`/`M`/`NC`，可选两段折线 `DSD`/`ND`/`M2` 与截止限 `DSL`，应力单位 Pa，
+与 BridgeStudio `fatigue_sn.SNCurve` 同口径）与若干 `ELEM`/`DSIG`/`N` 谱档行
+组成；同一单元可多档，D 求和；累计 D≥1 拒绝（`E_eff` 非正）。
+`example_stage.exe --fatigue-detail` 写 `<stem>.stage.fatigue.txt` 的
+`[FATIGUE2D]` 段（逐单元 `DAMAGE_STAGE`/`DAMAGE_TOTAL`/`E_BASE`/`E_EFF`），
+C ABI `fem_eigen_c_solve_2d_stage` 同源写出。默认两处关键字都不写时读入、
+求解与输出逐位不变。**边界**：唯象刚度折减，不构成规范疲劳验算；不内置 S-N
+取值与交通谱；单阶段 + 单条全局曲线；倒拆不消费；未含平均应力修正、次序效应、
+裂纹扩展与连接细节。格式见 `input_format.md`「施工阶段」。
 
 ## 10. 输出与可视化
 

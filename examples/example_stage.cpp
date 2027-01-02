@@ -1,5 +1,7 @@
 #include "fem_2d.hpp"
 #include "prestress_loss_output_2d.hpp"
+#include "stage_output_2d.hpp"
+#include "fatigue_output_2d.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -36,33 +38,7 @@ static void writeStageResults(const std::string& path,
                               const std::vector<StageResult>& stages) {
     std::ofstream out(path);
     if (!out) throw std::runtime_error("无法写入施工阶段结果: " + path);
-    out << std::setprecision(12);
-    out << "# 施工阶段正装分析结果\n";
-    out << "# 模型: " << (model.title.empty() ? "未命名" : model.title) << "\n\n";
-
-    for (const auto& sr : stages) {
-        out << "STAGE " << sr.stage << "\n";
-        out << "节点位移\n节点\tu\tv\ttheta\n";
-        std::map<int, int> index;
-        int n = 0;
-        for (const auto& [id, c] : model.nodes) index[id] = n++;
-        for (const auto& [id, c] : model.nodes) {
-            const int d = 3 * index[id];
-            out << id << '\t' << sr.U(d) << '\t' << sr.U(d + 1) << '\t' << sr.U(d + 2) << '\n';
-        }
-
-        out << "单元内力\n单元\t类型\tN1\tN2\tV1\tM1\tV2\tM2\n";
-        for (const auto& f : sr.forces) {
-            if (isRigid(f.type)) continue;
-            out << f.id << '\t' << f.type << '\t' << f.N1 << '\t' << f.N2;
-            if (f.type == "BEAM")
-                out << '\t' << f.V1 << '\t' << f.M1 << '\t' << f.V2 << '\t' << f.M2;
-            else
-                out << "\t0\t0\t0\t0";
-            out << '\n';
-        }
-        out << "\n";
-    }
+    out << formatStageResults2D(model, stages);
 }
 
 static void writeCamberResults(const std::string& path,
@@ -88,6 +64,7 @@ int main(int argc, char** argv) {
         bool stageLossDetail = false;
         bool stagePrestressForce = false;
         bool stagePrestressState = false;
+        bool fatigueDetail = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--solver" && i + 1 < argc) solver = parseSolver(argv[++i]);
@@ -98,6 +75,7 @@ int main(int argc, char** argv) {
             else if (a == "--stage-loss-detail") stageLossDetail = true;
             else if (a == "--stage-prestress-force") stagePrestressForce = true;
             else if (a == "--stage-prestress-state") stagePrestressState = true;
+            else if (a == "--fatigue-detail") fatigueDetail = true;
             else path = a;
         }
 
@@ -206,6 +184,15 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("无法写入阶段预应力演化状态: " + statePath);
                 stateOut << formatStagePrestressStateSection2D(stages);
                 std::cout << "已写入阶段预应力演化状态: " << statePath << "\n";
+            }
+            // opt-in 循环退化（*STAGE FATIGUE=1 + *FATIGUE2D）明细，独立文件。
+            if (fatigueDetail) {
+                const std::string fatiguePath = baseName(path) + ".stage.fatigue.txt";
+                std::ofstream fatigueOut(fatiguePath);
+                if (!fatigueOut)
+                    throw std::runtime_error("无法写入阶段疲劳退化明细: " + fatiguePath);
+                fatigueOut << formatStageFatigueSection2D(stages);
+                std::cout << "已写入阶段疲劳退化明细: " << fatiguePath << "\n";
             }
             for (const auto& sr : stages) {
                 double maxAbs = 0.0;

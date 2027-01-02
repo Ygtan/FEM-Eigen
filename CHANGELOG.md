@@ -2,6 +2,40 @@
 
 本文件记录 FEM-Eigen 项目的新增功能和主要修改内容。
 
+## 第五十八次：2D 疲劳循环退化（`*STAGE FATIGUE=1` + `*FATIGUE2D`，opt-in，2027-01-02）
+
+- 新增 `include/fem/fatigue_2d.hpp`：显式 S-N 曲线（单段 / 两段折线 / 截止限，
+  与 BridgeStudio `fatigue_sn.SNCurve` 同口径）与 Palmgren-Miner 线性累积
+  损伤 `D=Σn_i/N_i`；`include/fem/fatigue_output_2d.hpp` 输出 `[FATIGUE2D]`
+  段；`include/fem/stage_output_2d.hpp` 抽出阶段结果文本（exe 与 C ABI 共用，
+  既有输出逐字节不变）。
+- `readModel2D`：`*STAGE` 新增 `FATIGUE=0/1`；新增 `*FATIGUE2D` 段（一条 S-N
+  参数行 `SNC/M/NC[/DSD/ND/M2][/DSL]` + 逐单元应力谱档
+  `ELEM/DSIG/N`），解析期校验缺参 / 未知键 / 折线自洽 / 截止限 / 单元存在 /
+  多阶段开关等，全部中文拒绝。
+- `solveModel2DStages`：`FATIGUE=1` 阶段按谱档计一次 Miner 损伤并累计，对
+  已激活单元施加 `E_eff=E·(1−D)`（只折减本阶段 `mc.elements`，不回写
+  `workingElements`，后续阶段由持久 `cumDamage` 保持）；`StageResult` 新增
+  `fatigue` 明细（DAMAGE_STAGE/DAMAGE_TOTAL/E_BASE/E_EFF），默认为空。
+  累计 D≥1 或谱档单元在阶段未激活时显式拒绝。无开关时既有路径逐位不变。
+- `example_stage.exe` 新增 `--fatigue-detail` → `<stem>.stage.fatigue.txt`
+  （`[FATIGUE2D]` 段；无疲劳阶段时写 `ERROR=no_stage_fatigue`，不摆零值行）。
+- C ABI v1.3.0：新增 `fem_eigen_c_solve_2d_stage(dat_path, stages_path,
+  fatigue_path, out_diag_json)`（`readModel2D` + `solveModel2DStages` + 阶段
+  文本写出，与 `example_stage.exe` 逐字节一致；诊断 JSON `kind=2d_stage`
+  含 stages / fatigue_stages / fatigue_rows / fatigue_max_damage /
+  stages_path / fatigue_path）；ABI 主版本仍为 1（只增符号）。`c_abi_2d`
+  的语义版本断言同步为 1.3.0。
+- 验证：新增 CTest `fatigue_degradation_2d`（`tests/test_fatigue_2d.cpp`）
+  **51/51**（S-N 单段/两段/截止限锚点、Miner 求和、D=0.5 全折减位移恰 ×2、
+  部分单元折减单调性、两档求和同解、跨阶段保持、截止限 D=0 位移不变、
+  17 类解析期拒绝 + D≥1 / 单元未激活求解期拒绝、明细段数值、默认零污染）；
+  新增 `c_abi_2d_stage`（DLL 与 exe 阶段结果/明细逐字节一致、诊断键齐备、
+  无疲劳默认不写明细、显式路径 ERROR 段、4 类负向）。全量 CTest **71/71**。
+- 边界：唯象刚度折减 `E_eff=E(1−D)`（非规范疲劳验算、非开裂/塑性本构）；
+  Δσ 与 S-N 曲线全部由输入显式给出（内核不预测交通谱、不内置材料取值）；
+  单阶段 `FATIGUE=1` + 单条全局 S-N 曲线（不支持多材料曲线/多阶段不同谱）；
+  倒拆法不消费该退化；未含平均应力修正、次序效应、裂纹扩展与连接细节。
 ## 2026-12-23（输入身份守卫 / *DO 上限 / 回代残差与求解诊断）
 
 - `fem_2d.cpp::readModel2D`：`*NODE` 拒绝重复节点编号与非有限坐标，`*EN` 与

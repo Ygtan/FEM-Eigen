@@ -5,6 +5,7 @@
 #include "code_loads.hpp"
 #include "prestress_loss.hpp"
 #include "temperature_profile.hpp"
+#include "fatigue_2d.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -265,6 +266,14 @@ struct Model2D {
     // 因此处理徐变是幂等的、可重入的。
     std::map<int, double> baseModulus;
 
+    // ---- opt-in 2D 疲劳循环退化（*STAGE FATIGUE=1 + *FATIGUE2D）----
+    // 只在 .dat 显式写 *FATIGUE2D 且阶段带 FATIGUE=1 时生效；默认两处都不写，
+    // 不进入 readModel2D 的该分支、阶段求解不折减，既有算例逐位不变。
+    // 口径：Miner 线性累积损伤 D = Σ n_i/N_i，E_eff = E·(1−D)（唯象）。
+    bool fatigueCurveReady = false;                     // 已读到 S-N 参数行
+    FatigueSNCurve2D fatigueCurve;                      // 全局 S-N 曲线
+    std::map<int, std::vector<FatigueBin2D>> fatigueBins; // 单元号 -> 应力谱档
+
     struct ShrinkageSpec {
         bool all = false;
         std::vector<int> elems;
@@ -289,6 +298,9 @@ struct Model2D {
     struct Stage {
         int id = 0;
         double time = 0.0; // 施工阶段龄期（天），用于时变曲线
+        // opt-in 循环退化：*STAGE <id> FATIGUE=1 时，本阶段按 *FATIGUE2D 的谱档
+        // 计一次 Miner 损伤并折减单元 E（E_eff=E·(1−D)），后续阶段保持折减。
+        bool fatigue = false;
         std::vector<int> activate;
         std::vector<int> deactivate;
         std::vector<Load> loads;
@@ -1198,6 +1210,16 @@ std::vector<ElementStress> elementStress2D(const Model2D& m,
 
 // ==================== 施工阶段正装分析 ====================
 
+// 2D 阶段疲劳退化逐单元明细（opt-in *STAGE FATIGUE=1 + *FATIGUE2D）。
+// 只由阶段求解的折减步骤填充；默认路径为空，不改既有输出。
+struct StageFatigueRow2D {
+    int elem = 0;
+    double damageStage = 0.0;  // 本阶段新增 Miner 损伤 D（Σ n_i/N_i）
+    double damageTotal = 0.0;  // 至本阶段累计损伤（当前阶段唯一，口径=阶段叠加）
+    double eBase = 0.0;        // 折减前模量 E（Pa，徐变等时变效应之后）
+    double eEff = 0.0;         // 折减后模量 E_eff = E·(1 − D_total)（Pa）
+};
+
 struct StageResult {
     int stage = 0;
     DenseVec U;
@@ -1216,6 +1238,9 @@ struct StageResult {
     // STAGEEVOL=1（opt-in）：本阶段末每束已张拉演化束的当前状态（t0/t/Pe/σl6）。
     // 默认路径为空，不改既有输出。
     std::vector<StagePrestressState> prestressStates;
+    // 循环退化（opt-in）：本阶段 FATIGUE=1 时逐单元损伤与折减后模量。
+    // 默认路径为空，不改既有输出。
+    std::vector<StageFatigueRow2D> fatigue;
 };
 
 std::vector<StageResult> solveModel2DStages(const Model2D& m,

@@ -4,6 +4,8 @@
 #include "fem_eigen_c.h"
 
 #include "fem_2d.hpp"
+#include "stage_output_2d.hpp"
+#include "fatigue_output_2d.hpp"
 #include "fem_3d.hpp"
 #include "fem_3d_nl.hpp"
 #include "nlstage_output_3d.hpp"
@@ -402,6 +404,118 @@ FEM_EIGEN_C_API int fem_eigen_c_solve_2d(const char* dat_path,
         return FEM_EIGEN_C_ERR_EXCEPTION;
     } catch (...) {
         set_error("2D 求解发生未知异常（已阻断在 C ABI 边界内）");
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    }
+}
+
+FEM_EIGEN_C_API int fem_eigen_c_solve_2d_stage(const char* dat_path,
+                                               const char* stages_path,
+                                               const char* fatigue_path,
+                                               char** out_diag_json) {
+    g_last_error.clear();
+    if (out_diag_json) *out_diag_json = nullptr;
+    if (!dat_path || !*dat_path) {
+        set_error("fem_eigen_c_solve_2d_stage: dat_path 不能为空");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    if (stages_path && !*stages_path) {
+        set_error("fem_eigen_c_solve_2d_stage: stages_path 不能为空串");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    if (fatigue_path && !*fatigue_path) {
+        set_error("fem_eigen_c_solve_2d_stage: fatigue_path 不能为空串");
+        return FEM_EIGEN_C_ERR_ARGUMENT;
+    }
+    try {
+        const std::string dat(dat_path);
+        {
+            std::ifstream probe(dat);
+            if (!probe) {
+                set_error("输入 .dat 不存在或不可读: " + dat);
+                return FEM_EIGEN_C_ERR_INPUT;
+            }
+        }
+        auto stemOf = [](const std::string& p) {
+            const std::size_t q = p.rfind(".dat");
+            if (q != std::string::npos && q + 4 == p.size()) return p.substr(0, q);
+            return p;
+        };
+        const std::string stem = stemOf(dat);
+        const std::string stagesOut = (stages_path && *stages_path)
+                                          ? std::string(stages_path)
+                                          : (stem + "_stages.txt");
+        const auto t0 = std::chrono::steady_clock::now();
+        fem::Model2D m = fem::readModel2D(dat);
+        const std::vector<fem::StageResult> stages =
+            fem::solveModel2DStages(m, fem::SolverType::SimplicialLDLT);
+        int fatigueStages = 0;
+        std::size_t fatigueRows = 0;
+        double maxDamage = 0.0;
+        for (const auto& sr : stages) {
+            if (!sr.fatigue.empty()) ++fatigueStages;
+            for (const auto& r : sr.fatigue) {
+                ++fatigueRows;
+                maxDamage = std::max(maxDamage, r.damageTotal);
+            }
+        }
+        try {
+            std::ofstream out(stagesOut);
+            if (!out) throw std::runtime_error("无法写入施工阶段结果: " + stagesOut);
+            out << fem::formatStageResults2D(m, stages);
+        } catch (const std::exception& e) {
+            set_error(e.what());
+            return FEM_EIGEN_C_ERR_OUTPUT;
+        }
+        std::string fatigueOut;
+        if (fatigue_path && *fatigue_path) {
+            fatigueOut = std::string(fatigue_path);
+        } else if (fatigueRows > 0 || fatigueStages > 0) {
+            fatigueOut = stem + ".stage.fatigue.txt";
+        }
+        if (!fatigueOut.empty()) {
+            try {
+                std::ofstream fout(fatigueOut);
+                if (!fout)
+                    throw std::runtime_error("无法写入阶段疲劳退化明细: " + fatigueOut);
+                fout << fem::formatStageFatigueSection2D(stages);
+            } catch (const std::exception& e) {
+                set_error(e.what());
+                return FEM_EIGEN_C_ERR_OUTPUT;
+            }
+        }
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+        if (out_diag_json) {
+            std::ostringstream os;
+            os << "{\"abi_version\":" << FEM_EIGEN_C_ABI_VERSION
+               << ",\"version\":\"" << FEM_EIGEN_C_VERSION_STRING << "\""
+               << ",\"kind\":\"2d_stage\""
+               << ",\"solver\":\"SimplicialLDLT\""
+               << ",\"stages\":" << stages.size()
+               << ",\"nodes\":" << m.nodes.size()
+               << ",\"elements\":" << m.elements.size()
+               << ",\"fatigue_stages\":" << fatigueStages
+               << ",\"fatigue_rows\":" << fatigueRows
+               << ",\"fatigue_max_damage\":" << json_num(maxDamage)
+               << ",\"elapsed_ms\":" << json_num(elapsed_ms)
+               << ",\"stages_path\":\"" << json_escape(stagesOut) << "\""
+               << ",\"fatigue_path\":"
+               << (fatigueOut.empty() ? std::string("null")
+                                      : ("\"" + json_escape(fatigueOut) + "\""))
+               << "}";
+            *out_diag_json = dup_c_string(os.str());
+            if (!*out_diag_json) {
+                set_error("诊断 JSON 内存分配失败");
+                return FEM_EIGEN_C_ERR_OUTPUT;
+            }
+        }
+        return FEM_EIGEN_C_OK;
+    } catch (const std::exception& e) {
+        set_error(std::string("2D 阶段求解异常: ") + e.what());
+        return FEM_EIGEN_C_ERR_EXCEPTION;
+    } catch (...) {
+        set_error("2D 阶段求解发生未知异常（已阻断在 C ABI 边界内）");
         return FEM_EIGEN_C_ERR_EXCEPTION;
     }
 }

@@ -1186,7 +1186,8 @@ Model2D readModel2D(const std::string& path) {
                 kw == "*STAGE_CREEP" || kw == "*STAGE_SHRINKAGE" || kw == "*STAGE_UNLOAD" ||
                 kw == "*STAGE_TARGET" || kw == "*STAGE_CONTROL" || kw == "*STAGE_TEMP_PROFILE" ||
                 kw == "*CREEP_CURVE" || kw == "*SHRINKAGE_CURVE" || kw == "*STAGE_CONSTRAINT" ||
-                kw == "*CAMBER" || kw == "*FEEDBACK" || kw == "*CREEP_MODEL" || kw == "*SHRINKAGE_MODEL") {
+                kw == "*CAMBER" || kw == "*FEEDBACK" || kw == "*CREEP_MODEL" || kw == "*SHRINKAGE_MODEL" ||
+                kw == "*FATIGUE2D") {
                 section = kw;
                 continue;
             }
@@ -1670,6 +1671,13 @@ Model2D readModel2D(const std::string& path) {
             if (it != p.end()) st.deactivate = detail::parseIntList(it->second);
             it = p.find("TIME");
             if (it != p.end()) st.time = std::stod(it->second);
+            it = p.find("FATIGUE");
+            if (it != p.end()) {
+                if (it->second != "0" && it->second != "1")
+                    throw std::runtime_error(
+                        "*STAGE 的 FATIGUE= 只接受 0 或 1，收到「" + it->second + "」");
+                st.fatigue = (it->second == "1");
+            }
             auto parseLifecycleRefs = [&](const std::string& text, const char* key,
                                           std::vector<std::pair<int, int>>& out) {
                 std::stringstream ls(text);
@@ -1697,6 +1705,110 @@ Model2D readModel2D(const std::string& path) {
             it = p.find("PRESTRESS_ON");
             if (it != p.end()) parseLifecycleRefs(it->second, "PRESTRESS_ON", st.prestressReactivate);
             m.stages.push_back(st);
+        } else if (section == "*FATIGUE2D") {
+            // opt-in 2D 循环退化数据段：一条 S-N 参数行 + 若干应力谱档行。
+            // 两者都用空格分隔的 KEY=VALUE（逗号等价于空格）。
+            std::string row = t;
+            std::replace(row.begin(), row.end(), ',', ' ');
+            const auto p = detail::parseKeyValues(row);
+            if (p.empty())
+                throw std::runtime_error("*FATIGUE2D 行必须为 KEY=VALUE 形式: " + t);
+            auto num = [](const std::map<std::string, std::string>& kv,
+                          const char* key, bool required) -> double {
+                const auto it = kv.find(key);
+                if (it == kv.end()) {
+                    if (required)
+                        throw std::runtime_error(std::string("*FATIGUE2D 缺必填键 ") + key);
+                    return 0.0;
+                }
+                double v = 0.0;
+                try {
+                    v = std::stod(it->second);
+                } catch (const std::exception&) {
+                    throw std::runtime_error(std::string("*FATIGUE2D 的 ") + key
+                                             + " 非数值:「" + it->second + "」");
+                }
+                if (!std::isfinite(v))
+                    throw std::runtime_error(std::string("*FATIGUE2D 的 ") + key
+                                             + " 必须为有限值");
+                return v;
+            };
+            const auto itE = p.find("ELEM");
+            if (itE == p.end()) {
+                static const std::vector<std::string> allowed = {
+                    "SNC", "M", "NC", "DSD", "ND", "M2", "DSL"};
+                for (const auto& kv : p) {
+                    if (std::find(allowed.begin(), allowed.end(), kv.first) == allowed.end())
+                        throw std::runtime_error("*FATIGUE2D 的 S-N 参数行含未知键: " + kv.first);
+                }
+                if (m.fatigueCurveReady)
+                    throw std::runtime_error(
+                        "*FATIGUE2D 的 S-N 参数行只能写一条（已有，不静默覆盖）");
+                FatigueSNCurve2D c;
+                c.sigmaC = num(p, "SNC", true);
+                c.m = num(p, "M", true);
+                const auto itNc = p.find("NC");
+                c.nC = (itNc == p.end()) ? 2.0e6 : num(p, "NC", false);
+                if (!(c.sigmaC > 0.0) || !(c.m > 0.0) || !(c.nC > 0.0))
+                    throw std::runtime_error(
+                        "*FATIGUE2D 的 S-N 参数需满足 SNC>0、M>0、NC>0");
+                const bool hasD = p.count("DSD") > 0;
+                const bool hasNd = p.count("ND") > 0;
+                const bool hasM2 = p.count("M2") > 0;
+                if (hasD || hasNd || hasM2) {
+                    if (!(hasD && hasNd && hasM2))
+                        throw std::runtime_error(
+                            "*FATIGUE2D 的折点 DSD / ND / M2 必须同时给出（两段折线）");
+                    c.sigmaD = num(p, "DSD", true);
+                    c.nD = num(p, "ND", true);
+                    c.mBeyond = num(p, "M2", true);
+                    if (!(c.sigmaD > 0.0) || c.sigmaD > c.sigmaC)
+                        throw std::runtime_error(
+                            "*FATIGUE2D 的 DSD(Δσ_D) 需满足 0 < DSD ≤ SNC");
+                    if (!(c.nD > 0.0) || !(c.mBeyond > 0.0))
+                        throw std::runtime_error("*FATIGUE2D 的 ND / M2 必须 > 0");
+                    const double expect = c.nC * std::pow(c.sigmaC / c.sigmaD, c.m);
+                    if (std::abs(c.nD - expect) > 1e-3 * expect)
+                        throw std::runtime_error(
+                            "*FATIGUE2D 的 ND 与 NC·(SNC/DSD)^M 不自洽（两段折线需连续）");
+                    c.hasKnee = true;
+                }
+                if (p.count("DSL") > 0) {
+                    c.sigmaL = num(p, "DSL", true);
+                    const double upper = c.hasKnee ? c.sigmaD : c.sigmaC;
+                    if (!(c.sigmaL > 0.0) || c.sigmaL > upper)
+                        throw std::runtime_error(
+                            "*FATIGUE2D 的 DSL(Δσ_L) 需满足 0 < DSL ≤ 折点/SNC");
+                    c.hasLimit = true;
+                }
+                m.fatigueCurve = c;
+                m.fatigueCurveReady = true;
+            } else {
+                for (const auto& kv : p) {
+                    if (kv.first != "ELEM" && kv.first != "DSIG" && kv.first != "N")
+                        throw std::runtime_error(
+                            "*FATIGUE2D 的应力谱档含未知键: " + kv.first);
+                }
+                int eid = 0;
+                try {
+                    eid = std::stoi(itE->second);
+                } catch (const std::exception&) {
+                    throw std::runtime_error("*FATIGUE2D 的 ELEM 非整数:「"
+                                             + itE->second + "」");
+                }
+                if (eid <= 0)
+                    throw std::runtime_error("*FATIGUE2D 的 ELEM 必须为正整数");
+                if (!p.count("DSIG") || !p.count("N"))
+                    throw std::runtime_error(
+                        "*FATIGUE2D 的应力谱档需要 ELEM / DSIG / N 三个键");
+                const double dsig = num(p, "DSIG", true);
+                const double n = num(p, "N", true);
+                if (!(dsig > 0.0))
+                    throw std::runtime_error("*FATIGUE2D 的 DSIG(Δσ) 必须 > 0");
+                if (!(n > 0.0))
+                    throw std::runtime_error("*FATIGUE2D 的 N（循环次数）必须 > 0");
+                m.fatigueBins[eid].push_back({dsig, n});
+            }
         } else if (section == "*STAGE_LOAD") {
             int stageId = 0;
             if (!(ss >> stageId))
@@ -2063,6 +2175,41 @@ Model2D readModel2D(const std::string& path) {
                 std::cerr << "[警告] 单元 " << e.id << " 的密度 dens=0 且 addmass=0，"
                           << "但模型存在 *GRAVITY 或 *SELF_WEIGHT，该单元将不产生自重。"
                           << "若需自重，请在 *MAT 或 *ELEMENT 中指定 DENS。\n";
+            }
+        }
+    }
+
+    // opt-in 2D 循环退化（*STAGE FATIGUE=1 + *FATIGUE2D）输入一致性：
+    // 开关、曲线、谱档三者必须同时出现且只走一条阶段，避免「写了不生效」或
+    // 同一份谱被多阶段重复计入。
+    {
+        int nFatigueStages = 0;
+        for (const auto& st : m.stages)
+            if (st.fatigue) ++nFatigueStages;
+        const bool hasFatigueData = m.fatigueCurveReady || !m.fatigueBins.empty();
+        if (hasFatigueData && !m.fatigueCurveReady)
+            throw std::runtime_error("*FATIGUE2D 缺 S-N 参数行（至少给 SNC= 与 M=）");
+        if (m.fatigueCurveReady && m.fatigueBins.empty())
+            throw std::runtime_error(
+                "*FATIGUE2D 给了 S-N 参数行但没有任何应力谱档（ELEM/DSIG/N）");
+        if ((nFatigueStages > 0) != hasFatigueData)
+            throw std::runtime_error(
+                nFatigueStages > 0
+                    ? "*STAGE FATIGUE=1 需要同时写 *FATIGUE2D（S-N 参数 + 应力谱档），不补零"
+                    : "写了 *FATIGUE2D 但没有任何 *STAGE 带 FATIGUE=1，数据没有生效路径"
+                      "（不静默忽略）");
+        if (nFatigueStages > 1)
+            throw std::runtime_error(
+                "*STAGE FATIGUE=1 只能给一个阶段；当前 " + std::to_string(nFatigueStages)
+                + " 个阶段同时启用会把同一份 *FATIGUE2D 谱重复计入（不静默累加）");
+        if (nFatigueStages > 0) {
+            for (const auto& kv : m.fatigueBins) {
+                bool found = false;
+                for (const auto& e : m.elements)
+                    if (e.id == kv.first) { found = true; break; }
+                if (!found)
+                    throw std::runtime_error("*FATIGUE2D 引用了不存在的单元 "
+                                             + std::to_string(kv.first));
             }
         }
     }
@@ -3299,6 +3446,9 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
     // 逐阶段 AEMM 用它算 Δφ = φ(t_now) - φ(t_load)。
     // 未记录（例如阶段未给 TIME）的单元按 0 处理，即"从龄期 0 开始持荷"。
     std::map<int, double> loadAge;
+    // opt-in 2D 循环退化（*STAGE FATIGUE=1）：单元 -> 累计 Miner 损伤。
+    // 默认（无 FATIGUE=1 阶段）一直为空，不进入任何折减分支。
+    std::map<int, double> cumDamage;
 
     struct EvolvedPrestress2D {
         Model2D::Prestress ps;
@@ -3880,6 +4030,63 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
                 if (we.id == me.id) { we.E = me.E; break; }
         }
 
+        // opt-in 2D 循环退化（*STAGE FATIGUE=1 + *FATIGUE2D）：
+        //   1) 本阶段按谱档计一次 Miner 损伤 D=Σn_i/N_i 并计入 cumDamage；
+        //   2) 对所有已激活单元施加 E_eff=E·(1−D_total)。
+        // 折减只改 mc.elements（本次求解用），不回写 workingElements；
+        // 徐变等时变重算从 baseModulus 出发，不受污染。后续阶段从 cumDamage
+        // 重新施加折减，因此退化是跨阶段保持的。
+        std::vector<StageFatigueRow2D> stageFatigueRows;
+        std::map<int, double> stageDamage;  // 本阶段新增损伤（逐单元）
+        if (st.fatigue) {
+            if (!m.fatigueCurveReady || m.fatigueBins.empty())
+                throw std::runtime_error(
+                    "*STAGE " + std::to_string(st.id)
+                    + " 的 FATIGUE=1 需要 *FATIGUE2D 的 S-N 参数与应力谱档");
+            for (const auto& kv : m.fatigueBins) {
+                bool activeInStage = false;
+                for (const auto& e : mc.elements)
+                    if (e.id == kv.first) { activeInStage = true; break; }
+                if (!activeInStage)
+                    throw std::runtime_error(
+                        "*FATIGUE2D 的单元 " + std::to_string(kv.first)
+                        + " 在 FATIGUE=1 阶段 " + std::to_string(st.id)
+                        + " 未激活（没有生效路径，不静默跳过）");
+            }
+            for (const auto& kv : m.fatigueBins) {
+                const double d = fatigueDamage2D(m.fatigueCurve, kv.second);
+                if (!(d >= 0.0) || !std::isfinite(d))
+                    throw std::runtime_error(
+                        "单元 " + std::to_string(kv.first) + " 疲劳损伤 D 非有限");
+                const double total = cumDamage[kv.first] + d;
+                if (!(total < 1.0))
+                    throw std::runtime_error(
+                        "单元 " + std::to_string(kv.first) + " 累计疲劳损伤 D="
+                        + std::to_string(total)
+                        + " ≥ 1：E_eff=E·(1−D) 非正，拒绝退化；请核对谱档或 S-N 曲线");
+                cumDamage[kv.first] = total;
+                stageDamage[kv.first] = d;
+            }
+        }
+        if (!cumDamage.empty()) {
+            for (auto& e : mc.elements) {
+                const auto it = cumDamage.find(e.id);
+                if (it == cumDamage.end()) continue;
+                const double eBase = e.E;
+                e.E = eBase * (1.0 - it->second);
+                if (st.fatigue) {
+                    StageFatigueRow2D row;
+                    row.elem = e.id;
+                    const auto sd = stageDamage.find(e.id);
+                    row.damageStage = (sd == stageDamage.end()) ? 0.0 : sd->second;
+                    row.damageTotal = it->second;
+                    row.eBase = eBase;
+                    row.eEff = e.E;
+                    stageFatigueRows.push_back(row);
+                }
+            }
+        }
+
         // 未激活节点暂按固定处理，避免出现零刚度自由度。
         std::map<int, bool> connected;
         for (const auto& e : mc.elements) {
@@ -3900,6 +4107,7 @@ std::vector<StageResult> solveModel2DStages(const Model2D& m,
         StageResult sr;
         sr.stage = st.id;
         sr.prestressStates = std::move(stagePrestressStates);
+        sr.fatigue = std::move(stageFatigueRows);
         sr.U = r.U;
         sr.R = r.R;
         sr.forces = elementForces2D(mc, r.U);

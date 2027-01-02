@@ -828,6 +828,39 @@ M_T = ∫ E_eff·α·T(z)·(H/2 − z)·b(z) dz
 - `*CAMBER`：指定需要计算预拱度的节点和自由度。
 - `*FEEDBACK`：指定实测响应，用于反馈修正。
 
+**循环退化（opt-in，`*STAGE ... FATIGUE=1` + `*FATIGUE2D`，第五十八次）**：
+阶段行可加 `FATIGUE=1`（只接受 0/1，缺省 0）开启该阶段的疲劳循环退化；
+同文件必须写一段 `*FATIGUE2D`：
+
+```text
+*FATIGUE2D
+SNC=120e6 M=3.0 NC=2e6 DSD=60e6 ND=16e6 M2=5.0 DSL=40e6
+ELEM=3 DSIG=120e6 N=1e6
+ELEM=3 DSIG=60e6 N=4e6
+```
+
+- 不带 `ELEM` 的行是**全局 S-N 参数**（全段只能一条）：`SNC`=Δσ_C（Pa）、
+  `M`=第一段斜率、`NC`=对应 Δσ_C 的循环数（缺省 2e6）；`DSD`/`ND`/`M2`
+  必须同时给出（0<DSD≤SNC，ND 与 NC·(SNC/DSD)^M 相对差≤1e-3）；
+  `DSL`=疲劳截止限（0<DSL≤DSD 或 SNC）。Δσ≥Δσ_D 用
+  `N=NC·(Δσ_C/Δσ)^M`，Δσ_L≤Δσ<Δσ_D 用 `N=ND·(Δσ_D/Δσ)^M2`，
+  Δσ<Δσ_L 为无限寿命（该档不计损伤）。
+- 带 `ELEM` 的行是**应力谱档**：`ELEM`=单元号（须存在，且在 FATIGUE=1
+  阶段已激活）、`DSIG`=应力幅 Δσ（Pa，>0）、`N`=循环次数（>0）；同一单元
+  可多行多档，`D=Σn/N`。
+- 口径：对每个单元按全部档计 Miner 线性损伤 D，再 `E_eff=E·(1−D)` 折减该
+  单元模量并重解本阶段；折减在后续阶段保持（不重复计 D）。累计 D≥1 拒绝
+  （`E_eff` 非正）；谱档单元在 FATIGUE=1 阶段未激活、缺 S-N 参数/谱档、
+  未知键/单元、多个阶段同时 `FATIGUE=1`、写了 `*FATIGUE2D` 而无
+  `FATIGUE=1` 阶段都显式报错。
+- 输出：`example_stage.exe --fatigue-detail` 写
+  `<stem>.stage.fatigue.txt` 的 `[FATIGUE2D]` 段（逐单元
+  `DAMAGE_STAGE` / `DAMAGE_TOTAL` / `E_BASE` / `E_EFF`；无疲劳阶段时写
+  `ERROR=no_stage_fatigue`，不摆零值行）；C ABI
+  `fem_eigen_c_solve_2d_stage` 同源写出。默认两处关键字都不写时 `.dat`
+  读入、求解与输出逐位不变。**边界**：唯象刚度折减，不构成规范疲劳验算；
+  Δσ 与 S-N 曲线由输入显式给出；单阶段 + 单条全局曲线；倒拆不消费。
+
 预拱度结果包含：
 
 ```text

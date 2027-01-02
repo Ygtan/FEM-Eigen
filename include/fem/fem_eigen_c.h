@@ -18,6 +18,11 @@
  * （readModel2D + solveModel2D + writeResult），与 example_mixed.exe
  * 同一内核入口与写出函数，产出 <stem>.result 逐字节一致；默认
  * SimplicialLDLT，与 exe 主链路一致。
+ * v1.3 增补（只增符号，ABI 主版本不变）：2D 施工阶段求解
+ * （readModel2D + solveModel2DStages + 阶段文本格式化），与
+ * example_stage.exe 默认主链同一入口，产出 <stem>_stages.txt 逐字节一致；
+ * 模型启用 *STAGE FATIGUE=1 + *FATIGUE2D 时同时给出循环退化明细
+ * （[FATIGUE2D] 段，与 exe --fatigue-detail 同格式）。
  */
 #ifndef FEM_EIGEN_C_H
 #define FEM_EIGEN_C_H
@@ -37,7 +42,7 @@ extern "C" {
 #endif
 
 #define FEM_EIGEN_C_ABI_VERSION 1
-#define FEM_EIGEN_C_VERSION_STRING "1.2.0"
+#define FEM_EIGEN_C_VERSION_STRING "1.3.0"
 
 #define FEM_EIGEN_C_OK 0
 #define FEM_EIGEN_C_ERR_ARGUMENT 1
@@ -112,6 +117,32 @@ FEM_EIGEN_C_API int fem_eigen_c_solve_3d_nonlinear(const char* dat_path,
 FEM_EIGEN_C_API int fem_eigen_c_solve_2d(const char* dat_path,
                                          const char* result_path,
                                          char** out_diag_json);
+
+/**
+ * 进程内求解 2D 施工阶段模型并写出阶段结果与可选的疲劳退化明细（v1.3 增补）。
+ *
+ * 与 example_stage.exe 默认主链同源：readModel2D → solveModel2DStages
+ * （SimplicialLDLT）→ 阶段文本写出，<stem>_stages.txt 逐字节一致。模型启用
+ * *STAGE FATIGUE=1 + *FATIGUE2D 时，阶段求解按 Miner 损伤折减
+ * E_eff=E·(1−D)，并写出 [FATIGUE2D] 段（与 exe --fatigue-detail 同格式）。
+ * 非线性分析类型不在本导出范围（与 v1.2 的 2D 线性导出同口径）。
+ *
+ * @param dat_path       输入 .dat 路径
+ * @param stages_path    输出阶段结果路径；NULL/空串时取 <stem>_stages.txt
+ * @param fatigue_path   输出疲劳明细路径；NULL 时：模型有疲劳阶段则写
+ *                       <stem>.stage.fatigue.txt，无则跳过；非空时总是写出
+ *                       （无疲劳阶段时写 [FATIGUE2D] ERROR=no_stage_fatigue）
+ * @param out_diag_json  可选；非 NULL 时写入 malloc 分配的 JSON 诊断串，
+ *                       含 abi_version/version/kind=2d_stage/solver/stages/
+ *                       nodes/elements/fatigue_stages/fatigue_rows/
+ *                       fatigue_max_damage/stages_path/fatigue_path/
+ *                       elapsed_ms
+ * @return FEM_EIGEN_C_OK 或上述错误码
+ */
+FEM_EIGEN_C_API int fem_eigen_c_solve_2d_stage(const char* dat_path,
+                                               const char* stages_path,
+                                               const char* fatigue_path,
+                                               char** out_diag_json);
 
 #ifdef __cplusplus
 }

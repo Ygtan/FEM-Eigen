@@ -86,7 +86,7 @@ def main() -> int:
     ok &= check("ABI 主版本仍为 1（只增不改）",
                 lib.fem_eigen_c_abi_version() == 1)
     ver = lib.fem_eigen_c_version_string().decode()
-    ok &= check("语义版本升为 1.2.0", ver == "1.2.0", ver)
+    ok &= check("语义版本升为 1.3.0", ver == "1.3.0", ver)
 
     with tempfile.TemporaryDirectory(prefix="cabi2d_") as td:
         work = Path(td)
@@ -119,7 +119,7 @@ def main() -> int:
                         and d.get("dofs") == 9
                         and isinstance(d.get("max_abs_disp"), (int, float))
                         and d.get("abi_version") == 1
-                        and d.get("version") == "1.2.0",
+                        and d.get("version") == "1.3.0",
                         str({k: d.get(k) for k in
                              ("kind", "nodes", "elements", "dofs")}))
         else:

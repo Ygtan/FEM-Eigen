@@ -161,6 +161,7 @@
   阶段温度梯度 `*STAGE_TEMP_PROFILE`；
   施工临时荷载卸载 `*STAGE_UNLOAD`。
 - 阶段时变曲线：`*CREEP_CURVE` / `*SHRINKAGE_CURVE`，按阶段 `TIME` 插值徐变、收缩。
+- 二维疲劳循环退化（opt-in）：`*STAGE ... FATIGUE=1` + `*FATIGUE2D` 显式 S-N 曲线与逐单元应力谱档，按 Miner 线性损伤 `D=Σn/N` 以 `E_eff=E·(1−D)` 折减单元模量并重解阶段、后续阶段保持；`example_stage --fatigue-detail` 写 `<stem>.stage.fatigue.txt`（`[FATIGUE2D]` 段），C ABI v1.3.0 新增 `fem_eigen_c_solve_2d_stage`；默认不写时为旧路径逐位不变。
 - 规范徐变收缩模型：`*CREEP_MODEL` / `*SHRINKAGE_MODEL`，内置简化 CEB-FIP 1990 公式。
 - 倒拆分析：`example_stage --backward`；按施工逆序移除荷载、反向激活/钝化单元，并继承非线性状态进行倒拆近似。
 - 正装-倒拆迭代：`*STAGE_TARGET` + `*STAGE_CONTROL`，支持多变量/多目标、变量上下界和 Levenberg-Marquardt 求解。

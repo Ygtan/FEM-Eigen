@@ -134,6 +134,8 @@ fem_link_cholmod(test_seismic_equiv)
 fem_add_executable(test_live_state_3d tests/test_live_state_3d.cpp)
 fem_add_executable(test_live_state_2d tests/test_live_state_2d.cpp)
 fem_add_executable(test_tendon_profile_2d tests/test_tendon_profile_2d.cpp)
+# 第五十八次 opt-in：2D 疲劳循环退化（*STAGE FATIGUE=1 + *FATIGUE2D）。
+fem_add_executable(test_fatigue_2d tests/test_fatigue_2d.cpp)
 # 阶段 D：CHOLMOD 可审计后端与自由度规模/耗时诊断内核验收。
 fem_add_executable(test_solver_audit_3d tests/test_solver_audit_3d.cpp)
 fem_link_cholmod(test_solver_audit_3d)
@@ -149,6 +151,7 @@ add_test(NAME seismic_equivalent_inertia_3d COMMAND test_seismic_equiv)
 add_test(NAME live_state_influences_3d COMMAND test_live_state_3d)
 add_test(NAME live_state_influences_2d COMMAND test_live_state_2d)
 add_test(NAME tendon_profile_2d COMMAND test_tendon_profile_2d)
+add_test(NAME fatigue_degradation_2d COMMAND test_fatigue_2d)
 add_test(NAME shape_sensitivity_3d COMMAND test_shape_sensitivity_3d)
 add_test(NAME solver_audit_cholmod_3d COMMAND test_solver_audit_3d)
 
@@ -1020,6 +1023,11 @@ add_test(NAME c_abi_2d
                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_abi_2d.py
                  --bin ${CMAKE_CURRENT_BINARY_DIR})
 set_tests_properties(c_abi_2d PROPERTIES TIMEOUT 120 LABELS "c_abi")
+add_test(NAME c_abi_2d_stage
+         COMMAND ${Python3_EXECUTABLE}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_c_abi_2d_stage.py
+                 --bin ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(c_abi_2d_stage PROPERTIES TIMEOUT 120 LABELS "c_abi")
 
 if(Python3_Interpreter_FOUND)
     add_test(NAME psc_secondary_3d
